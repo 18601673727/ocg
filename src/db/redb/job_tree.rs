@@ -7,8 +7,9 @@ use crate::db::entities::{
     AllocationPhase, AllocationToken, ChildNoticeDrop, ChildNoticeKind, ChildTurnResult,
     ComposerContextId, DependencyState, ExecutionConfiguration, JobAction, JobClosing,
     JobLifecycle, JobQueuePriority, JobToolCall, MutableFrozenConfiguration, MutableJob,
-    MutableJobContent, MutableJobInput, NativeStopRequest, OutcomeCause, OutcomeRecord,
-    RequestFingerprint, Submission, ToolCallRef, ToolEvidenceRecord, UncertaintyReason, Violation,
+    MutableJobContent, MutableJobInput, MutableJobPhase, NativeStopRequest, OutcomeCause,
+    OutcomeRecord, RequestFingerprint, Submission, ToolCallRef, ToolEvidenceRecord,
+    UncertaintyReason, Violation,
 };
 use crate::db::redb::batch::{Batch, BatchError, Failure};
 use crate::db::redb::schema::{
@@ -737,6 +738,14 @@ impl Batch {
                 }
             }
         }
+        self.stop_jobs(jobs, cause)
+    }
+
+    fn stop_jobs(
+        &mut self,
+        jobs: Vec<JobId>,
+        cause: &OutcomeCause,
+    ) -> Result<(Vec<AllocationToken>, Vec<JobId>), BatchError> {
         let mut running = Vec::new();
         let mut ended = Vec::new();
         for turn in jobs {
@@ -771,14 +780,63 @@ impl Batch {
         Ok((running, ended))
     }
 
+    fn current_turn_work(&mut self, conversation: JobId) -> Result<Vec<JobId>, BatchError> {
+        self.step(|tx| {
+            if state::pending(tx, conversation)?.is_none_or(|(_, children)| children == 0) {
+                return Ok(Vec::new());
+            }
+            let turns = tx.open_table(TURNS)?;
+            let mut current = None;
+            let mut planner = None;
+            for entry in turns
+                .range((conversation.get(), 0)..=(conversation.get(), u128::MAX))?
+                .rev()
+            {
+                let id = JobId::new(entry?.0.value().1);
+                let turn = required_turn(tx, id)?;
+                let settled = state::require(tx, id)?.state.outcome.is_some();
+                if let Some(target) = reads::jobs::project_planning_target(tx, &turn)? {
+                    if !settled {
+                        planner = Some((target, id));
+                    }
+                    continue;
+                }
+                if settled {
+                    // A withdrawn turn can be newer than the answer still in progress.
+                    if turn.phase == MutableJobPhase::Executing {
+                        break;
+                    }
+                    continue;
+                }
+                let planning_job = planner
+                    .take()
+                    .filter(|(target, _)| *target == id)
+                    .map(|(_, job)| job);
+                current = Some((id, planning_job));
+            }
+            let Some((turn, planning_job)) = current else {
+                return Ok(Vec::new());
+            };
+            Ok(std::iter::once(turn).chain(planning_job).collect())
+        })
+    }
+
     pub(crate) fn stop_turn(
         &mut self,
         conversation: JobId,
         by: Actor,
     ) -> Result<JobAction, BatchError> {
-        self.require_mutable_conversation(conversation)?;
+        let spec = self.require_mutable_conversation(conversation)?;
         let cause = OutcomeCause::Text(format!("stopped by {}", actor_name(&by)));
-        let (running, ended) = self.stop_unsettled_turns(conversation, &cause)?;
+        let (running, ended) = if by == Actor::User
+            && !spec.is_chunk_group()
+            && !spec.is_standalone_decision_group()
+        {
+            let jobs = self.current_turn_work(conversation)?;
+            self.stop_jobs(jobs, &cause)?
+        } else {
+            self.stop_unsettled_turns(conversation, &cause)?
+        };
         self.settle_closing(conversation)?;
         Ok(JobAction {
             conversation,

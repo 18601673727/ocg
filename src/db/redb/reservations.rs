@@ -631,8 +631,9 @@ impl Batch {
             return Err(stale());
         }
         let mut current_lifecycle = self.job_lifecycle(job.parent_id)?;
-        // A display title can change while the execution is being prepared.
+        // Display titles and delivery of a previous turn's report do not change this execution.
         current_lifecycle.title.clone_from(&lifecycle.title);
+        current_lifecycle.reported = lifecycle.reported;
         if self.require_mutable_conversation(job.parent_id)? != *conversation
             || current_lifecycle != *lifecycle
         {

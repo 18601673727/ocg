@@ -401,7 +401,6 @@ fn s05_user_messages_child_directly() {
 }
 
 #[test]
-#[ignore = "BUG: Conversation Stop cancels the queued user message along with the running turn."]
 fn s06_stop_one_turn_close_entire_tree() {
     run(async {
         let mut script = Script::default();
@@ -531,7 +530,6 @@ fn prerequisite(exchange: &Value) -> &str {
 }
 
 #[test]
-#[ignore = "BUG: A queued follow-up to a routed step intermittently fails with executor_unavailable_before_start."]
 fn s07_routed_prerequisite_replayed_once() {
     run(async {
         let gate = Gate::new();
