@@ -42,6 +42,14 @@ pub struct ProjectDecisionConfig {
     pub minimum_confidence_millis: u16,
 }
 
+impl ProjectDecisionConfig {
+    pub(crate) const DISABLED_CODE: &str = "project_decisions_disabled";
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled && self.minimum_confidence_millis < 1000
+    }
+}
+
 impl Default for ProjectDecisionConfig {
     fn default() -> Self {
         Self {

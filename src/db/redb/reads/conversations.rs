@@ -919,7 +919,7 @@ pub(crate) fn read_context_state(
         Some("prediction is disabled in global settings".to_owned())
     } else if matches!(policy.mode, crate::db::entities::CompactionMode::Off) {
         Some("automatic compaction is disabled".to_owned())
-    } else if !decision.enabled {
+    } else if !decision.is_enabled() {
         Some("prediction is disabled by the project decision configuration".to_owned())
     } else if let Some(active) = &active {
         let resolved =

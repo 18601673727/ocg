@@ -8,9 +8,10 @@ use super::{
     scheduled_external::{ScheduledPolicies, ScheduledPolicyMatch},
 };
 use crate::db::entities::{
-    AllocationPhase, DevelopmentCandidate, ExecutionOperation, FrozenConfiguration,
-    FrozenDecisionConfig, FrozenExecutionConfig, JobId, LlmTransport, MutableJobPhase,
-    OutcomeCause, OutcomeKind, OutcomeRecord, RecordRef, Violation,
+    Actor, AllocationPhase, DevelopmentCandidate, ExecutionOperation, FinalResult,
+    FrozenConfiguration, FrozenDecisionConfig, FrozenExecutionConfig, JobId, LlmTransport,
+    MutableJob, MutableJobContent, MutableJobPhase, OutcomeCause, OutcomeKind, OutcomeRecord,
+    ProjectDecisionConfig, RecordRef, Violation,
 };
 use crate::db::redb::allocations::{
     STOPPED_BEFORE_START_CODE, STOPPED_BEFORE_START_SUMMARY, active_allocations,
@@ -111,7 +112,26 @@ pub(crate) fn queue_counts(
     })
 }
 
+fn skipped_decision_result() -> FinalResult {
+    FinalResult {
+        summary: Some("Skipped because automatic project decisions are off.".into()),
+        code: Some(ProjectDecisionConfig::DISABLED_CODE.to_owned()),
+        goal_reached: None,
+        value: None,
+    }
+}
+
 impl Batch {
+    fn automatic_decision_disabled(&mut self, job: &MutableJob) -> Result<bool, BatchError> {
+        if job.submitted_by != Actor::Auto
+            || !matches!(job.input.content, MutableJobContent::Decision { .. })
+        {
+            return Ok(false);
+        }
+        let project = self.require_mutable_conversation(job.parent_id)?.project;
+        Ok(!self.project_decisions_enabled(project)?)
+    }
+
     pub(crate) fn reserve_next_development_job(
         &mut self,
         request: crate::db::entities::DevelopmentReservationRequest,
@@ -230,6 +250,20 @@ impl Batch {
                     .is_some_and(|allocation| allocation.holds_capacity())
             {
                 return self.corrupted("invalid mutable ready entry".to_owned());
+            }
+            if self.automatic_decision_disabled(&job)? {
+                // The foreground turn can continue even if no executor offers the decision model.
+                self.step(|tx| {
+                    tx.open_table(MUTABLE_READY)?.remove(*key)?;
+                    tx.open_table(PENDING)?.remove(id.get())?;
+                    Ok(())
+                })?;
+                self.settle_mutable_outcome(
+                    &job,
+                    OutcomeKind::Completed,
+                    skipped_decision_result(),
+                )?;
+                continue;
             }
             if !self.mutable_predecessor_ready(&job)? || self.mutable_job_blocked(&job)? {
                 continue;
@@ -866,8 +900,7 @@ impl Batch {
     pub(crate) fn start_mutable_job(
         &mut self,
         prepared: &crate::db::handoff::PreparedDevelopmentHandoff,
-    ) -> Result<crate::db::entities::MutableJob, BatchError> {
-        use crate::db::entities::{AllocationPhase, MutableJobPhase};
+    ) -> Result<Option<crate::db::entities::MutableJob>, BatchError> {
         self.require_allocation_durability()?;
         if !prepared.has_bounded_inputs() {
             return self.reject(Violation::InvalidValue(
@@ -876,6 +909,17 @@ impl Batch {
             ));
         }
         let candidate = &prepared.candidate;
+        if let DevelopmentCandidate::Decision(context) = candidate
+            && self.automatic_decision_disabled(&context.job)?
+        {
+            // Release the planning prerequisite without manufacturing a model verdict.
+            self.end_untouched_reservation(
+                context.allocation.token,
+                OutcomeKind::Completed,
+                skipped_decision_result(),
+            )?;
+            return Ok(None);
+        }
         self.revalidate_development_snapshot(candidate)?;
         let job_id = match candidate {
             DevelopmentCandidate::Generative(context) => context.job.id,
@@ -956,7 +1000,7 @@ impl Batch {
         self.put_pool_allocation(&allocation, Some(&previous))?;
         self.catalog_changed = true;
         self.probe = Some(Probe::MutableJobStarted(allocation.token, job.revision));
-        Ok(job)
+        Ok(Some(job))
     }
 
     pub(super) fn require_development_write_for(
@@ -1056,7 +1100,7 @@ impl Batch {
                 "the Job is not the queued revision that was reserved",
             ));
         }
-        let (seq, id) = self.settle_mutable_outcome(token, &job, kind, result)?;
+        let (seq, id) = self.settle_mutable_outcome(&job, kind, result)?;
         let previous = allocation.clone();
         allocation.phase = AllocationPhase::Released;
         self.put_pool_allocation(&allocation, Some(&previous))?;

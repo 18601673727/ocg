@@ -56,6 +56,7 @@ export type {
   Project,
   ProjectAnswer,
   ProjectCommand,
+  ProjectDecisionConfig,
   Projects,
   Provider,
   ProviderModel,

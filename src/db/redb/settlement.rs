@@ -274,11 +274,8 @@ impl Batch {
             && pred_count < pred.max_preparations
             && total_tokens >= (trigger as usize).saturating_mul(3) / 4
         {
-            if self
-                .require_mutable_conversation(conversation)?
-                .parent_id
-                .is_some()
-            {
+            let owner = self.require_mutable_conversation(conversation)?;
+            if owner.parent_id.is_some() || !self.project_decisions_enabled(owner.project)? {
                 return Ok(());
             }
             let decision_request = crate::db::entities::DecisionRequest {
@@ -337,20 +334,19 @@ impl Batch {
 
     pub(super) fn settle_mutable_outcome(
         &mut self,
-        token: crate::db::entities::AllocationToken,
         job: &crate::db::entities::MutableJob,
         kind: OutcomeKind,
         result: crate::db::entities::FinalResult,
     ) -> Result<(u32, crate::db::entities::JobOutputId), BatchError> {
-        let mut state = self.require_job_state(token.job)?;
+        let mut state = self.require_job_state(job.id)?;
         state.outcome = Some(OutcomeRecord {
             kind,
             at: self.now,
             cause: None,
         });
-        self.put_job_state(token.job, &state)?;
+        self.put_job_state(job.id, &state)?;
         let (seq, id) = self.write_output(
-            token.job,
+            job.id,
             OutputKind::Result,
             None,
             result.summary,
@@ -360,7 +356,7 @@ impl Batch {
         )?;
         self.finish_job_membership(job, true)?;
         self.advance_recurrence_on_settlement(job, kind)?;
-        self.settle_native_dependents(token.job, kind)?;
+        self.settle_native_dependents(job.id, kind)?;
         Ok((seq, id))
     }
 
@@ -550,7 +546,7 @@ impl Batch {
         }
         let project = self.require_project_record(project_id)?;
         let policy = project.decision_policy();
-        Ok(policy.enabled.then_some((project_id, project, policy)))
+        Ok(policy.is_enabled().then_some((project_id, project, policy)))
     }
 
     fn planning_task_context(

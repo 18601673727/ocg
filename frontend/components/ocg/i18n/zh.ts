@@ -85,9 +85,14 @@ export const zh: Dictionary = {
   "job.activity.statusFailed": "状态不可用，当前显示可能已过期。",
 
   "commands.enabled": "项目决策设置已保存。",
-  "commands.cutoff": "自动批准的置信度阈值",
+  "chat.composer.approvalThreshold": "自动审批阈值",
+  "chat.composer.decisionAgent": "决策 Agent",
+  "chat.composer.defaultDecisionAgent": "默认",
+  "chat.composer.decisionsOff": "100% · 已关闭",
+  "chat.composer.selectDecisionProject": "选择项目后可调整自动审批阈值。",
+  "commands.cutoff": "自动审批阈值（%）",
   "commands.cutoffHelp":
-    "范围 0–1，最多三位小数。低于阈值、缺失或无法识别的置信度均等待用户批准。服务商报告的置信度并非经过校准的安全概率。",
+    "阈值越高，自动审批越严格。100% 关闭项目自动决策。置信度低于阈值、缺失或无法识别时，命令等待人工批准。服务商报告的置信度并非经过校准的安全概率。",
   "commands.manage": "项目决策",
   "commands.assist": "启用决策模型辅助",
   "commands.description":
@@ -340,6 +345,7 @@ export const zh: Dictionary = {
   "planning.delegated": "委派执行",
   "planning.uncertain": "决策结果不确定",
   "planning.unusable": "决策结果不可用",
+  "planning.skipped": "已跳过（项目自动决策已关闭）",
   "planning.waitingForResult": "等待决策结果",
   "planning.blocked": "规划决策 · {reason}",
   "planning.openExecution": "在「执行」中查看",

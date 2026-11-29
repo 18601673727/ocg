@@ -80,20 +80,17 @@ export function createProjectsApi(send: Send) {
 
     async configureProjectDecision(
       projectId: string,
-      decisionProfile: string | null,
-      minimumConfidence: number,
-      enabled: boolean,
+      config:
+        | Api.ProjectDecisionConfig
+        | Pick<Api.ProjectDecisionConfig, "minimum_confidence">
+        | Pick<Api.ProjectDecisionConfig, "decision_profile">,
       signal?: AbortSignal,
     ) {
       identity(projectId, "project");
       return (
         (
           await send("POST", `/api/v1/projects/${projectId}/decision`, {
-            body: {
-              enabled,
-              decision_profile: decisionProfile,
-              minimum_confidence: minimumConfidence,
-            },
+            body: config,
             sign: true,
             signal,
           })

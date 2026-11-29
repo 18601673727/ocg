@@ -505,13 +505,15 @@ async fn start_and_exchange(
                         other => other,
                     })
                     .map(|handoff| {
-                        (
-                            crate::ai::development::DevelopmentExecution::new(
-                                handoff,
-                                prepared.conversation,
-                            ),
-                            policy,
-                        )
+                        handoff.map(|handoff| {
+                            (
+                                crate::ai::development::DevelopmentExecution::new(
+                                    handoff,
+                                    prepared.conversation,
+                                ),
+                                policy,
+                            )
+                        })
                     })
             }
             Some(Err(error)) => Err(error),
@@ -534,7 +536,8 @@ async fn start_and_exchange(
         }
     };
     match handoff {
-        Ok((handoff, policy)) => {
+        Ok(None) => "automatic project decision skipped before execution".to_owned(),
+        Ok(Some((handoff, policy))) => {
             let tools = tooling.into_execution();
             let exchange = if operation == ExecutionOperation::Decision
                 || handoff.handoff.decision_inputs().is_some()

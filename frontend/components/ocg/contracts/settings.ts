@@ -1,5 +1,14 @@
 import type * as Api from "./api";
 
+export const DEFAULT_PROJECT_DECISION_PERCENT = 60;
+
+export function projectDecisionThresholdPercent(
+  config: Api.ProjectDecisionConfig | null | undefined,
+) {
+  if (!config) return DEFAULT_PROJECT_DECISION_PERCENT;
+  return config.enabled ? Math.round(config.minimum_confidence * 1000) / 10 : 100;
+}
+
 type Confidence = { value: number; semantics: string };
 export type DecisionAnswer =
   | {

@@ -662,9 +662,15 @@ pub(super) async fn conversation_turns(
                         let result = item.details.result.as_ref().and_then(|output| output.value.as_ref()).and_then(|value| value.get("decision")).cloned().map(|value| {
                             serde_json::from_value::<crate::db::entities::DecisionResult>(value).map_err(|_| INCONSISTENT_RECORD)
                         }).transpose()?;
-                        if turn.outcome.as_ref().is_some_and(|outcome| outcome.kind == crate::db::entities::OutcomeKind::Completed) && result.is_none() { return Err(INCONSISTENT_RECORD); }
+                        let skipped = turn.job.submitted_by == crate::db::entities::Actor::Auto
+                            && item.details.result.as_ref().and_then(|output| output.code.as_deref())
+                                == Some(crate::db::entities::ProjectDecisionConfig::DISABLED_CODE);
+                        if turn.outcome.as_ref().is_some_and(|outcome| outcome.kind == crate::db::entities::OutcomeKind::Completed)
+                            && result.is_none() && !skipped {
+                            return Err(INCONSISTENT_RECORD);
+                        }
                         let failure = turn.outcome.as_ref().filter(|outcome| outcome.kind == crate::db::entities::OutcomeKind::Failed).and(item.details.result.as_ref()).and_then(|output| output.summary.as_deref());
-                        Some(serde_json::json!({"kind": "decision", "request": request, "result": result, "failure": failure}))
+                        Some(serde_json::json!({"kind": "decision", "request": request, "result": result, "failure": failure, "skipped": skipped}))
                     }
                 };
                 let entry = TurnEntryView {

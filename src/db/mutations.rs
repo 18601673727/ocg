@@ -328,7 +328,7 @@ pub(crate) fn configure_project_decision(
     batch: &mut Batch,
     id: ProjectId,
     expected: Timestamp,
-    assignment: Option<ProjectDecisionConfig>,
+    mut assignment: Option<ProjectDecisionConfig>,
 ) -> OpResult<ProjectRecord> {
     let mut project = batch.require_project_record(id)?;
     if project.updated_at != expected {
@@ -337,14 +337,17 @@ pub(crate) fn configure_project_decision(
             "project changed; refresh and retry",
         ));
     }
-    if let Some(policy) = &assignment {
+    if let Some(policy) = &mut assignment {
         if policy.minimum_confidence_millis > 1000 {
             return batch.reject(Violation::InvalidValue(
                 "decision",
                 "confidence must be between zero and one",
             ));
         }
-        if let Some(profile) = policy.decision_profile {
+        policy.enabled = policy.is_enabled();
+        if let Some(profile) = policy.decision_profile
+            && (policy.enabled || project.decision_policy().decision_profile != Some(profile))
+        {
             batch.freeze_decision_profile(profile)?;
         }
     }
@@ -360,6 +363,7 @@ pub(crate) fn configure_project_decision(
     project.decision = assignment;
     project.updated_at = batch.now();
     batch.insert_project(&project)?;
+    batch.wake_scheduler();
     Ok(project)
 }
 

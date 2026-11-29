@@ -313,7 +313,7 @@ impl Batch {
             return self.corrupted(format!("confirmed answer Job {job_id} is missing"));
         };
         self.normalize_summary_output(&job, &mut result)?;
-        self.settle_mutable_outcome(allocation.token, &job, OutcomeKind::Completed, result)?;
+        self.settle_mutable_outcome(&job, OutcomeKind::Completed, result)?;
         let mut released = allocation.clone();
         released.phase = crate::db::entities::AllocationPhase::Released;
         self.put_pool_allocation(&released, Some(&allocation))?;

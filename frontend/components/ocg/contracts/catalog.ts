@@ -40,6 +40,13 @@ export type ProfilesSnapshot = Omit<
   decision_profiles: Api.DecisionProfile[];
   decision_agent_profiles: Api.DecisionAgentProfile[];
 };
+export function projectDecisionAgents(profiles: ProfilesSnapshot | null) {
+  if (!profiles) return [];
+  return [
+    ...profiles.agent_profiles.filter((agent) => agent.capabilities.includes("decision")),
+    ...profiles.decision_agent_profiles,
+  ];
+}
 export type LlmProfile = ProfilesSnapshot["llm_profiles"][number];
 export type ManagedAgentProfile = ProfilesSnapshot["agent_profiles"][number];
 

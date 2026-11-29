@@ -14,6 +14,7 @@ import { useI18n } from "../i18n";
 import { useOcgRuntime, useOcgRuntimeSnapshot } from "../runtime/runtime-context";
 import { IMAGE_TYPES, imageFiles } from "./composer/attachments";
 import { ComposerSelectors } from "./composer/composer-selectors";
+import { ComposerDecisionShield } from "./composer/decision-shield";
 import { type ComposerProps, createComposerDraft } from "./composer/draft-state";
 import { useConversationView } from "./conversation-view";
 
@@ -309,6 +310,13 @@ export function MutableComposer(props: ComposerProps) {
             />
             <ComposerSelectors composer={props} draft={draft} trigger={modelTriggerRef} />
             <ComposerActions class="ms-auto min-w-0 shrink-0">
+              <ComposerDecisionShield
+                projectId={
+                  props.conversation
+                    ? props.project
+                    : (confirmed()?.project ?? props.selection?.project)
+                }
+              />
               <ComposerSend
                 mode={actionMode()}
                 stopLabel={i18n.t("common.stop")}

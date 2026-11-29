@@ -1125,7 +1125,10 @@ impl Batch {
                 let Some(pred) = &policy.predictive else {
                     return Ok(());
                 };
-                if pred.mode != crate::db::entities::PredictionMode::Prepare {
+                let owner = batch.require_mutable_conversation(job.parent_id)?;
+                if pred.mode != crate::db::entities::PredictionMode::Prepare
+                    || !batch.project_decisions_enabled(owner.project)?
+                {
                     return Ok(());
                 }
                 let min_prob = pred
@@ -1272,7 +1275,7 @@ impl Batch {
         }
         let awaiting_decision = kind == OutcomeKind::Completed
             && result.code.as_deref() == Some(crate::db::entities::AWAITING_TOOL_DECISION);
-        let (seq, id) = self.settle_mutable_outcome(token, job, kind, result)?;
+        let (seq, id) = self.settle_mutable_outcome(job, kind, result)?;
         self.transition_pool_allocation(
             token,
             crate::db::entities::AllocationPhase::Released,

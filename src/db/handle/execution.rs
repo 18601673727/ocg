@@ -135,7 +135,7 @@ impl DatabaseHandle {
         &self,
         prepared: PreparedDevelopmentHandoff,
         cancellation: &CancellationToken,
-    ) -> Result<DevelopmentHandoff, DevelopmentHandoffError> {
+    ) -> Result<Option<DevelopmentHandoff>, DevelopmentHandoffError> {
         let owner = self.shared.clone();
         let result = self
             .write_sized(
@@ -150,8 +150,10 @@ impl DatabaseHandle {
                         return batch
                             .reject(Violation::InvalidValue("handoff", CANCELLED_BEFORE_CLAIM));
                     }
-                    let started = batch.start_mutable_job(&prepared)?;
-                    Ok(DevelopmentHandoff {
+                    let Some(started) = batch.start_mutable_job(&prepared)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(DevelopmentHandoff {
                         prepared,
                         started,
                         owner,
@@ -160,7 +162,7 @@ impl DatabaseHandle {
                         usage_checkpoint: std::sync::Mutex::new(
                             DevelopmentUsageCheckpoint::default(),
                         ),
-                    })
+                    }))
                 },
             )
             .await;

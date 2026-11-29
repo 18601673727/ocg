@@ -14,6 +14,7 @@ export function planningConclusion(message: ChatMessage): string | undefined {
 }
 
 export function planningLabel(t: TranslateFn, message: ChatMessage): string {
+  if (message.decision?.skipped) return t("planning.skipped");
   const conclusion = planningConclusion(message);
   switch (conclusion) {
     case "direct":

@@ -143,7 +143,7 @@ fn project_json(record: &ProjectRecord) -> ProjectView {
             })
             .collect(),
         decision: record.decision.as_ref().map(|policy| ProjectDecisionInput {
-            enabled: policy.enabled,
+            enabled: policy.is_enabled(),
             decision_profile: policy.decision_profile.map(|id| id.to_string()),
             minimum_confidence: f64::from(policy.minimum_confidence_millis) / 1000.0,
         }),
@@ -289,43 +289,63 @@ pub(crate) struct ProjectDecisionInput {
     minimum_confidence: f64,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ProjectDecisionUpdate {
+    Configuration(ProjectDecisionInput),
+    Threshold {
+        minimum_confidence: f64,
+    },
+    Profile {
+        #[serde(deserialize_with = "present")]
+        decision_profile: Option<String>,
+    },
+}
+
+fn confidence_millis(confidence: f64) -> Result<u16, Refusal> {
+    let millis = confidence * 1000.0;
+    if !(0.0..=1.0).contains(&confidence) || (millis - millis.round()).abs() > 1e-9 {
+        return Err(INVALID_REQUEST);
+    }
+    Ok(millis.round() as u16)
+}
+
 pub(super) async fn configure_decision(
     shared: &Shared,
     id: ProjectId,
     body: &[u8],
 ) -> Result<Reply, Refusal> {
-    let request: ProjectDecisionInput =
+    let request: ProjectDecisionUpdate =
         serde_json::from_slice(body).map_err(|_| INVALID_REQUEST)?;
-    if !request.minimum_confidence.is_finite()
-        || !(0.0..=1.0).contains(&request.minimum_confidence)
-        || (request.minimum_confidence * 1000.0 - (request.minimum_confidence * 1000.0).round())
-            .abs()
-            > 1e-9
-    {
-        return Err(INVALID_REQUEST);
-    }
     let record = shared
         .database
         .project(id)
         .await?
         .ok_or(PROJECT_NOT_FOUND)?;
-    let profile = request
-        .decision_profile
-        .as_deref()
-        .map(|profile| {
-            crate::db::entities::parse_entity_id(profile)
-                .map(crate::db::entities::ConfigId::new)
-                .ok_or(INVALID_REQUEST)
-        })
-        .transpose()?;
-    let assignment = Some(crate::db::entities::ProjectDecisionConfig {
-        enabled: request.enabled,
-        decision_profile: profile,
-        minimum_confidence_millis: (request.minimum_confidence * 1000.0).round() as u16,
-    });
+    let mut policy = record.decision_policy();
+    let profile_change = match request {
+        ProjectDecisionUpdate::Configuration(config) => {
+            policy.enabled = config.enabled;
+            policy.minimum_confidence_millis = confidence_millis(config.minimum_confidence)?;
+            Some(config.decision_profile)
+        }
+        ProjectDecisionUpdate::Threshold { minimum_confidence } => {
+            policy.enabled = true;
+            policy.minimum_confidence_millis = confidence_millis(minimum_confidence)?;
+            None
+        }
+        ProjectDecisionUpdate::Profile { decision_profile } => Some(decision_profile),
+    };
+    if let Some(profile) = profile_change {
+        policy.decision_profile = profile
+            .as_deref()
+            .map(profiles::profile_id)
+            .transpose()?
+            .map(Into::into);
+    }
     let record = shared
         .database
-        .configure_project_decision(id, record.updated_at, assignment)
+        .configure_project_decision(id, record.updated_at, Some(policy))
         .await
         .map_err(refusal)?;
     Ok(Reply::ok(envelope(serde_json::json!(ProjectAnswerView {

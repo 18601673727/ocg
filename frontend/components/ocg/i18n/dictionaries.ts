@@ -94,9 +94,14 @@ export const en = {
   "job.activity.statusFailed": "Status unavailable; the displayed state may be stale.",
 
   "commands.enabled": "Project decision settings saved.",
-  "commands.cutoff": "Automatic approval confidence cutoff",
+  "chat.composer.approvalThreshold": "Auto-approval threshold",
+  "chat.composer.decisionAgent": "Decision agent",
+  "chat.composer.defaultDecisionAgent": "Default",
+  "chat.composer.decisionsOff": "100% · Off",
+  "chat.composer.selectDecisionProject": "Select a project to adjust auto-approval.",
+  "commands.cutoff": "Auto-approval threshold (%)",
   "commands.cutoffHelp":
-    "0 to 1, up to three decimal places. Lower, missing or unrecognized confidence waits for user approval. Provider-reported confidence is not a calibrated safety probability.",
+    "Higher thresholds require more confidence for automatic approval. At 100%, automatic project decisions are off. Commands with low, missing or unrecognized confidence wait for manual approval. Provider-reported confidence is not a calibrated safety probability.",
   "commands.manage": "Project decisions",
   "commands.assist": "Enable decision model assistance",
   "commands.description":
@@ -387,6 +392,7 @@ export const en = {
   "planning.delegated": "Delegate",
   "planning.uncertain": "Decision uncertain",
   "planning.unusable": "Decision unusable",
+  "planning.skipped": "Skipped (automatic project decisions are off)",
   "planning.waitingForResult": "Waiting for the decision result",
   "planning.blocked": "Planning decision · {reason}",
   "planning.openExecution": "View in Execution",

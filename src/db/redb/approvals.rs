@@ -837,7 +837,7 @@ fn approval_assessment(
         .transpose()?
         .ok_or_else(|| StorageError::corrupted("approval project missing"))?
         .decision_policy();
-    if !policy.enabled {
+    if !policy.is_enabled() {
         return Ok(None);
     }
     let mut assessment = serde_json::json!({

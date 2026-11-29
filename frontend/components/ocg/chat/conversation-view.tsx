@@ -71,7 +71,8 @@ export function ConversationView(props: { sessionId: string; children: JSX.Eleme
     );
     const items: ChatMessage[] = [];
     for (const message of history()) {
-      if (message.planningTarget && planningConclusion(message)) continue;
+      if (message.planningTarget && (message.decision?.skipped || planningConclusion(message)))
+        continue;
       items.push(message);
       if (message.role !== "user") continue;
       for (const notice of pending) {

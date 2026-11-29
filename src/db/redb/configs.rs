@@ -1319,7 +1319,7 @@ impl<'a, Tx: TxRead> ConfigurationResolver<'a, Tx> {
         policy: &ProjectDecisionConfig,
         active: &FrozenExecutionConfig,
     ) -> Result<Option<FrozenDecisionConfig>, BatchError> {
-        if !policy.enabled {
+        if !policy.is_enabled() {
             return Ok(None);
         }
         let frozen = if let Some(profile) = policy.decision_profile {

@@ -715,6 +715,19 @@ impl Batch {
         self.insert(PROJECTS, record.id.get(), encode_project(record).as_slice())
     }
 
+    pub(super) fn project_decisions_enabled(
+        &mut self,
+        project: Option<ProjectId>,
+    ) -> Result<bool, BatchError> {
+        match project {
+            Some(id) => Ok(self
+                .require_project_record(id)?
+                .decision_policy()
+                .is_enabled()),
+            None => Ok(true),
+        }
+    }
+
     pub(crate) fn require_project_record(
         &mut self,
         id: ProjectId,

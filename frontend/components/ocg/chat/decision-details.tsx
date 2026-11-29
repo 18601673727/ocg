@@ -62,9 +62,11 @@ export function DecisionDetails(props: {
         <div class="mt-2" role="status">
           <p>
             <strong>
-              {props.message.execution
-                ? executionLabel(i18n.t, props.message.execution)
-                : runtimeStateLabel(i18n.t, props.message.status)}
+              {props.decision.skipped
+                ? i18n.t("planning.skipped")
+                : props.message.execution
+                  ? executionLabel(i18n.t, props.message.execution)
+                  : runtimeStateLabel(i18n.t, props.message.status)}
             </strong>
             {failure() ? ` · ${failure()}` : ""}
           </p>

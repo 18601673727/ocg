@@ -13,7 +13,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectItem } from "@/components/ui/select";
-import type { ProfilesSnapshot, Project } from "../contracts";
+import {
+  DEFAULT_PROJECT_DECISION_PERCENT,
+  type ProfilesSnapshot,
+  type Project,
+  projectDecisionAgents,
+  projectDecisionThresholdPercent,
+} from "../contracts";
 import { useI18n } from "../i18n";
 import type { ApiClient } from "../runtime/api-client";
 import { describeError, selectableLlmProfiles } from "./settings-parts";
@@ -28,7 +34,7 @@ export function ProjectDecisionConfigButton(props: {
   const [open, setOpen] = createSignal(false);
   const [profiles, setProfiles] = createSignal<ProfilesSnapshot | null>(null);
   const [selected, setSelected] = createSignal("");
-  const [cutoff, setCutoff] = createSignal("0.6");
+  const [cutoff, setCutoff] = createSignal(String(DEFAULT_PROJECT_DECISION_PERCENT));
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string>();
   const [status, setStatus] = createSignal("");
@@ -54,16 +60,18 @@ export function ProjectDecisionConfigButton(props: {
     setBusy(true);
     setError(undefined);
     try {
-      const updated = await props.client.configureProjectDecision(
-        props.project.id,
-        selected() === "default" || selected() === "off" ? null : selected(),
-        selected() === "off"
-          ? (props.project.decision?.minimum_confidence ?? 0.6)
-          : Number(cutoff()),
-        selected() !== "off",
-      );
+      const updated = await props.client.configureProjectDecision(props.project.id, {
+        enabled: selected() !== "off",
+        decision_profile:
+          selected() === "off"
+            ? (props.project.decision?.decision_profile ?? null)
+            : selected() === "default"
+              ? null
+              : selected(),
+        minimum_confidence: selected() === "off" ? 1 : Number(cutoff()) / 100,
+      });
       props.onChanged(updated);
-      setStatus(i18n.t(selected() === "off" ? "commands.disabled" : "commands.enabled"));
+      setStatus(i18n.t(updated.decision?.enabled ? "commands.enabled" : "commands.disabled"));
       setOpen(false);
     } catch (cause) {
       setError(describeError(cause, i18n.t));
@@ -71,7 +79,7 @@ export function ProjectDecisionConfigButton(props: {
       setBusy(false);
     }
   }
-  const decisionProfiles = createMemo(() => profiles()?.decision_agent_profiles ?? []);
+  const decisionProfiles = createMemo(() => projectDecisionAgents(profiles()));
   const models = createMemo(() => [
     ...selectableLlmProfiles(
       profiles()?.llm_profiles ?? [],
@@ -86,8 +94,8 @@ export function ProjectDecisionConfigButton(props: {
       cutoff().trim() !== "" &&
       Number.isFinite(confidence()) &&
       confidence() >= 0 &&
-      confidence() <= 1 &&
-      Math.abs(confidence() * 1000 - Math.round(confidence() * 1000)) < 1e-9,
+      confidence() <= 100 &&
+      Math.abs(confidence() * 10 - Math.round(confidence() * 10)) < 1e-9,
   );
   return (
     <Dialog
@@ -99,7 +107,7 @@ export function ProjectDecisionConfigButton(props: {
               ? "off"
               : (props.project?.decision?.decision_profile ?? "default"),
           );
-          setCutoff(String(props.project?.decision?.minimum_confidence ?? 0.6));
+          setCutoff(String(projectDecisionThresholdPercent(props.project?.decision)));
           setError(undefined);
           setStatus("");
         }
@@ -158,7 +166,10 @@ export function ProjectDecisionConfigButton(props: {
             ]}
             disabled={busy()}
             onValueChange={(next) => {
-              if (next !== null) setSelected(next);
+              if (next === null) return;
+              if (selected() === "off" && next !== "off" && confidence() === 100)
+                setCutoff(String(DEFAULT_PROJECT_DECISION_PERCENT));
+              setSelected(next);
             }}
             class="h-10 w-full min-w-0 rounded-md border-input bg-background px-3"
           >
@@ -184,9 +195,9 @@ export function ProjectDecisionConfigButton(props: {
           <Input
             type="number"
             min="0"
-            max="1"
-            step="0.001"
-            value={cutoff()}
+            max="100"
+            step="0.1"
+            value={selected() === "off" ? "100" : cutoff()}
             disabled={busy() || selected() === "off"}
             onInput={(event) => setCutoff(event.target.value)}
           />

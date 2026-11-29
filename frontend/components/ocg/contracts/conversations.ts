@@ -5,6 +5,7 @@ import type { TreeNode } from "./shared";
 
 export type NativeDecisionTurn = {
   kind: "decision";
+  skipped?: boolean;
   request: {
     state: unknown;
     question: {
