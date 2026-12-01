@@ -13,7 +13,7 @@ use crate::db::entities::{
 use crate::db::redb::batch::{Batch, BatchError, Failure};
 use crate::db::redb::rows::{ConfigRow, decode_project};
 use crate::db::redb::scheduled_external::{ScheduledPolicies, ScheduledPolicyMatch};
-use crate::db::redb::schema::{CONFIGS, CREDENTIALS, EXECUTORS, POOLS, PROJECTS, RECURRENCES};
+use crate::db::redb::schema::{CONFIGS, CREDENTIALS, EXECUTORS, POOLS, PROJECTS};
 use crate::db::redb::{CredentialKey, StorageError, TxRead, allocations, configs, job_tree, reads};
 use ::redb::ReadableTable;
 use serde_json::{Value, json};
@@ -348,20 +348,16 @@ pub(super) fn recovery_targets(
                 .as_bytes(),
             )
             .to_string();
-            let destination = target
-                .llm
-                .provider
-                .endpoint
-                .as_deref()
-                .and_then(crate::ai::providers::provider_uri)
-                .and_then(|uri| {
-                    Some(format!(
-                        "{}://{}{}",
-                        uri.scheme_str()?,
-                        uri.authority()?,
-                        uri.path()
-                    ))
-                });
+            let destination =
+                crate::ai::providers::provider_uri(target.llm.provider.effective_endpoint())
+                    .and_then(|uri| {
+                        Some(format!(
+                            "{}://{}{}",
+                            uri.scheme_str()?,
+                            uri.authority()?,
+                            uri.path()
+                        ))
+                    });
             Ok(RecoveryTarget {
                 configuration,
                 confirmation,
@@ -1119,7 +1115,7 @@ impl Batch {
                     previous_turn: None,
                     interval_s,
                 };
-                self.insert(RECURRENCES, child.get(), rec.encode().as_slice())?;
+                self.put_recurrence(child, &rec)?;
             }
             lines.push(format!("conversation {child}, turn {turn}"));
         }

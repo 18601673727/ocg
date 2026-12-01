@@ -21,14 +21,15 @@ import {
   projectDecisionThresholdPercent,
 } from "../contracts";
 import { useI18n } from "../i18n";
-import type { ApiClient } from "../runtime/api-client";
+import { type ApiClient, ApiError } from "../runtime/api-client";
 import { describeError, selectableLlmProfiles } from "./settings-parts";
 
 export function ProjectDecisionConfigButton(props: {
   client: ApiClient;
   project: Project | null;
   disabled: boolean;
-  onChanged(project: Project): void;
+  onChanged(original: Project, updated: Project): void;
+  onConflict(original: Project): void;
 }) {
   const i18n = useI18n();
   const [open, setOpen] = createSignal(false);
@@ -56,25 +57,33 @@ export function ProjectDecisionConfigButton(props: {
   );
 
   async function configure() {
-    if (!props.project) return;
+    const original = props.project;
+    if (!original || busy()) return;
     setBusy(true);
     setError(undefined);
     try {
-      const updated = await props.client.configureProjectDecision(props.project.id, {
+      const updated = await props.client.configureProjectDecision(original.id, {
+        expected_updated_at_us: original.updated_at_us,
         enabled: selected() !== "off",
         decision_profile:
           selected() === "off"
-            ? (props.project.decision?.decision_profile ?? null)
+            ? (original.decision?.decision_profile ?? null)
             : selected() === "default"
               ? null
               : selected(),
         minimum_confidence: selected() === "off" ? 1 : Number(cutoff()) / 100,
       });
-      props.onChanged(updated);
-      setStatus(i18n.t(updated.decision?.enabled ? "commands.enabled" : "commands.disabled"));
-      setOpen(false);
+      if (props.project === original) {
+        setStatus(i18n.t(updated.decision?.enabled ? "commands.enabled" : "commands.disabled"));
+        setOpen(false);
+      }
+      props.onChanged(original, updated);
     } catch (cause) {
-      setError(describeError(cause, i18n.t));
+      if (props.project !== original) return;
+      if (cause instanceof ApiError && cause.code === "project_changed") {
+        setOpen(false);
+        props.onConflict(original);
+      } else setError(describeError(cause, i18n.t));
     } finally {
       setBusy(false);
     }

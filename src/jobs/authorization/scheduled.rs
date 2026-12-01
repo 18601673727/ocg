@@ -68,14 +68,11 @@ impl ScheduledExternalGrant {
                 "only the OpenAI chat completions transport is supported",
             ));
         }
-        match provider.endpoint.as_deref() {
-            Some(endpoint) if self.policy.permits_endpoint(endpoint) => {}
-            _ => {
-                return Err(ScheduledExternalRefusal::new(
-                    "endpoint_not_approved",
-                    "the Job's frozen endpoint is not the endpoint approved for this invocation",
-                ));
-            }
+        if !self.policy.permits_endpoint(provider.effective_endpoint()) {
+            return Err(ScheduledExternalRefusal::new(
+                "endpoint_not_approved",
+                "the Job's frozen endpoint is not the endpoint approved for this invocation",
+            ));
         }
         if provider.credential_ref.as_deref() != Some(self.policy.credential_ref()) {
             return Err(ScheduledExternalRefusal::new(

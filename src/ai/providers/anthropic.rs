@@ -15,7 +15,6 @@ use crate::db::entities::{
 };
 
 pub(crate) const API_VERSION: &str = "2023-06-01";
-pub(crate) const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com/v1";
 pub(crate) const MAX_TEMPERATURE: f64 = 1.0;
 pub(crate) const DEFAULT_MAX_TOKENS: u32 = 16_384;
 
@@ -649,10 +648,7 @@ pub(crate) fn complete_blocks(
                 facts: facts.clone(),
             })?;
     }
-    Ok(super::responses::ResponseOutput {
-        items: blocks,
-        failure: None,
-    })
+    Ok(super::responses::ResponseOutput { items: blocks })
 }
 
 pub(crate) fn assistant_content(blocks: &[Value]) -> Value {

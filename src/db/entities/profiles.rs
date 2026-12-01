@@ -36,6 +36,13 @@ impl LlmTransport {
             Self::OpenAiChatCompletions | Self::OpenAiResponses | Self::AnthropicMessages => None,
         }
     }
+
+    pub(crate) fn effective_endpoint(self, configured: Option<&str>) -> &str {
+        configured.unwrap_or(match self {
+            Self::OpenAiChatCompletions | Self::OpenAiResponses => "https://api.openai.com/v1",
+            Self::AnthropicMessages => "https://api.anthropic.com/v1",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -458,6 +465,12 @@ pub struct ProviderSnapshot {
     pub headers: FrozenHeaders,
 }
 
+impl ProviderSnapshot {
+    pub(crate) fn effective_endpoint(&self) -> &str {
+        self.transport.effective_endpoint(self.endpoint.as_deref())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConfigRef {
     pub id: ConfigId,
@@ -593,6 +606,13 @@ pub enum FrozenDecisionConfig {
 }
 
 impl FrozenDecisionConfig {
+    pub(crate) fn endpoint(&self) -> Option<&str> {
+        match self {
+            Self::Native(config) => config.endpoint.as_deref(),
+            Self::Generative(config, _) => Some(config.llm.provider.effective_endpoint()),
+        }
+    }
+
     pub fn model_ref(&self) -> ConfigRef {
         match self {
             Self::Native(config) => config.model_ref,

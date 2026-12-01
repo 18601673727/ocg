@@ -157,7 +157,7 @@ function AppShellContent(props: AppShellProps) {
   const conversationList = useOcgRuntimeSnapshot((snapshot) => snapshot.conversationList);
   const session = createMemo(() => sessions().find((session) => session.id === sessionId()));
   const inspectorAvailable = useOcgRuntimeSnapshot((snapshot) =>
-    Boolean(session()?.sessionId && (snapshot.messagesBySession[session()!.id]?.length ?? 0) > 0),
+    Boolean(session()?.tipJobId && (snapshot.messagesBySession[session()!.id]?.length ?? 0) > 0),
   );
   const inspectorMessages = useOcgRuntimeSnapshot((snapshot) =>
     location().view === "chat" && inspectorOpen() && session()
@@ -361,14 +361,14 @@ function AppShellContent(props: AppShellProps) {
   );
 
   createEffect(
-    () => [location().view, location().chain, ancestors().length, opening(), session()?.sessionId],
+    () => [location().view, location().chain, ancestors().length, opening(), session()?.tipJobId],
     () => {
       if (
         location().view === "chat" &&
         !location().chain &&
         ancestors().length <= 1 &&
         !opening() &&
-        session()?.sessionId
+        session()?.tipJobId
       ) {
         const chain = ancestors().length ? ancestors() : [session()!.conversationId!];
         if (!chain[0]) return;
@@ -508,7 +508,7 @@ function AppShellContent(props: AppShellProps) {
       if (!allowed) return;
       const selected = sessions().find((session) => session.id === id);
       setSessionId(id);
-      goDirect("chat", selected?.sessionId ?? null, id);
+      goDirect("chat", selected?.tipJobId ?? null, id);
     });
   }
   function goHome() {

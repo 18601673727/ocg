@@ -204,8 +204,6 @@ export const zh: Dictionary = {
   "context.queued": "准备任务已排队；原始历史记录已保留。",
   "context.retry": "重试同一请求",
   "context.preparedMode": "预测模式：{mode}",
-  "decision.modelsTitle": "决策模型",
-  "decision.modelsDescription": "在模型页面统一管理专用决策模型与生成式模型。",
   "decision.title": "决策配置",
   "decision.description": "配置可复用的决策指令，并选择模型页面中已配置的模型。执行权限：无。",
   "decision.model": "决策模型",
@@ -214,9 +212,7 @@ export const zh: Dictionary = {
   "decision.addModels": "前往模型配置",
   "decision.agent": "决策配置",
   "decision.name": "名称",
-  "decision.modelId": "提供方模型标识",
   "decision.endpoint": "提供方地址",
-  "decision.credential": "新 API 凭据（可选）",
   "decision.instructions": "指令",
   "decision.inputOnly": "上下文访问：仅输入。不提供工作区及工具执行。",
   "decision.capabilities": "决策能力",
@@ -367,6 +363,7 @@ export const zh: Dictionary = {
   "settings.projects.commands": "命令",
   "settings.projects.commandName": "命令名称",
   "settings.projects.commandArgv": "参数（每行一个）",
+  "settings.projects.commandArgvEscapes": "用 \\n 表示换行、\\r 表示回车、\\\\ 表示反斜杠。",
   "settings.projects.addCommand": "添加命令",
   "settings.projects.addGroups": "添加命令组",
   "settings.projects.commandGroupsNote":
@@ -409,6 +406,8 @@ export const zh: Dictionary = {
   "settings.projects.refusal.rootOverlaps":
     "此根目录与另一项目的根目录相同、包含该根目录或位于其内部。",
   "settings.projects.refusal.invalidCommands": "命令无效：{detail}",
+  "settings.projects.refusal.changed":
+    "编辑期间项目已更改。请重新加载，以最新项目替换当前草稿，然后核对并重新应用修改。",
   "settings.projects.refusal.notFound": "此项目已不存在。请刷新列表。",
   "settings.projects.refusal.invalidRequest":
     "请检查字段：名称需为 1 至 128 字节，描述最多 1024 字节，且不能包含控制字符。",
@@ -1232,7 +1231,7 @@ export const zh: Dictionary = {
   "settings.llm.protocolLabel": "API 协议",
   "settings.llm.executionUnavailable": "当前版本不支持执行",
   "settings.llm.protocol": "协议：{protocol} · 端点：{endpoint}",
-  "settings.llm.defaultEndpoint": "https://api.openai.com/v1/chat/completions（默认）",
+  "settings.llm.defaultEndpoint": "协议默认端点",
   "settings.llm.executors": "执行器：{executors}",
   "settings.llm.editTitle": "编辑模型（{id}）",
   "settings.agent.conflict":
@@ -1244,7 +1243,7 @@ export const zh: Dictionary = {
   "settings.llm.namePlaceholder": "例如：OpenAI GPT-4o",
   "settings.llm.model": "模型标识",
   "settings.llm.modelPlaceholder": "例如：gpt-4o",
-  "settings.llm.endpoint": "API 端点（HTTPS，可选 — 留空使用默认 OpenAI 端点）",
+  "settings.llm.endpoint": "API 端点（可选，留空时使用所选协议的默认端点）",
   "settings.llm.endpointPlaceholder": "例如：https://api.openai.com/v1/chat/completions",
   "settings.llm.credentialReference": "凭据引用（可选的环境变量/密钥名）",
   "settings.llm.credentialPlaceholder": "例如：OPENAI_API_KEY",

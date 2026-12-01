@@ -27,7 +27,7 @@ mod rows;
 mod scheduled_external;
 mod schema;
 mod settlement;
-pub(crate) use settlement::read_recurrence_delay;
+pub(crate) use settlement::{claim_due_recurrences, read_recurrence_delay};
 mod state;
 
 pub(crate) use allocations::{

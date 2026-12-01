@@ -36,50 +36,56 @@ function App() {
   const [health, setHealth] = createSignal<OperatorConsoleProps["health"]>(null);
   const [signingOut, setSigningOut] = createSignal(false);
   const [signOutErrorCode, setSignOutErrorCode] = createSignal<string | null>(null);
-  let csrf = "";
-  const client = createApiClient({
-    baseUrl: window.location.origin,
-    fetch: window.fetch.bind(window),
-    csrfToken: () => csrf,
-  });
+  const newClient = () =>
+    createApiClient({
+      baseUrl: window.location.origin,
+      fetch: window.fetch.bind(window),
+      csrfToken: () => session()?.csrfToken ?? "",
+    });
+  const [client, setClient] = createSignal(newClient());
 
   const initial = new AbortController();
   function openSession(signed: OperatorSession) {
-    csrf = signed.csrfToken;
     setSession(signed);
     setPhase("in");
   }
 
   function leaveSession(next: "out" | "token" | "unreachable") {
-    csrf = "";
+    if (session()) {
+      client().close();
+      setClient(newClient());
+    }
     setSession(null);
     setHealth(null);
     setPhase(next);
   }
 
-  void client.probeSession(initial.signal).then(
-    (signed) => {
-      if (initial.signal.aborted) return;
-      if (signed) openSession(signed);
-      else leaveSession("token");
-    },
-    () => {
-      if (!initial.signal.aborted) leaveSession("unreachable");
-    },
-  );
+  void client()
+    .probeSession(initial.signal)
+    .then(
+      (signed) => {
+        if (initial.signal.aborted) return;
+        if (signed) openSession(signed);
+        else leaveSession("token");
+      },
+      () => {
+        if (!initial.signal.aborted) leaveSession("unreachable");
+      },
+    );
   async function signIn(token: string) {
-    const signed = await client.signInWithToken(token, initial.signal);
+    const signed = await client().signInWithToken(token, initial.signal);
     if (!initial.signal.aborted) openSession(signed);
   }
   onCleanup(() => {
     initial.abort();
-    client.close();
+    client().close();
   });
 
   createEffect(
     () => phase() === "in" && !signingOut(),
     (active) => {
       if (!active) return;
+      const activeClient = client();
       const controller = new AbortController();
       const { signal } = controller;
       let reading = false;
@@ -88,14 +94,14 @@ function App() {
         if (reading) return;
         reading = true;
         try {
-          const answer = await client.readHealth(signal);
+          const answer = await activeClient.readHealth(signal);
           if (!signal.aborted) setHealth(answer);
         } catch (error: unknown) {
           if (signal.aborted) return;
           setHealth(null);
           if (!unauthorized(error)) return;
           try {
-            const renewed = await client.probeSession(signal);
+            const renewed = await activeClient.probeSession(signal);
             if (signal.aborted) return;
             if (!renewed) {
               leaveSession("token");
@@ -107,7 +113,7 @@ function App() {
             return;
           }
           try {
-            const answer = await client.readHealth(signal);
+            const answer = await activeClient.readHealth(signal);
             if (!signal.aborted) setHealth(answer);
           } catch (retry: unknown) {
             if (!signal.aborted && unauthorized(retry)) leaveSession("unreachable");
@@ -117,7 +123,7 @@ function App() {
         }
       };
 
-      const unsubscribe = client.subscribeCatalog(
+      const unsubscribe = activeClient.subscribeCatalog(
         () => void read(),
         () => {
           if (!signal.aborted) setHealth(null);
@@ -139,7 +145,7 @@ function App() {
     setSignOutErrorCode(null);
     const revoke = async () => {
       try {
-        return await client.signOutBrowserSession(initial.signal);
+        return await client().signOutBrowserSession(initial.signal);
       } catch (error: unknown) {
         if (unauthorized(error)) return null;
         throw error;
@@ -149,7 +155,7 @@ function App() {
       let next = await revoke();
       if (initial.signal.aborted) return;
       if (next === null) {
-        const renewed = await client.probeSession(initial.signal);
+        const renewed = await client().probeSession(initial.signal);
         if (initial.signal.aborted) return;
         if (renewed) {
           openSession(renewed);
@@ -174,7 +180,7 @@ function App() {
           <I18nProvider fallback={<SessionLoading />}>
             <OperatorConsole
               phase={currentPhase()}
-              client={client}
+              client={client()}
               health={health()}
               sessionExpiresAtUs={session()?.expiresAtUs ?? null}
               signingOut={signingOut()}

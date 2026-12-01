@@ -12,5 +12,3 @@ pub use request::{
     MAX_TOOL_CALLS, MAX_TOOLS, MessageContentWire, ToolWire,
 };
 pub use stream::{CompletedToolCall, InvalidToolCall, ToolCallAssembler};
-
-pub(crate) const DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";

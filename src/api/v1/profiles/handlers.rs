@@ -157,10 +157,7 @@ async fn prepare_model_save(
             let target_endpoint = if kind == ConfigKind::DecisionModel {
                 endpoint.as_deref()
             } else {
-                Some(crate::ai::providers::effective_provider_endpoint(
-                    endpoint.as_deref(),
-                    connection_protocol,
-                ))
+                Some(connection_protocol.effective_endpoint(endpoint.as_deref()))
             };
             if let Some(target_endpoint) = target_endpoint {
                 validate_credential_origin(database, reference, target_endpoint, false).await?;

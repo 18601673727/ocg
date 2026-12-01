@@ -2061,6 +2061,7 @@ pub(super) fn routed_step_recovery(
                 Some(
                     "provider_rejected"
                         | "responses_terminal_failure"
+                        | "provider_terminal_failure"
                         | "not_delivered"
                         | "not_sent"
                         | "build_failed"

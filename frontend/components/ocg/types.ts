@@ -6,7 +6,7 @@ export type ChatSession = {
   workType: WorkType;
   updatedAt: string;
   projectId?: string;
-  sessionId?: string;
+  tipJobId?: string;
   agentProfile?: string;
   llmProfile?: string;
   reasoningEffort?: string | null;

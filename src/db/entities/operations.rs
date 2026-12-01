@@ -82,6 +82,8 @@ pub enum Violation {
     ProjectMismatch,
     #[error("the Project root overlaps the root of {project}")]
     ProjectRootOverlap { project: ProjectId },
+    #[error("the Project changed after it was read")]
+    ProjectChanged,
     #[error("{0} not found")]
     NotFound(RecordRef),
     #[error("{config} is a {found:?} config, not a {expected:?} config")]

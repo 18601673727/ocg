@@ -817,7 +817,7 @@ export function OcgSidebar(props: OcgSidebarProps) {
                               const pinId = session.conversationId ?? session.id;
                               const isPinned = selectedPinnedTogglePinned().pinned.has(pinId);
                               const hasActions = Boolean(
-                                (session.sessionId && (props.onRename || props.onHide)) ||
+                                (session.tipJobId && (props.onRename || props.onHide)) ||
                                   (props.api && session.conversationId && !session.settled),
                               );
                               const actions =
@@ -872,7 +872,7 @@ export function OcgSidebar(props: OcgSidebarProps) {
                                       type="button"
                                       onClick={() => props.onSelect(session.id)}
                                       onDblClick={() => {
-                                        if (props.onRename && session.sessionId)
+                                        if (props.onRename && session.tipJobId)
                                           openRename(session.id, session.title || "", "session");
                                       }}
                                       aria-current={active ? "true" : undefined}
@@ -951,7 +951,7 @@ export function OcgSidebar(props: OcgSidebarProps) {
                                               </button>
                                             </DropdownMenuTrigger>
                                             <DropdownMenuContent align="end">
-                                              {props.onRename && session.sessionId && (
+                                              {props.onRename && session.tipJobId && (
                                                 <DropdownMenuItem
                                                   onSelect={() =>
                                                     openRename(
@@ -964,7 +964,7 @@ export function OcgSidebar(props: OcgSidebarProps) {
                                                   {i18n.t("sidebar.renameChat")}
                                                 </DropdownMenuItem>
                                               )}
-                                              {props.onHide && session.sessionId && (
+                                              {props.onHide && session.tipJobId && (
                                                 <DropdownMenuItem
                                                   onSelect={() => openHide(session, jobState)}
                                                 >

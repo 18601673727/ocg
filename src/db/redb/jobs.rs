@@ -2089,7 +2089,7 @@ impl Batch {
             rec.phase = RecurrencePhase::Halted {
                 reason: RecurrenceHalt::Closed,
             };
-            self.insert(RECURRENCES, root.get(), rec.encode().as_slice())?;
+            self.put_recurrence(root, &rec)?;
         }
         Ok(())
     }

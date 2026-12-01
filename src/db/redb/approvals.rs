@@ -459,8 +459,7 @@ impl Batch {
                 reason,
             ));
         }
-        project.updated_at = self.now;
-        self.insert_project(&project)?;
+        self.save_project_update(project)?;
         Ok(registered)
     }
 

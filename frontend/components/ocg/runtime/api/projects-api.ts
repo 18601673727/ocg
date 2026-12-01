@@ -18,6 +18,7 @@ export type ProjectCreate = {
 };
 
 export type ProjectUpdate = {
+  expected_updated_at_us: number;
   name: string;
   description: string | null;
   commands: ProjectCommand[];
@@ -81,7 +82,7 @@ export function createProjectsApi(send: Send) {
     async configureProjectDecision(
       projectId: string,
       config:
-        | Api.ProjectDecisionConfig
+        | (Api.ProjectDecisionConfig & { expected_updated_at_us?: number })
         | Pick<Api.ProjectDecisionConfig, "minimum_confidence">
         | Pick<Api.ProjectDecisionConfig, "decision_profile">,
       signal?: AbortSignal,

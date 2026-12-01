@@ -217,14 +217,12 @@ async fn exchange(
     announced: &mut bool,
 ) -> Result<ProviderExecutionResult, ProviderExecutionError> {
     let provider = &frozen.llm.provider;
-    let (base, resource) = match provider.transport {
-        LlmTransport::OpenAiChatCompletions => {
-            (openai_compatible::DEFAULT_ENDPOINT, "chat/completions")
-        }
-        LlmTransport::OpenAiResponses => (openai_compatible::DEFAULT_ENDPOINT, "responses"),
-        LlmTransport::AnthropicMessages => (anthropic::DEFAULT_ENDPOINT, "messages"),
+    let resource = match provider.transport {
+        LlmTransport::OpenAiChatCompletions => "chat/completions",
+        LlmTransport::OpenAiResponses => "responses",
+        LlmTransport::AnthropicMessages => "messages",
     };
-    let endpoint = endpoint(provider.endpoint.as_deref().unwrap_or(base), resource)?;
+    let endpoint = endpoint(provider.effective_endpoint(), resource)?;
     let (response, started, redactor) = super::providers::send(
         endpoint,
         (provider.credential_ref.as_deref(), &provider.headers),
@@ -290,13 +288,11 @@ async fn exchange(
                 .as_deref()
                 .map(|reason| redactor.text(reason));
         }
-        if let Some(output) = &mut result.response_output
-            && let Some(mut failure) = output.failure.take()
-        {
+        if let Some(mut failure) = result.failure.take() {
             if conversation.carries_images() {
                 failure.message = "provider terminated the image request".to_owned();
             }
-            output.failure = Some(redactor.failure(failure));
+            result.failure = Some(redactor.failure(failure));
         }
         result
     })
@@ -819,28 +815,7 @@ async fn parse_stream_body(
                     ),
                 },
             )?;
-            if event
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|choices| choices.first())
-                .and_then(|choice| choice.get("delta"))
-                .is_some_and(|delta| {
-                    ["content", "reasoning_content", "reasoning"]
-                        .iter()
-                        .any(|key| {
-                            delta
-                                .get(key)
-                                .and_then(Value::as_str)
-                                .is_some_and(|text| !text.is_empty())
-                        })
-                        || delta
-                            .get("tool_calls")
-                            .and_then(Value::as_array)
-                            .is_some_and(|calls| !calls.is_empty())
-                })
-            {
-                saw_delta = true;
-            }
+            saw_delta |= !delta.is_empty() || !response.tool_calls.is_empty();
             for (kind, delta) in delta {
                 output.buffer(kind, (0, 0), &delta).await.map_err(|error| {
                     local_stop(
@@ -854,6 +829,7 @@ async fn parse_stream_body(
         }
     }
     let mut response_output = None;
+    let mut failure = None;
     let mut anthropic_blocks = None;
     let terminal = match format {
         ResponseFormat::ResponsesJson => Some(serde_json::from_slice(&buffer).map_err(|_| {
@@ -889,7 +865,19 @@ async fn parse_stream_body(
             saw_event = true;
             None
         }
-        ResponseFormat::ChatSse => None,
+        ResponseFormat::ChatSse => {
+            if response.finish_reason == Some(ChatFinishReason::Error) {
+                // A failed completion can end partway through a tool call.
+                response.tool_calls = ToolCallAssembler::default();
+                failure = Some(ProviderFailure {
+                    message: "provider ended the chat completion with an error".to_owned(),
+                    provider_code: response.raw_finish_reason.clone(),
+                    request_id: request_id.clone(),
+                    ..ProviderFailure::default()
+                });
+            }
+            None
+        }
     };
     if let Some(terminal) = terminal {
         response.usage = UsageCapture::responses_terminal(&terminal, output).await;
@@ -904,6 +892,7 @@ async fn parse_stream_body(
         response.finish_reason = Some(terminal.finish);
         response.raw_finish_reason = Some(terminal.detail);
         response_output = Some(terminal.output);
+        failure = terminal.failure;
         for (kind, part, delta) in terminal.remaining {
             output.buffer(kind, part, &delta).await.map_err(|error| {
                 local_stop(
@@ -974,6 +963,7 @@ async fn parse_stream_body(
         ttfb: first_byte.map_or(finished_in, |first| first.duration_since(started)),
         finished_in,
         response_output,
+        failure,
     })
 }
 
@@ -1067,6 +1057,7 @@ fn consume_event(
             .get("reasoning_content")
             .and_then(Value::as_str)
             .or_else(|| delta.get("reasoning").and_then(Value::as_str))
+            .filter(|value| !value.is_empty())
         {
             if response.output_bytes().saturating_add(value.len()) > max_output_bytes {
                 return Err(Refused::OutputLimit);
@@ -1074,7 +1065,11 @@ fn consume_event(
             response.reasoning_bytes += value.len();
             deltas.push((IntermediateOutputKind::Reasoning, value.to_owned()));
         }
-        if let Some(value) = delta.get("content").and_then(Value::as_str) {
+        for value in ["content", "refusal"]
+            .iter()
+            .filter_map(|key| delta.get(key).and_then(Value::as_str))
+            .filter(|value| !value.is_empty())
+        {
             if response.output_bytes().saturating_add(value.len()) > max_output_bytes {
                 return Err(Refused::OutputLimit);
             }

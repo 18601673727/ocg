@@ -274,14 +274,18 @@ pub(crate) fn create_project(batch: &mut Batch, mut project: Project) -> OpResul
 pub(crate) fn update_project(
     batch: &mut Batch,
     id: ProjectId,
+    expected: Timestamp,
     name: String,
     description: Option<String>,
     commands: Vec<ProjectCommand>,
-) -> OpResult<()> {
+) -> OpResult<ProjectRecord> {
     if let Err(reason) = validate_project_commands(&commands) {
         return batch.reject(Violation::InvalidValue("commands", reason));
     }
     let mut record = batch.require_project_record(id)?;
+    if record.updated_at != expected {
+        return batch.reject(Violation::ProjectChanged);
+    }
     record.name = name;
     record.description = description;
     let mut commands = commands;
@@ -319,9 +323,7 @@ pub(crate) fn update_project(
         return batch.reject(Violation::InvalidValue("commands", reason));
     }
     record.commands = commands;
-    record.updated_at = batch.now();
-    batch.insert_project(&record)?;
-    Ok(())
+    batch.save_project_update(record)
 }
 
 pub(crate) fn configure_project_decision(
@@ -332,10 +334,7 @@ pub(crate) fn configure_project_decision(
 ) -> OpResult<ProjectRecord> {
     let mut project = batch.require_project_record(id)?;
     if project.updated_at != expected {
-        return batch.reject(Violation::InvalidValue(
-            "decision",
-            "project changed; refresh and retry",
-        ));
+        return batch.reject(Violation::ProjectChanged);
     }
     if let Some(policy) = &mut assignment {
         if policy.minimum_confidence_millis > 1000 {
@@ -361,10 +360,8 @@ pub(crate) fn configure_project_decision(
         }
     };
     project.decision = assignment;
-    project.updated_at = batch.now();
-    batch.insert_project(&project)?;
     batch.wake_scheduler();
-    Ok(project)
+    batch.save_project_update(project)
 }
 
 fn require_conversation(batch: &mut Batch, id: JobId) -> OpResult<()> {

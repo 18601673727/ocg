@@ -16,6 +16,13 @@ export function nextCommandDraftId(seen: readonly { id: string }[]): string {
   return `command-${candidate}`;
 }
 
+// A physical line is one argument. Escape line endings before they enter the textarea.
+export function formatCommandArgv(argv: readonly string[]): string {
+  return argv
+    .map((arg) => arg.replaceAll("\\", "\\\\").replaceAll("\r", "\\r").replaceAll("\n", "\\n"))
+    .join("\n");
+}
+
 export function toCommandDrafts(
   commands: readonly {
     name: string;
@@ -28,7 +35,7 @@ export function toCommandDrafts(
   return commands.map((cmd, index) => ({
     id: `command-${index + 1}`,
     name: cmd.name,
-    argvText: cmd.argv.join("\n"),
+    argvText: formatCommandArgv(cmd.argv),
     owner: cmd.owner ?? "user",
     status: cmd.status ?? "allowed",
     proposalJob: cmd.proposal_job,
@@ -42,7 +49,11 @@ export function toProjectCommands(commands: readonly CommandDraft[]): ProjectCom
     status: cmd.status ?? "allowed",
     argv: cmd.argvText
       .split("\n")
-      .map((line) => line.replace(/\r$/, ""))
-      .filter((line) => line.trim().length > 0),
+      .filter((line) => line.length > 0)
+      .map((line) =>
+        line.replace(/\\([\\rn])/g, (_, escaped: string) =>
+          escaped === "r" ? "\r" : escaped === "n" ? "\n" : "\\",
+        ),
+      ),
   }));
 }

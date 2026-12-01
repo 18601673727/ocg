@@ -440,12 +440,26 @@ impl DatabaseHandle {
         if next != Some(std::time::Duration::ZERO) || limit == 0 {
             return Ok(next);
         }
-        self.write_declinable(
-            limit,
-            |_| 4096,
-            OperationKind::ClaimExecution,
-            redb::Batch::claim_due_recurrences,
-        )
+        let stops = self.native_stops();
+        self.submit(|reply| {
+            Command::custom(
+                limit,
+                reply,
+                |_| 4096,
+                move |limit, reply, db, operation, commit| {
+                    let (outcome, declined) =
+                        redb::claim_due_recurrences(db, operation.epoch, commit, limit, stops);
+                    settle(
+                        operation,
+                        commit,
+                        OperationKind::ClaimExecution,
+                        reply,
+                        outcome,
+                        declined,
+                    )
+                },
+            )
+        })
         .await
     }
 }

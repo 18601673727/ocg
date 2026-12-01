@@ -644,7 +644,7 @@ impl<'a> ScheduledExternalTarget<'a> {
         }
         let parameters = &frozen.llm.config.parameters;
         Some(Self {
-            endpoint: ApprovedEndpoint::parse(provider.endpoint.as_deref()?).ok()?,
+            endpoint: ApprovedEndpoint::parse(provider.effective_endpoint()).ok()?,
             credential_ref: provider.credential_ref.as_deref()?,
             model: &frozen.llm.config.model,
             max_output_tokens: parameters

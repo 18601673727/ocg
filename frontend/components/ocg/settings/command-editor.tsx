@@ -14,7 +14,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { ariaState, type View } from "@/lib/ui-state";
 import { type I18nKey, useI18n } from "../i18n";
 import type { ProjectCommand } from "../runtime/api-client";
-import { type CommandDraft, nextCommandDraftId, toProjectCommands } from "./command-drafts";
+import {
+  type CommandDraft,
+  formatCommandArgv,
+  nextCommandDraftId,
+  toProjectCommands,
+} from "./command-drafts";
 
 type CommandGroup = {
   id: string;
@@ -93,15 +98,20 @@ export function CommandEditor(props: {
   const [presetsOpen, setPresetsOpen] = createSignal(false);
   const [selectedGroup, setSelectedGroup] = createSignal("git");
   const [packageManager, setPackageManager] = createSignal("pnpm");
-  const group = COMMAND_GROUPS.find((item) => item.id === selectedGroup()) ?? COMMAND_GROUPS[0];
-  const presets =
-    group.id === "node"
+  const group = createMemo(
+    () => COMMAND_GROUPS.find((item) => item.id === selectedGroup()) ?? COMMAND_GROUPS[0],
+  );
+  const presets = createMemo(() =>
+    group().id === "node"
       ? ["build", "lint", "test"].map((script) => ({
           name: `${packageManager()}_${script}`,
           argv: [packageManager(), "run", script],
         }))
-      : group.commands;
-  const missing = presets.filter((preset) => !hasPreset(props.commands, preset));
+      : group().commands,
+  );
+  const missing = createMemo(() =>
+    presets().filter((preset) => !hasPreset(props.commands, preset)),
+  );
   const capacity = createMemo(
     () =>
       32 -
@@ -136,16 +146,16 @@ export function CommandEditor(props: {
   );
 
   function addGroup() {
-    if (!missing.length || missing.length > capacity()) return;
+    if (!missing().length || missing().length > capacity()) return;
     const next = [...props.commands];
-    for (const preset of missing) {
+    for (const preset of missing()) {
       const blockedIndex = next.findIndex(
         (command) => command.status === "blocked" && command.name === preset.name,
       );
       const emptyIndex = blockedIndex >= 0 ? blockedIndex : next.findIndex(isEmpty);
       const draft = {
         name: preset.name,
-        argvText: preset.argv.join("\n"),
+        argvText: formatCommandArgv(preset.argv),
         status: "allowed" as const,
         owner: "user" as const,
       };
@@ -201,8 +211,8 @@ export function CommandEditor(props: {
                   {COMMAND_GROUPS.map((item) => (
                     <Button
                       type="button"
-                      variant={item.id === group.id ? "selected" : "ghost"}
-                      aria-pressed={ariaState(item.id === group.id)}
+                      variant={item.id === group().id ? "selected" : "ghost"}
+                      aria-pressed={ariaState(item.id === group().id)}
                       class="h-auto justify-start px-3 py-3 text-left whitespace-normal tracking-normal normal-case"
                       onClick={() => setSelectedGroup(item.id)}
                     >
@@ -211,8 +221,8 @@ export function CommandEditor(props: {
                   ))}
                 </div>
                 <div class="min-w-0 space-y-3">
-                  <p class="text-sm text-muted-foreground">{i18n.t(group.description)}</p>
-                  {group.id === "node" && (
+                  <p class="text-sm text-muted-foreground">{i18n.t(group().description)}</p>
+                  {group().id === "node" && (
                     <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
                       <span>{i18n.t("settings.projects.packageManager")}</span>
                       <div
@@ -236,7 +246,7 @@ export function CommandEditor(props: {
                     </div>
                   )}
                   <div class="divide-y divide-border rounded-md border border-border">
-                    {presets.map((preset) => (
+                    {presets().map((preset) => (
                       <div class="flex items-start gap-2 px-3 py-2">
                         <div class="min-w-0 flex-1">
                           <div class="text-xs font-medium">{preset.name}</div>
@@ -258,20 +268,20 @@ export function CommandEditor(props: {
               <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
                 <p class="text-xs text-muted-foreground" role="status">
                   {i18n.t(
-                    missing.length > capacity()
+                    missing().length > capacity()
                       ? "settings.projects.commandGroupCapacity"
                       : "settings.projects.commandGroupCount",
-                    { count: missing.length, available: capacity() },
+                    { count: missing().length, available: capacity() },
                   )}
                 </p>
                 <Button
                   type="button"
                   size="sm"
-                  disabled={props.disabled || !missing.length || missing.length > capacity()}
+                  disabled={props.disabled || !missing().length || missing().length > capacity()}
                   onClick={addGroup}
                 >
                   {i18n.t(
-                    missing.length
+                    missing().length
                       ? "settings.projects.addGroup"
                       : "settings.projects.commandPresetExists",
                   )}
@@ -430,6 +440,7 @@ export function CommandEditor(props: {
                         class="max-h-48 resize-y overflow-y-auto font-mono text-xs [field-sizing:fixed]"
                         spellcheck="false"
                       />
+                      <span>{i18n.t("settings.projects.commandArgvEscapes")}</span>
                     </label>
                   </div>
                 )}

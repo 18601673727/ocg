@@ -3,11 +3,12 @@ import { createEffect, createMemo, createSignal } from "solid-js";
 import type { Project } from "@/components/ocg/contracts";
 import { Pill } from "@/components/ocg/primitives";
 import { DismissibleNotice } from "@/components/ocg/primitives/dismissible-notice";
-import type {
-  ApiClient,
-  ProjectCommand,
-  ProjectCreate,
-  ProjectUpdate,
+import {
+  type ApiClient,
+  ApiError,
+  type ProjectCommand,
+  type ProjectCreate,
+  type ProjectUpdate,
 } from "@/components/ocg/runtime/api-client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -64,6 +65,7 @@ export function ProjectsSection(props: { client: ApiClient }) {
   const [description, setDescription] = createSignal("");
   const [commands, setCommands] = createSignal<CommandDraft[]>([]);
   const [saving, setSaving] = createSignal(false);
+  const [stale, setStale] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<string | null>(null);
 
@@ -74,6 +76,7 @@ export function ProjectsSection(props: { client: ApiClient }) {
         if (!signal?.aborted) {
           setProjects(loaded);
           setLoadError(null);
+          return loaded;
         }
       })
       .catch((err: unknown) => {
@@ -89,13 +92,21 @@ export function ProjectsSection(props: { client: ApiClient }) {
     },
   );
 
-  const managementChanged = (updated: Project) => {
+  const managementChanged = (original: Project, updated: Project) => {
     setProjects((previous) =>
-      previous.map((project) => (project.id === updated.id ? updated : project)),
+      previous.map((project) =>
+        project.id === updated.id && project.updated_at_us <= updated.updated_at_us
+          ? updated
+          : project,
+      ),
     );
-    setEditingProject(updated);
-    setCommands(toCommandDrafts(updated.commands));
+    // A policy-only write leaves the name, description and any command drafts intact.
+    if (editingProject() === original) setEditingProject(updated);
   };
+  function projectChanged() {
+    setStale(true);
+    setError(i18n.t("settings.projects.refusal.changed"));
+  }
   const commandsDirty = createMemo(() =>
     editingProject()
       ? JSON.stringify(toProjectCommands(commands())) !==
@@ -110,13 +121,10 @@ export function ProjectsSection(props: { client: ApiClient }) {
     setDescription("");
     setCommands([]);
     setError(null);
+    setStale(false);
   }
 
-  function startEdit(project: Project) {
-    if (editingProject()?.id === project.id) {
-      resetForm();
-      return;
-    }
+  function editProject(project: Project) {
     setEditingProject(project);
     setName(project.name);
     setRoot(project.root);
@@ -124,10 +132,25 @@ export function ProjectsSection(props: { client: ApiClient }) {
     setCommands(toCommandDrafts(project.commands));
     setError(null);
     setNotice(null);
+    setStale(false);
+  }
+
+  async function reloadProject() {
+    const original = editingProject();
+    if (!original || saving()) return;
+    setSaving(true);
+    try {
+      const projects = await loadProjects();
+      const latest = projects?.find((project) => project.id === original.id);
+      if (latest && editingProject() === original) editProject(latest);
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function handleSave(e: FormEvent) {
     e.preventDefault();
+    if (saving() || stale()) return;
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -137,13 +160,15 @@ export function ProjectsSection(props: { client: ApiClient }) {
     const finalCommands: ProjectCommand[] = toProjectCommands(commands());
 
     try {
-      if (editingProject()) {
+      const original = editingProject();
+      if (original) {
         const payload: ProjectUpdate = {
+          expected_updated_at_us: original.updated_at_us,
           name: name().trim(),
           description: finalDescription,
           commands: finalCommands,
         };
-        const updated = await props.client.updateProject(editingProject()!.id, payload);
+        const updated = await props.client.updateProject(original.id, payload);
         setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
         resetForm();
         setNotice(i18n.t("settings.projects.updatedNotice"));
@@ -160,7 +185,8 @@ export function ProjectsSection(props: { client: ApiClient }) {
         setNotice(i18n.t("settings.projects.createdNotice"));
       }
     } catch (err) {
-      setError(refusalText(i18n.t, err, PROJECT_REFUSALS));
+      if (err instanceof ApiError && err.code === "project_changed") projectChanged();
+      else setError(refusalText(i18n.t, err, PROJECT_REFUSALS));
     } finally {
       setSaving(false);
     }
@@ -189,7 +215,7 @@ export function ProjectsSection(props: { client: ApiClient }) {
               : i18n.t("settings.projects.createTitle")}
           </h3>
           {editingProject() ? (
-            <Button type="button" variant="ghost" size="xs" onClick={resetForm}>
+            <Button type="button" variant="ghost" size="xs" disabled={saving()} onClick={resetForm}>
               {i18n.t("settings.projects.cancelEdit")}
             </Button>
           ) : null}
@@ -200,6 +226,7 @@ export function ProjectsSection(props: { client: ApiClient }) {
             {i18n.t("settings.projects.name")}
             <Input
               value={name()}
+              disabled={saving()}
               onInput={(e) => setName(e.target.value)}
               placeholder={i18n.t("settings.projects.namePlaceholder")}
               spellcheck="false"
@@ -218,6 +245,7 @@ export function ProjectsSection(props: { client: ApiClient }) {
               {i18n.t("settings.projects.root")}
               <Input
                 value={root()}
+                disabled={saving()}
                 onInput={(e) => setRoot(e.target.value)}
                 placeholder={i18n.t("settings.projects.rootPlaceholder")}
                 spellcheck="false"
@@ -229,6 +257,7 @@ export function ProjectsSection(props: { client: ApiClient }) {
             {i18n.t("settings.projects.descriptionLabel")}
             <Textarea
               value={description()}
+              disabled={saving()}
               onInput={(e) => setDescription(e.target.value)}
               placeholder={i18n.t("settings.projects.descriptionPlaceholder")}
               rows={2}
@@ -244,8 +273,11 @@ export function ProjectsSection(props: { client: ApiClient }) {
             <ProjectDecisionConfigButton
               client={props.client}
               project={editingProject()}
-              disabled={saving() || commandsDirty()}
+              disabled={saving() || stale() || commandsDirty()}
               onChanged={managementChanged}
+              onConflict={(original) => {
+                if (editingProject() === original) projectChanged();
+              }}
             />
           }
         />
@@ -268,7 +300,17 @@ export function ProjectsSection(props: { client: ApiClient }) {
         ) : null}
 
         <div class="flex justify-end gap-2">
-          <Button type="submit" disabled={saving()}>
+          {stale() && (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={saving()}
+              onClick={() => void reloadProject()}
+            >
+              {i18n.t("common.reload")}
+            </Button>
+          )}
+          <Button type="submit" disabled={saving() || stale()}>
             {saving() ? i18n.t("settings.projects.saving") : i18n.t("settings.projects.save")}
           </Button>
         </div>
@@ -339,7 +381,10 @@ export function ProjectsSection(props: { client: ApiClient }) {
                   type="button"
                   variant="outline"
                   size="xs"
-                  onClick={() => startEdit(project)}
+                  disabled={saving()}
+                  onClick={() =>
+                    editingProject()?.id === project.id ? resetForm() : editProject(project)
+                  }
                 >
                   {editingProject()?.id === project.id
                     ? i18n.t("settings.projects.cancelEdit")

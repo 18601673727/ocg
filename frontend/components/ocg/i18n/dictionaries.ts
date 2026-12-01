@@ -237,9 +237,6 @@ export const en = {
   "context.queued": "Preparation queued; original history retained.",
   "context.retry": "Retry the same request",
   "context.preparedMode": "Prediction mode: {mode}",
-  "decision.modelsTitle": "Decision models",
-  "decision.modelsDescription":
-    "Configure native decision models here alongside generative models.",
   "decision.title": "Decision configurations",
   "decision.description":
     "Configure reusable decision instructions and select models from Models. Execution authority: None.",
@@ -250,9 +247,7 @@ export const en = {
   "decision.addModels": "Configure models",
   "decision.agent": "Decision Profile",
   "decision.name": "Name",
-  "decision.modelId": "Provider model ID",
   "decision.endpoint": "Provider endpoint",
-  "decision.credential": "New API credential (optional)",
   "decision.instructions": "Instructions",
   "decision.inputOnly": "Context access: Input Only. Workspace and tool execution are unavailable.",
   "decision.capabilities": "Decision primitives",
@@ -415,6 +410,8 @@ export const en = {
   "settings.projects.commands": "Commands",
   "settings.projects.commandName": "Command name",
   "settings.projects.commandArgv": "Arguments (one per line)",
+  "settings.projects.commandArgvEscapes":
+    "Use \\n for a line break, \\r for a carriage return, and \\\\ for a literal backslash.",
   "settings.projects.addCommand": "Add command",
   "settings.projects.addGroups": "Add command groups",
   "settings.projects.commandGroupsNote":
@@ -457,6 +454,8 @@ export const en = {
   "settings.projects.refusal.rootOverlaps":
     "This root equals, contains or lies inside another Project's root.",
   "settings.projects.refusal.invalidCommands": "The commands are not valid: {detail}",
+  "settings.projects.refusal.changed":
+    "This project changed while you were editing. Reload to replace this draft with the latest project, then review your changes.",
   "settings.projects.refusal.notFound": "This Project no longer exists. Refresh the list.",
   "settings.projects.refusal.invalidRequest":
     "Check the fields: a name of 1 to 128 bytes, a description of at most 1024 bytes, and no api characters.",
@@ -1329,7 +1328,7 @@ export const en = {
   "settings.llm.protocolLabel": "API protocol",
   "settings.llm.executionUnavailable": "Execution unavailable in this version",
   "settings.llm.protocol": "Protocol: {protocol} · Endpoint: {endpoint}",
-  "settings.llm.defaultEndpoint": "https://api.openai.com/v1/chat/completions (default)",
+  "settings.llm.defaultEndpoint": "Protocol default",
   "settings.llm.executors": "Executors: {executors}",
   "settings.llm.editTitle": "Edit Model ({id})",
   "settings.agent.conflict":
@@ -1341,8 +1340,7 @@ export const en = {
   "settings.llm.namePlaceholder": "e.g. OpenAI GPT-4o",
   "settings.llm.model": "Model Identifier",
   "settings.llm.modelPlaceholder": "e.g. gpt-4o",
-  "settings.llm.endpoint":
-    "API Endpoint (HTTPS, optional — leave blank for default OpenAI endpoint)",
+  "settings.llm.endpoint": "API endpoint (optional, defaults to the selected protocol’s endpoint)",
   "settings.llm.endpointPlaceholder": "e.g. https://api.openai.com/v1/chat/completions",
   "settings.llm.credentialReference": "Credential Reference (optional env/key name)",
   "settings.llm.credentialPlaceholder": "e.g. OPENAI_API_KEY",

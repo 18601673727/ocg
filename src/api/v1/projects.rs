@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use super::{INTERNAL, INVALID_REQUEST, Refusal, Reply, Shared, catalog, profiles, submissions};
 use crate::db::entities::{
-    Project, ProjectCommand, ProjectId, ProjectRecord, RecordRef, Violation,
+    Project, ProjectCommand, ProjectId, ProjectRecord, RecordRef, Timestamp, Violation,
 };
 use crate::db::{DatabaseError, DatabaseHandle};
 
@@ -68,6 +68,7 @@ struct ProjectCreateInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectUpdateInput {
+    expected_updated_at_us: Option<i64>,
     name: String,
     #[serde(deserialize_with = "present")]
     description: Option<String>,
@@ -223,6 +224,11 @@ const fn root_refusal(message: &'static str) -> Refusal {
 fn refusal(error: DatabaseError) -> Refusal {
     match error {
         DatabaseError::Rejected(Violation::ProjectRootOverlap { .. }) => PROJECT_ROOT_OVERLAPS,
+        DatabaseError::Rejected(Violation::ProjectChanged) => Refusal::new(
+            StatusCode::CONFLICT,
+            "project_changed",
+            "the Project changed after it was read; reload it and review your edits",
+        ),
         DatabaseError::Rejected(Violation::InvalidValue("commands", _)) => INVALID_COMMANDS,
         DatabaseError::Rejected(Violation::NotFound(RecordRef::Project(_))) => PROJECT_NOT_FOUND,
         other => profiles::map_mutation_error(other),
@@ -261,27 +267,31 @@ pub(super) async fn update(
     body: &[u8],
 ) -> Result<Reply, Refusal> {
     let wire: ProjectUpdateInput = serde_json::from_slice(body).map_err(|_| INVALID_REQUEST)?;
+    let expected = wire.expected_updated_at_us.ok_or(Refusal::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "project_revision_required",
+        "a Project update requires the expected_updated_at_us from the Project being edited",
+    ))?;
     if !submissions::text(&wire.name, submissions::MAX_NAME_BYTES) {
         return Err(INVALID_REQUEST);
     }
     let description = description(wire.description)?;
-    database
+    let record = database
         .update_project(
             id,
+            Timestamp::from_unix_micros(expected),
             wire.name,
             description,
             wire.commands.into_iter().map(Into::into).collect(),
         )
         .await
         .map_err(refusal)?;
-    let record = database.project(id).await?.ok_or(PROJECT_NOT_FOUND)?;
     Ok(Reply::ok(envelope(serde_json::json!(ProjectAnswerView {
         project: project_json(&record)
     }))))
 }
 
-#[derive(Deserialize, serde::Serialize, ts_rs::TS)]
-#[serde(deny_unknown_fields)]
+#[derive(serde::Serialize, ts_rs::TS)]
 #[ts(rename = "ProjectDecisionConfig")]
 pub(crate) struct ProjectDecisionInput {
     enabled: bool,
@@ -292,7 +302,12 @@ pub(crate) struct ProjectDecisionInput {
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum ProjectDecisionUpdate {
-    Configuration(ProjectDecisionInput),
+    Configuration {
+        enabled: bool,
+        decision_profile: Option<String>,
+        minimum_confidence: f64,
+        expected_updated_at_us: Option<i64>,
+    },
     Threshold {
         minimum_confidence: f64,
     },
@@ -323,11 +338,20 @@ pub(super) async fn configure_decision(
         .await?
         .ok_or(PROJECT_NOT_FOUND)?;
     let mut policy = record.decision_policy();
+    let mut expected = record.updated_at;
     let profile_change = match request {
-        ProjectDecisionUpdate::Configuration(config) => {
-            policy.enabled = config.enabled;
-            policy.minimum_confidence_millis = confidence_millis(config.minimum_confidence)?;
-            Some(config.decision_profile)
+        ProjectDecisionUpdate::Configuration {
+            enabled,
+            decision_profile,
+            minimum_confidence,
+            expected_updated_at_us,
+        } => {
+            if let Some(timestamp) = expected_updated_at_us {
+                expected = Timestamp::from_unix_micros(timestamp);
+            }
+            policy.enabled = enabled;
+            policy.minimum_confidence_millis = confidence_millis(minimum_confidence)?;
+            Some(decision_profile)
         }
         ProjectDecisionUpdate::Threshold { minimum_confidence } => {
             policy.enabled = true;
@@ -345,7 +369,7 @@ pub(super) async fn configure_decision(
     }
     let record = shared
         .database
-        .configure_project_decision(id, record.updated_at, Some(policy))
+        .configure_project_decision(id, expected, Some(policy))
         .await
         .map_err(refusal)?;
     Ok(Reply::ok(envelope(serde_json::json!(ProjectAnswerView {

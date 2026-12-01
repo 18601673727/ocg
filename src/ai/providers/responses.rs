@@ -5,31 +5,14 @@ use serde_json::{Value, json};
 use super::openai_compatible::{
     ChatConversation, ChatMessage, ChatRole, ContentPartWire, MessageContentWire, ToolCallAssembler,
 };
-use super::{ProviderExecutionError, ProviderExecutionResult, ResponseFacts, openai_compatible};
+use super::{ProviderExecutionError, ResponseFacts, openai_compatible};
 use crate::db::entities::{
-    ChatFinishReason, FinalResult, FrozenLlmConfig, IntermediateOutputKind, ModelCapability,
-    ProviderFailure,
+    ChatFinishReason, FrozenLlmConfig, IntermediateOutputKind, ModelCapability, ProviderFailure,
 };
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResponseOutput {
     pub(crate) items: Vec<Value>,
-    pub(crate) failure: Option<ProviderFailure>,
-}
-
-pub(crate) fn terminal_failure(result: &ProviderExecutionResult) -> Option<FinalResult> {
-    let failure = result.response_output.as_ref()?.failure.as_ref()?;
-    Some(FinalResult {
-        summary: Some(failure.message.clone()),
-        code: Some("responses_terminal_failure".to_owned()),
-        goal_reached: Some(false),
-        value: Some(json!({
-            "text": result.text,
-            "finish_reason": result.raw_finish_reason,
-            "provider_code": failure.provider_code,
-            "request_id": failure.request_id,
-        })),
-    })
 }
 
 pub(crate) fn request_body(
@@ -38,11 +21,7 @@ pub(crate) fn request_body(
 ) -> Result<Value, ProviderExecutionError> {
     let model = &frozen.config.model;
     let parameters = &frozen.config.parameters;
-    let endpoint = frozen
-        .provider
-        .endpoint
-        .as_deref()
-        .unwrap_or(openai_compatible::DEFAULT_ENDPOINT);
+    let endpoint = frozen.provider.effective_endpoint();
     let direct_openai = super::provider_uri(endpoint).is_some_and(|uri| {
         uri.scheme_str() == Some("https")
             && matches!(
@@ -225,6 +204,7 @@ type Delta = (IntermediateOutputKind, (u32, u32), String);
 
 pub(crate) struct Terminal {
     pub(crate) output: ResponseOutput,
+    pub(crate) failure: Option<ProviderFailure>,
     pub(crate) text: String,
     pub(crate) remaining: Vec<Delta>,
     pub(crate) calls: ToolCallAssembler,
@@ -476,7 +456,8 @@ impl Stream {
             }
         }
         Ok(Terminal {
-            output: ResponseOutput { items, failure },
+            output: ResponseOutput { items },
+            failure,
             text,
             remaining,
             calls,

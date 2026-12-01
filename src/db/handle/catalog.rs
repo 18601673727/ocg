@@ -381,20 +381,21 @@ impl DatabaseHandle {
     pub async fn update_project(
         &self,
         id: ProjectId,
+        expected: entities::Timestamp,
         name: String,
         description: Option<String>,
         commands: Vec<ProjectCommand>,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<ProjectRecord, DatabaseError> {
         self.write_sized(
-            (id, name, description, commands),
-            |(_, name, description, commands)| {
+            (id, expected, name, description, commands),
+            |(_, _, name, description, commands)| {
                 byte_count(name.len())
                     .saturating_add(text_bytes(description.as_deref()))
                     .saturating_add(command_bytes(commands))
             },
             OperationKind::UpdateProject,
-            |batch, (id, name, description, commands)| {
-                mutations::update_project(batch, id, name, description, commands)
+            |batch, (id, expected, name, description, commands)| {
+                mutations::update_project(batch, id, expected, name, description, commands)
             },
         )
         .await

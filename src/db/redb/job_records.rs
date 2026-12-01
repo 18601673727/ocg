@@ -715,6 +715,21 @@ impl Batch {
         self.insert(PROJECTS, record.id.get(), encode_project(record).as_slice())
     }
 
+    pub(crate) fn save_project_update(
+        &mut self,
+        mut record: ProjectRecord,
+    ) -> Result<ProjectRecord, BatchError> {
+        // Concurrent operations can share a batch timestamp, and the system clock can go back.
+        let Some(next) = record.updated_at.as_unix_micros().checked_add(1) else {
+            return self.reject(Violation::ValueOutOfRange("Project update timestamp"));
+        };
+        record.updated_at = self
+            .now
+            .max(crate::db::entities::Timestamp::from_unix_micros(next));
+        self.insert_project(&record)?;
+        Ok(record)
+    }
+
     pub(super) fn project_decisions_enabled(
         &mut self,
         project: Option<ProjectId>,

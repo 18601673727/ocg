@@ -3,7 +3,7 @@ use super::{
     IntermediateOutputKind, InvalidToolCall, MAX_OUTPUT_BYTES, NormalizedUsage, Pin,
     ProviderFailure, Timestamp, UsageFinality, Value,
 };
-use crate::db::entities::ChatFinishReason;
+use crate::db::entities::{ChatFinishReason, FinalResult, LlmTransport};
 use crate::network::http::LoopbackProxy;
 
 pub trait CredentialResolver: Send + Sync {
@@ -154,6 +154,7 @@ pub struct ProviderExecutionResult {
     pub ttfb: Duration,
     pub finished_in: Duration,
     pub(crate) response_output: Option<super::responses::ResponseOutput>,
+    pub(crate) failure: Option<ProviderFailure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +217,27 @@ impl From<crate::network::http::HttpError> for ProviderExecutionError {
 }
 
 impl ProviderExecutionResult {
+    pub(crate) fn terminal_failure(&self, transport: LlmTransport) -> Option<FinalResult> {
+        let failure = self.failure.as_ref()?;
+        let code = match transport {
+            LlmTransport::OpenAiResponses => "responses_terminal_failure",
+            LlmTransport::OpenAiChatCompletions | LlmTransport::AnthropicMessages => {
+                "provider_terminal_failure"
+            }
+        };
+        Some(FinalResult {
+            summary: Some(failure.message.clone()),
+            code: Some(code.to_owned()),
+            goal_reached: Some(false),
+            value: Some(serde_json::json!({
+                "text": self.text,
+                "finish_reason": self.raw_finish_reason,
+                "provider_code": failure.provider_code,
+                "request_id": failure.request_id,
+            })),
+        })
+    }
+
     pub fn admitted(self) -> Result<Self, ProviderExecutionError> {
         if let Some(refusal) = self.refused.iter().min_by_key(|refusal| refusal.index) {
             return Err(incomplete_tool_calls(

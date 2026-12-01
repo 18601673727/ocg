@@ -293,13 +293,13 @@ export const ChatScreen: Component<ChatScreenProps> = (props) => {
                   )}
                   <ConversationArtifacts sessionId={props.session.id} />
                   <ConversationCardStrip
-                    turn={props.session.sessionId}
+                    turn={props.session.tipJobId}
                     conversationId={props.session.conversationId}
                     onOpen={props.onOpenConversation}
                   />
                   <ConversationChildrenStrip
                     conversationId={props.session.conversationId}
-                    turn={props.session.sessionId}
+                    turn={props.session.tipJobId}
                     plan={selectedPlanPlanJobId().plan}
                     onOpen={props.onOpenConversation}
                   />

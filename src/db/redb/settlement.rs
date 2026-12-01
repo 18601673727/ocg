@@ -1,11 +1,14 @@
 use super::{StorageError, TxRead};
 use crate::db::entities::{
-    AppendedOutput, DependencyCondition, DependencyState, ExecutionEventKind, FrozenConfiguration,
-    FrozenExecutionConfig, JobId, JobSpec, MutableJobPhase, Origin, OutcomeCause, OutcomeKind,
-    OutcomeRecord, OutputKind, ProjectId, RecordRef, ToolCallRef, ToolDecision, ToolOutcome,
-    Violation,
+    Actor, AppendedOutput, DependencyCondition, DependencyState, ExecutionEventKind,
+    FrozenConfiguration, FrozenExecutionConfig, JobId, JobSpec, MutableJobInput, MutableJobPhase,
+    Origin, OutcomeCause, OutcomeKind, OutcomeRecord, OutputKind, ProjectId, RecordRef, Recurrence,
+    RecurrenceHalt, RecurrencePhase, ToolCallRef, ToolDecision, ToolOutcome, Violation,
 };
-use crate::db::redb::batch::{Batch, BatchError, Failure};
+use crate::db::redb::batch::{
+    Batch, BatchError, BatchFailure, BatchOutcome, Commit, Failure, run_batch_declinable,
+    run_batch_with,
+};
 use crate::db::redb::codec::Code;
 use crate::db::redb::jobs::{
     TurnMembership, decode_mutable_job, is_predictive_helper, mutable_priority,
@@ -37,6 +40,39 @@ pub(crate) fn read_recurrence_delay(database: &Database) -> Result<Option<Durati
         &reads::read(database)?,
         crate::db::entities::Timestamp::now().as_unix_micros(),
     )
+}
+
+pub(crate) fn claim_due_recurrences(
+    database: &Database,
+    epoch: u64,
+    commit: Commit,
+    limit: usize,
+    stops: crate::db::NativeStops,
+) -> (BatchOutcome<Option<Duration>>, bool) {
+    let mut refused = None;
+    let (outcome, declined) = run_batch_declinable(database, epoch, commit, |batch| {
+        batch.native_stops = Some(stops);
+        batch.claim_due_recurrences(limit, &mut refused)
+    });
+    // A refused submission can have already written its draft and idempotency key.
+    // The writer has rolled back the whole batch before recording the halt.
+    if let Some((due, conversation, mut rec)) = refused
+        && matches!(outcome.result, Err(BatchFailure::Rejected(_)))
+        && outcome.storage_failure.is_none()
+        && !outcome.needs_full_verification
+    {
+        let halt = run_batch_with(database, epoch, commit, |batch| {
+            batch.remove(RECURRENCE_DUE, (due, conversation.get()))?;
+            rec.phase = RecurrencePhase::Halted {
+                reason: RecurrenceHalt::ConfigUnavailable,
+            };
+            batch.put_recurrence(conversation, &rec)?;
+            let now = batch.now.as_unix_micros();
+            batch.step(|tx| recurrence_delay(tx, now))
+        });
+        return (halt, false);
+    }
+    (outcome, declined)
 }
 
 pub(super) fn recurrence_submission(
@@ -809,12 +845,24 @@ impl Batch {
         self.reject(Violation::PlanRequired)
     }
 
+    pub(super) fn put_recurrence(
+        &mut self,
+        conversation: JobId,
+        recurrence: &Recurrence,
+    ) -> Result<(), BatchError> {
+        self.catalog_changed = true;
+        self.insert(
+            RECURRENCES,
+            conversation.get(),
+            recurrence.encode().as_slice(),
+        )
+    }
+
     fn advance_recurrence_on_settlement(
         &mut self,
         job: &crate::db::entities::MutableJob,
         kind: OutcomeKind,
     ) -> Result<(), BatchError> {
-        use crate::db::entities::{Recurrence, RecurrenceHalt, RecurrencePhase};
         let Some(mut rec) = self.get(RECURRENCES, job.parent_id.get(), Recurrence::decode)? else {
             return Ok(());
         };
@@ -855,14 +903,14 @@ impl Batch {
             };
             rec.phase = RecurrencePhase::Halted { reason };
         }
-        self.insert(RECURRENCES, job.parent_id.get(), rec.encode().as_slice())
+        self.put_recurrence(job.parent_id, &rec)
     }
 
-    pub(crate) fn claim_due_recurrences(
+    fn claim_due_recurrences(
         &mut self,
         limit: usize,
+        refused: &mut Option<(i64, JobId, Recurrence)>,
     ) -> Result<ControlFlow<Option<Duration>, Option<Duration>>, BatchError> {
-        use crate::db::entities::{Recurrence, RecurrenceHalt, RecurrencePhase};
         let now_micros = self.now.as_unix_micros();
         let due_entries = self.step(|tx| {
             let table = tx.open_table(RECURRENCE_DUE)?;
@@ -896,7 +944,7 @@ impl Batch {
                 rec.phase = RecurrencePhase::Halted {
                     reason: RecurrenceHalt::Closed,
                 };
-                self.insert(RECURRENCES, conv_u128, rec.encode().as_slice())?;
+                self.put_recurrence(conv, &rec)?;
                 continue;
             }
             let (limits, _) = self.group_limits(conv)?;
@@ -904,14 +952,14 @@ impl Batch {
                 rec.phase = RecurrencePhase::Halted {
                     reason: RecurrenceHalt::LimitReached,
                 };
-                self.insert(RECURRENCES, conv_u128, rec.encode().as_slice())?;
+                self.put_recurrence(conv, &rec)?;
                 continue;
             }
             let Some(prev_turn) = self.mutable_job(rec.current_turn)? else {
                 rec.phase = RecurrencePhase::Halted {
                     reason: RecurrenceHalt::ConfigUnavailable,
                 };
-                self.insert(RECURRENCES, conv_u128, rec.encode().as_slice())?;
+                self.put_recurrence(conv, &rec)?;
                 continue;
             };
             let objective = prev_turn.input.text().to_owned();
@@ -922,31 +970,28 @@ impl Batch {
                     rec.phase = RecurrencePhase::Halted {
                         reason: RecurrenceHalt::ConfigUnavailable,
                     };
-                    self.insert(RECURRENCES, conv_u128, rec.encode().as_slice())?;
+                    self.put_recurrence(conv, &rec)?;
                     continue;
                 }
             };
             let next_n = rec.n.saturating_add(1);
-            match self.host_turn(
+            match self.recurrence_turn(
                 conv,
                 super::job_tree::host_input(objective, cfg, priority),
-                recurrence_submission(conv_u128, next_n, b"recurrence-turn-create"),
-                recurrence_submission(conv_u128, next_n, b"recurrence-turn-submit"),
-                crate::db::entities::Actor::Auto,
+                next_n,
             ) {
                 Ok(next_turn) => {
                     rec.phase = RecurrencePhase::Active;
                     rec.n = next_n;
                     rec.previous_turn = Some(rec.current_turn);
                     rec.current_turn = next_turn;
-                    self.insert(RECURRENCES, conv_u128, rec.encode().as_slice())?;
+                    self.put_recurrence(conv, &rec)?;
                 }
-                Err(_) => {
-                    rec.phase = RecurrencePhase::Halted {
-                        reason: RecurrenceHalt::ConfigUnavailable,
-                    };
-                    self.insert(RECURRENCES, conv_u128, rec.encode().as_slice())?;
+                Err(error @ BatchError(Failure::Rejected(_))) => {
+                    *refused = Some((due_micros, conv, rec));
+                    return Err(error);
                 }
+                Err(error) => return Err(error),
             }
         }
         let next = self.step(|tx| recurrence_delay(tx, now_micros))?;
@@ -957,8 +1002,58 @@ impl Batch {
         })
     }
 
+    fn recurrence_turn(
+        &mut self,
+        conversation: JobId,
+        input: MutableJobInput,
+        iteration: u64,
+    ) -> Result<JobId, BatchError> {
+        let create =
+            recurrence_submission(conversation.get(), iteration, b"recurrence-turn-create");
+        let submit =
+            recurrence_submission(conversation.get(), iteration, b"recurrence-turn-submit");
+        let Some(record) = self.submission(create.key)? else {
+            return self.host_turn(conversation, input, create, submit, Actor::Auto);
+        };
+        // A previous claim may have persisted the draft before halting at submission.
+        let Some(job) = self.mutable_job(record.job)? else {
+            return self.corrupted("recurrence submission references a missing Job".into());
+        };
+        if record.fingerprint != create.fingerprint
+            || record.seq != 0
+            || job.submitted_by != Actor::Auto
+            || job.parent_id != conversation
+            || job.input != input
+        {
+            return self.reject(Violation::SubmissionKeyUsed {
+                job: record.job,
+                same_request: false,
+            });
+        }
+        if job.phase == MutableJobPhase::Unsubmitted {
+            let cancelled = self
+                .require_job_state(job.id)?
+                .outcome
+                .is_some_and(|outcome| outcome.kind == OutcomeKind::Cancelled);
+            if cancelled || job.previous != self.group_head(conversation)? {
+                // A turn posted since this draft needs to precede the new iteration.
+                if !cancelled {
+                    self.discard_unsubmitted_job(job.id, job.revision)?;
+                }
+                let replacement = recurrence_submission(
+                    conversation.get(),
+                    iteration,
+                    b"recurrence-turn-replacement",
+                );
+                return self.host_turn(conversation, input, replacement, submit, Actor::Auto);
+            }
+        }
+        self.submit_mutable_job(job.id, job.revision, submit)?;
+        self.wake_scheduler();
+        Ok(job.id)
+    }
+
     pub(crate) fn resume_recurrence(&mut self, conversation: JobId) -> Result<(), BatchError> {
-        use crate::db::entities::{Recurrence, RecurrencePhase};
         let Some(mut rec) = self.get(RECURRENCES, conversation.get(), Recurrence::decode)? else {
             return self.reject(Violation::NotFound(RecordRef::Job(conversation)));
         };
@@ -987,7 +1082,7 @@ impl Batch {
                 .insert((due, conversation.get()), ())?;
             Ok(())
         })?;
-        self.insert(RECURRENCES, conversation.get(), rec.encode().as_slice())?;
+        self.put_recurrence(conversation, &rec)?;
         self.wake_scheduler();
         Ok(())
     }

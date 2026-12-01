@@ -170,7 +170,7 @@ export class ConversationRuntimeClient extends RuntimeClientBase {
         conversationId: item.root_job,
         jobState: item.job_state,
         hasChildren: item.has_children,
-        sessionId: item.tip_job,
+        tipJobId: item.tip_job,
         title: item.title,
         agentProfile: item.agent ?? undefined,
         llmProfile: current?.llmProfile,
@@ -408,7 +408,7 @@ export class ConversationRuntimeClient extends RuntimeClientBase {
         ...session,
         conversationId: job.conversation,
         projectId: job.project ?? undefined,
-        sessionId: job.id,
+        tipJobId: job.id,
       },
     });
     await this.openConversation(job.id);
@@ -439,7 +439,7 @@ export class ConversationRuntimeClient extends RuntimeClientBase {
         session: {
           id,
           conversationId: root,
-          sessionId: job,
+          tipJobId: job,
           title: conversation.turns[0]?.input.objective?.slice(0, 80) || "Conversation",
           workType: "research",
           updatedAt: new Date().toISOString(),
@@ -489,7 +489,7 @@ export class ConversationRuntimeClient extends RuntimeClientBase {
       session: {
         ...session,
         conversationId: root,
-        sessionId: job,
+        tipJobId: job,
         agentProfile: lastConfig?.agent_profile ?? undefined,
         llmProfile: lastConfig?.llm_profile ?? undefined,
         reasoningEffort: lastConfig ? lastConfig.reasoning_effort : undefined,
@@ -900,7 +900,7 @@ export class ConversationRuntimeClient extends RuntimeClientBase {
       this.tips.set(sessionId, result.turn);
       this.emit({
         type: "conversation.session-updated",
-        session: { ...session, sessionId: result.turn, updatedAt: new Date().toISOString() },
+        session: { ...session, tipJobId: result.turn, updatedAt: new Date().toISOString() },
       });
       await this.openConversation(result.turn);
     } finally {
@@ -959,7 +959,6 @@ export class ConversationRuntimeClient extends RuntimeClientBase {
     this.disposed = true;
     this.publications.dispose();
     this.lifetime.abort();
-    this.api.close();
     if (this.unsubscribeConversations) {
       this.unsubscribeConversations();
       this.unsubscribeConversations = null;

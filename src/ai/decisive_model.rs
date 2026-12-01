@@ -581,12 +581,24 @@ pub(crate) async fn execute_decision_with_sink(
             )
             .await?
             .admitted()?;
-            if let Some(failure) = super::providers::responses::terminal_failure(&execution)
-                && let Some(output) = &execution.response_output
-            {
+            let raw = || {
+                execution.response_output.as_ref().map_or_else(
+                    || json!({"text": execution.text, "response_items": []}),
+                    |output| match generative.llm.provider.transport {
+                        crate::db::entities::LlmTransport::AnthropicMessages => {
+                            super::providers::anthropic::assistant_content(&output.items)
+                        }
+                        crate::db::entities::LlmTransport::OpenAiChatCompletions
+                        | crate::db::entities::LlmTransport::OpenAiResponses => {
+                            json!({"output":output.items})
+                        }
+                    },
+                )
+            };
+            if let Some(failure) = execution.terminal_failure(generative.llm.provider.transport) {
                 return Ok(DecisionExecution {
                     availability: observe::success_observation(&execution),
-                    raw: json!({"output": output.items}),
+                    raw: raw(),
                     result: Err(failure),
                     usage: execution.usage,
                     finished_in: execution.finished_in,
@@ -638,18 +650,7 @@ pub(crate) async fn execute_decision_with_sink(
                 })?;
             Ok(DecisionExecution {
                 availability: observe::success_observation(&execution),
-                raw: execution.response_output.as_ref().map_or_else(
-                    || json!({"text": execution.text, "response_items": []}),
-                    |output| match generative.llm.provider.transport {
-                        crate::db::entities::LlmTransport::AnthropicMessages => {
-                            super::providers::anthropic::assistant_content(&output.items)
-                        }
-                        crate::db::entities::LlmTransport::OpenAiChatCompletions
-                        | crate::db::entities::LlmTransport::OpenAiResponses => {
-                            json!({"output":output.items})
-                        }
-                    },
-                ),
+                raw: raw(),
                 result: Ok(result),
                 usage: execution.usage,
                 finished_in: execution.finished_in,

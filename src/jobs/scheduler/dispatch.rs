@@ -80,13 +80,7 @@ fn prepared_native_policy(
     prepared: &crate::db::PreparedDevelopmentHandoff,
 ) -> Result<EndpointPolicy<'static>, &'static str> {
     if let Some(decision) = prepared.decision_configuration() {
-        let endpoint = match decision {
-            crate::db::entities::FrozenDecisionConfig::Native(native) => native.endpoint.as_deref(),
-            crate::db::entities::FrozenDecisionConfig::Generative(generative, _) => {
-                generative.llm.provider.endpoint.as_deref()
-            }
-        };
-        return EndpointPolicy::from_model_endpoint(endpoint.ok_or("endpoint_missing")?)
+        return EndpointPolicy::from_model_endpoint(decision.endpoint().ok_or("endpoint_missing")?)
             .ok_or("endpoint_not_supported");
     }
     let Some(frozen) = prepared.generative_configuration() else {
@@ -100,12 +94,7 @@ fn prepared_native_policy(
     if refusal.is_some() {
         return Err("not_single_request_generative");
     }
-    let endpoint = frozen
-        .llm
-        .provider
-        .endpoint
-        .as_deref()
-        .ok_or("endpoint_missing")?;
+    let endpoint = frozen.llm.provider.effective_endpoint();
     let policy = EndpointPolicy::from_model_endpoint(endpoint).ok_or("endpoint_not_supported")?;
     let request = prepared.request();
     if request.get("tool_choice").is_some()

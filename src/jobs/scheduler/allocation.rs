@@ -85,7 +85,7 @@ pub(crate) fn endpoint_eligibility(
                     "the frozen Provider configuration is not supported for native execution",
                 );
             }
-            frozen.llm.provider.endpoint.as_deref()
+            Some(frozen.llm.provider.effective_endpoint())
         }
         Some(MutableFrozenConfiguration::Decision(frozen)) => frozen.endpoint.as_deref(),
         None => {
@@ -123,7 +123,7 @@ fn configuration_is_eligible(
     use crate::db::entities::{FrozenConfiguration, FrozenDecisionConfig};
     let (endpoint, refusal) = match configuration {
         FrozenConfiguration::Generative(frozen) => (
-            frozen.llm.provider.endpoint.as_deref(),
+            Some(frozen.llm.provider.effective_endpoint()),
             if summary_work {
                 frozen.provider_refusal()
             } else {
@@ -134,7 +134,7 @@ fn configuration_is_eligible(
             (native.endpoint.as_deref(), None)
         }
         FrozenConfiguration::Decision(FrozenDecisionConfig::Generative(frozen, _)) => (
-            frozen.llm.provider.endpoint.as_deref(),
+            Some(frozen.llm.provider.effective_endpoint()),
             frozen.llm.provider.transport.execution_refusal(),
         ),
     };

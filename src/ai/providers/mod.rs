@@ -85,25 +85,14 @@ pub(crate) fn provider_uri(url: &str) -> Option<ntex::url::Url> {
     .then_some(uri)
 }
 
-pub(crate) fn effective_provider_endpoint(
-    endpoint: Option<&str>,
-    transport: crate::db::entities::LlmTransport,
-) -> &str {
-    endpoint.unwrap_or(match transport {
-        crate::db::entities::LlmTransport::OpenAiChatCompletions
-        | crate::db::entities::LlmTransport::OpenAiResponses => openai_compatible::DEFAULT_ENDPOINT,
-        crate::db::entities::LlmTransport::AnthropicMessages => anthropic::DEFAULT_ENDPOINT,
-    })
-}
-
 pub(crate) fn provider_origins_match(
     left_endpoint: Option<&str>,
     left_transport: crate::db::entities::LlmTransport,
     right_endpoint: Option<&str>,
     right_transport: crate::db::entities::LlmTransport,
 ) -> bool {
-    let left = effective_provider_endpoint(left_endpoint, left_transport);
-    let right = effective_provider_endpoint(right_endpoint, right_transport);
+    let left = left_transport.effective_endpoint(left_endpoint);
+    let right = right_transport.effective_endpoint(right_endpoint);
     let Some(left) = provider_uri(left) else {
         return false;
     };

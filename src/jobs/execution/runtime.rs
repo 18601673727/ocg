@@ -83,12 +83,10 @@ pub(crate) async fn supervise_development_generative(
     let local_rejection =
         if config.max_output_bytes == 0 || config.max_output_bytes > 16 * 1024 * 1024 {
             Some("loopback output limit is invalid")
+        } else if !policy.permits(frozen.llm.provider.effective_endpoint(), config) {
+            Some(policy.refusal())
         } else {
-            match frozen.llm.provider.endpoint.as_deref() {
-                None => Some("explicit endpoint required"),
-                Some(endpoint) if !policy.permits(endpoint, config) => Some(policy.refusal()),
-                Some(_) => offer_mismatch(&conversation, tools.as_ref()),
-            }
+            offer_mismatch(&conversation, tools.as_ref())
         };
     if let Some(message) = local_rejection {
         return settle_development_unsent(
@@ -176,7 +174,7 @@ pub(crate) async fn supervise_development_generative(
             frozen.llm.provider.transport,
         )
         .await?;
-        if let Some(failure) = providers::responses::terminal_failure(&result) {
+        if let Some(failure) = result.terminal_failure(frozen.llm.provider.transport) {
             return database
                 .finalize_development_failure(
                     handoff,
@@ -281,12 +279,8 @@ pub(crate) async fn supervise_development_generative(
             let recheck = match ScheduledExternalGrant::load(database, token).await {
                 Ok(Some(live_grant)) => {
                     let body_bytes = crate::db::serialized_len(body.as_ref()).unwrap_or(usize::MAX);
-                    let ep_ok = frozen
-                        .llm
-                        .provider
-                        .endpoint
-                        .as_deref()
-                        .is_some_and(|ep| live_grant.permits_endpoint(ep))
+                    let ep_ok = live_grant
+                        .permits_endpoint(frozen.llm.provider.effective_endpoint())
                         && live_grant.permits_destination(&config.destination);
                     if !ep_ok {
                         Err("the scheduled external endpoint or route is no longer authorized")
@@ -631,13 +625,7 @@ pub(crate) async fn supervise_development_decision(
             )))?;
     let conversation = execution.conversation.as_ref();
     let job = handoff.job();
-    let endpoint = match frozen {
-        crate::db::entities::FrozenDecisionConfig::Native(native) => native.endpoint.as_deref(),
-        crate::db::entities::FrozenDecisionConfig::Generative(generative, _) => {
-            generative.llm.provider.endpoint.as_deref()
-        }
-    };
-    let local_rejection = match endpoint {
+    let local_rejection = match frozen.endpoint() {
         None => Some("explicit endpoint required"),
         Some(endpoint) if !policy.permits(endpoint, config) => Some(policy.refusal()),
         Some(_) => None,
