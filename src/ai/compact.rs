@@ -50,7 +50,7 @@ fn append_omitted_notice(conversation: &mut ChatConversation) {
     }
 }
 
-const IMAGE_TOKEN_WEIGHT: u64 = 1600;
+pub(crate) const IMAGE_TOKEN_WEIGHT: u64 = 1600;
 
 fn is_response_image(item: &serde_json::Value) -> bool {
     matches!(
@@ -59,7 +59,7 @@ fn is_response_image(item: &serde_json::Value) -> bool {
     )
 }
 
-fn response_item_images(items: &[serde_json::Value]) -> usize {
+pub(crate) fn response_item_images(items: &[serde_json::Value]) -> usize {
     let mut images: usize = 0;
     for item in items {
         if is_response_image(item) {
@@ -74,6 +74,45 @@ fn response_item_images(items: &[serde_json::Value]) -> usize {
         }
     }
     images
+}
+
+#[derive(Default)]
+pub(crate) struct RecordedContextEstimate {
+    bytes: usize,
+    images: usize,
+}
+
+impl RecordedContextEstimate {
+    pub(crate) fn add_parameters(&mut self, bytes: &[u8]) -> Result<(), serde_json::Error> {
+        let parameters: serde_json::Value = serde_json::from_slice(bytes)?;
+        for value in ["system", "instructions"]
+            .into_iter()
+            .filter_map(|key| parameters.get(key))
+        {
+            self.add_tools(crate::db::serialized_len(value)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn add_tools(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    pub(crate) fn add_message(&mut self, bytes: &[u8]) -> Result<(), serde_json::Error> {
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let items = value
+            .get("output")
+            .and_then(serde_json::Value::as_array)
+            .map_or_else(|| std::slice::from_ref(&value), Vec::as_slice);
+        self.images = self.images.saturating_add(response_item_images(items));
+        self.bytes = self.bytes.saturating_add(bytes.len());
+        Ok(())
+    }
+
+    pub(crate) fn tokens(&self) -> u64 {
+        (self.bytes.div_ceil(3) as u64)
+            .saturating_add((self.images as u64).saturating_mul(IMAGE_TOKEN_WEIGHT))
+    }
 }
 
 fn message_weights(message: &ChatMessage) -> (usize, usize) {
@@ -180,6 +219,55 @@ pub(crate) fn reserved_output_tokens(transport: LlmTransport, parameters: &LlmPa
     }
 }
 
+pub(crate) fn constrain_request(model: &mut FrozenLlmConfig, context_window: u32, max_output: u32) {
+    model.config.context_window = Some(context_window);
+    let parameters = &mut model.config.parameters;
+    match model.provider.transport {
+        LlmTransport::OpenAiChatCompletions if parameters.max_completion_tokens.is_some() => {
+            parameters.max_completion_tokens = Some(max_output);
+            parameters.max_tokens = None;
+        }
+        LlmTransport::OpenAiChatCompletions | LlmTransport::AnthropicMessages => {
+            parameters.max_tokens = Some(max_output);
+            parameters.max_completion_tokens = None;
+        }
+        LlmTransport::OpenAiResponses => {
+            parameters.max_completion_tokens = Some(max_output);
+            parameters.max_tokens = None;
+        }
+    }
+}
+
+pub(crate) fn summary_conversation(
+    model: &FrozenLlmConfig,
+    source: &str,
+    instruction: &str,
+) -> ChatConversation {
+    let prompt = "You are a context summarizer. Return ONLY valid JSON matching {\"source\":\"...\",\"summary\":\"...\",\"omitted_details\":[...]}. Do not use tools, Markdown fences, or extra prose.";
+    let mut messages = vec![
+        if model.provider.transport == LlmTransport::OpenAiResponses {
+            ChatMessage::developer(prompt)
+        } else {
+            ChatMessage::system(prompt)
+        },
+    ];
+    if !source.is_empty() {
+        messages.push(ChatMessage::user(source.to_owned()));
+    }
+    messages.push(ChatMessage::user(instruction.to_owned()));
+    ChatConversation {
+        messages,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn small_request_input_estimate(conversation: &ChatConversation) -> u32 {
+    let estimate = estimate_request_tokens(conversation, 0)
+        .saturating_add(32)
+        .saturating_add(8 * conversation.messages.len() as u64);
+    u32::try_from(estimate).unwrap_or(u32::MAX)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContextLimits {
     pub(crate) context_window: Option<u32>,
@@ -193,6 +281,13 @@ impl ContextLimits {
             max_tokens: reserved_output_tokens(model.provider.transport, &model.config.parameters),
         }
     }
+}
+
+pub(crate) fn resolve_compaction_recipe(
+    policy: &crate::db::entities::CompactionPolicy,
+    limits: ContextLimits,
+) -> Result<crate::db::entities::ResolvedCompaction, &'static str> {
+    policy.recipe(limits.context_window, limits.max_tokens, 1024, 0)
 }
 
 pub(crate) struct PriorTurnMessages {

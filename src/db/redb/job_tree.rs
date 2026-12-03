@@ -821,6 +821,37 @@ impl Batch {
         })
     }
 
+    pub(crate) fn stop_compaction(
+        &mut self,
+        conversation: JobId,
+        summary: JobId,
+    ) -> Result<JobAction, BatchError> {
+        self.require_allocation_durability()?;
+        if !self
+            .mutable_job(summary)?
+            .is_some_and(|job| job.parent_id == conversation && job.summary_source.is_some())
+        {
+            return self.reject(Violation::NotFound(RecordRef::Job(summary)));
+        }
+        let mut jobs = vec![summary];
+        jobs.extend(
+            self.step(|tx| {
+                reads::execution_context::summary_chunk_jobs(tx, conversation, summary)
+            })?,
+        );
+        let cause = OutcomeCause::Text("compaction stopped by user".to_owned());
+        let (running, ended) = self.stop_jobs(jobs, &cause)?;
+        let settled = running.is_empty() && ended.is_empty();
+        Ok(JobAction {
+            conversation,
+            record_seq: None,
+            running,
+            ended,
+            already: settled,
+            settled,
+        })
+    }
+
     pub(crate) fn stop_turn(
         &mut self,
         conversation: JobId,
@@ -1231,6 +1262,28 @@ impl Batch {
         confirmation: Option<&str>,
         credential_key: Option<&super::CredentialKey>,
     ) -> Result<Appended, BatchError> {
+        self.retry_turn(conversation, turn, by, confirmation, credential_key, None)
+    }
+
+    pub(super) fn retry_after_compaction(
+        &mut self,
+        conversation: JobId,
+        turn: JobId,
+        producer: JobId,
+    ) -> Result<(), BatchError> {
+        self.retry_turn(conversation, turn, Actor::Auto, None, None, Some(producer))?;
+        Ok(())
+    }
+
+    fn retry_turn(
+        &mut self,
+        conversation: JobId,
+        turn: JobId,
+        by: Actor,
+        confirmation: Option<&str>,
+        credential_key: Option<&super::CredentialKey>,
+        compaction: Option<JobId>,
+    ) -> Result<Appended, BatchError> {
         let spec = self.require_mutable_conversation(conversation)?;
         let Some(original) = self.mutable_job(turn)? else {
             return self.reject(Violation::InvalidValue("turn", "turn not found"));
@@ -1442,7 +1495,16 @@ impl Batch {
         })?;
         job.retry = Some(crate::db::entities::JobRetry { original: source });
         self.store_mutable_job(&job)?;
-        self.submit_mutable_job(id, 1, identity(b"submit"))?;
+        let mut retry = self.submit_mutable_job(id, 1, identity(b"submit"))?;
+        if let Some(producer) = compaction {
+            // Let reservation select the summary that has completed while this retry waited.
+            if retry.context_selection != crate::db::entities::MutableContextSelection::FullHistory
+            {
+                retry.context_selection = crate::db::entities::MutableContextSelection::FullHistory;
+                self.store_mutable_job(&retry)?;
+            }
+            self.wait_for_retry_compaction(id, producer)?;
+        }
         self.wake_scheduler();
         Ok(Appended {
             turn: id,

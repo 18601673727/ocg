@@ -83,6 +83,7 @@ pub(super) enum Route {
     ProfileDelete(ProfileId),
     ProfileAvailability(ProfileId),
     ProviderDelete(ProfileId),
+    ProviderCredentialRotate(ProfileId),
     ProviderModels,
     ProfileUpdate(ProfileId),
     Projects {
@@ -144,6 +145,7 @@ pub(super) enum Route {
     ConversationCards(JobId),
     JobAction(JobId, &'static str),
     ConversationCompact(JobId),
+    StopCompaction(JobId, JobId),
     AttachmentUpload,
     Attachment(AttachmentId),
     AttachmentContent(AttachmentId),
@@ -202,6 +204,7 @@ pub(super) fn authorize(caller: &Caller, route: Route) -> Result<Route, Refusal>
             | Route::ProfileDelete(_)
             | Route::ProfileAvailability(_)
             | Route::ProviderDelete(_)
+            | Route::ProviderCredentialRotate(_)
             | Route::ActiveSystemSettings
             | Route::GlobalCompactionSettings
             | Route::SaveGlobalCompactionSettings
@@ -226,6 +229,7 @@ pub(super) fn authorize(caller: &Caller, route: Route) -> Result<Route, Refusal>
             | Route::ConversationCards(_)
             | Route::JobAction(..)
             | Route::ConversationCompact(_)
+            | Route::StopCompaction(..)
             | Route::AttachmentUpload
             | Route::Attachment(_)
             | Route::AttachmentContent(_)
@@ -644,6 +648,14 @@ pub(super) fn route(
                 Ok(Route::ConversationCompact(job_id(conversation)?))
             })
         }
+        ["conversations", conversation, "compact", summary, "stop"] => {
+            post(MAX_SUBMISSION_BYTES, &|| {
+                Ok(Route::StopCompaction(
+                    job_id(conversation)?,
+                    job_id(summary)?,
+                ))
+            })
+        }
         ["profiles", profile, "availability"] if !profile.is_empty() => {
             post(MAX_SUBMISSION_BYTES, &|| {
                 Ok(Route::ProfileAvailability(profiles::profile_id(profile)?))
@@ -695,6 +707,9 @@ pub(super) fn route(
                 None => resolve(endpoint),
             }
         }
+        ["providers", id, "credential"] => post(MAX_SUBMISSION_BYTES, &|| {
+            Ok(Route::ProviderCredentialRotate(profiles::profile_id(id)?))
+        }),
         ["providers", id] if !id.is_empty() => {
             resolve(endpoint.delete(&|| Ok(Route::ProviderDelete(profiles::profile_id(id)?))))
         }
@@ -893,6 +908,10 @@ pub(super) async fn respond(
             profiles::global_outbound_headers(database, Some(&body)).await
         }
         Route::ProfileDelete(id) => profiles::delete_model(database, id).await,
+        Route::ProviderCredentialRotate(id) => {
+            let body = payload.read().await?;
+            profiles::rotate_provider_credential(database, id, &body).await
+        }
         Route::ProviderDelete(id) => profiles::remove_provider(database, id).await,
         Route::ProfileAvailability(id) => {
             let body = payload.read().await?;
@@ -993,6 +1012,10 @@ pub(super) async fn respond(
             let key = submissions::idempotency_key(request.headers())?;
             let body = payload.read().await?;
             submissions::compact(shared, conversation, key, &body).await
+        }
+        Route::StopCompaction(conversation, summary) => {
+            let body = payload.read().await?;
+            submissions::stop_compaction(shared, conversation, summary, &body).await
         }
         Route::JobAction(conversation, action) => {
             let body = payload.read().await?;

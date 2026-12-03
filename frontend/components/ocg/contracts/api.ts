@@ -42,6 +42,7 @@ export type {
   LlmProfile,
   LlmTarget,
   Logs,
+  ModelListRejection,
   OutboundHeader,
   OutboundHeaderInput,
   Output,
@@ -59,6 +60,7 @@ export type {
   ProjectDecisionConfig,
   Projects,
   Provider,
+  ProviderCredential,
   ProviderModel,
   ProviderModels,
   ProviderResponse,
@@ -84,6 +86,11 @@ export type {
 
 export type Envelope<T> = { api_version: number } & T;
 
-type Error = { code: string; message: string };
+type Error = {
+  code: string;
+  message: string;
+  status_code?: number;
+  provider_reason?: import("./generated").ModelListRejection;
+};
 
 export type ErrorResponse = { error: Error };

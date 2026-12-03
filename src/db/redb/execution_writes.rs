@@ -13,11 +13,20 @@ use crate::db::redb::jobs::encode_mutable_job;
 use crate::db::redb::reads::execution_context::summary_child_job;
 use crate::db::redb::rows::encode_output;
 use crate::db::redb::schema::{
-    CHILDREN, CONVERSATIONS, JOB_OBSERVATIONS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, META,
-    REQUEST_EVENTS, REQUEST_TIMELINE, TOOL_CALLS, USAGE_TOTALS,
+    CHILDREN, CONVERSATIONS, JOB_OBSERVATIONS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, REQUEST_EVENTS,
+    REQUEST_TIMELINE, TOOL_CALLS, USAGE_TOTALS,
 };
 use crate::db::redb::{indexes, reads, rows, state};
 use ::redb::ReadableTable;
+
+const PREDICTION_USAGE_EXCEEDED: (&str, &str) = (
+    "compaction_token_budget_exceeded",
+    "Provider usage exceeded the predictive compaction token budget.",
+);
+const PREDICTION_USAGE_UNVERIFIED: (&str, &str) = (
+    "compaction_token_usage_unverified",
+    "Provider did not report complete usage for the predictive compaction token budget.",
+);
 
 struct PreparedUsage {
     measurement_id: u128,
@@ -1083,18 +1092,31 @@ impl Batch {
                 "result does not match the frozen Decision request",
             ));
         }
-        let predictive_accept = if self.step(|tx| jobs::is_predictive_helper(tx, &job))? {
-            match &result.outcome {
-                crate::db::entities::DecisionOutcome::Answer {
-                    answer:
-                        crate::db::entities::DecisionAnswer::BinaryProbability { true_probability },
-                } => Some(*true_probability),
-                _ => None,
+        let predictive = self.step(|tx| jobs::is_predictive_helper(tx, &job))?;
+        if predictive && request.state["mode"].as_str() != Some("shadow") {
+            let failure = match &decision_frozen {
+                FrozenDecisionConfig::Generative(config, _) => self
+                    .speculative_usage_exceeded(job_id, &config.llm)?
+                    .then(|| Self::compaction_budget_failure(PREDICTION_USAGE_EXCEEDED)),
+                FrozenDecisionConfig::Native(_) => {
+                    let sample = self.step(|tx| {
+                        observations::request_token_sample(
+                            &tx.open_table(REQUEST_EVENTS)?,
+                            job_id,
+                            first_request,
+                        )
+                    })?;
+                    (!sample.is_some_and(|sample| {
+                        sample.usage == crate::db::entities::TokenUsageState::Complete
+                    }))
+                    .then(|| Self::compaction_budget_failure(PREDICTION_USAGE_UNVERIFIED))
+                }
+            };
+            if let Some(failure) = failure {
+                return self.finish_development_job(proof.token(), &job, expected_seq, failure);
             }
-        } else {
-            None
-        };
-        let value = serde_json::to_value(result).map_err(|_| {
+        }
+        let value = serde_json::to_value(&result).map_err(|_| {
             BatchError(Failure::Rejected(Violation::InvalidValue(
                 "decision",
                 "result cannot be serialized",
@@ -1118,52 +1140,81 @@ impl Batch {
                 value: Some(value),
             }),
         )?;
-        if let Some(true_probability) = predictive_accept {
+        if predictive {
             self.automatic_compaction(|batch| {
-                let (policy, _) = batch
-                    .step(|tx| reads::catalog::effective_context_policy(&tx.open_table(META)?))?;
-                let Some(pred) = &policy.predictive else {
+                let owner = batch.require_mutable_conversation(job.parent_id)?;
+                let resolved = batch.step(|tx| {
+                    let tip = reads::jobs::turn_head(tx, job.parent_id)?;
+                    let foreground = reads::conversations::foreground_context(tx, tip)?;
+                    reads::catalog::conversation_compaction_policy(tx, &owner, foreground.as_ref())
+                })?;
+                let (Ok(predictor), Some(recipe), Some(policy)) = (
+                    resolved.prediction,
+                    resolved.recipe,
+                    resolved.policy.predictive,
+                ) else {
                     return Ok(());
                 };
-                let owner = batch.require_mutable_conversation(job.parent_id)?;
-                if pred.mode != crate::db::entities::PredictionMode::Prepare
-                    || !batch.project_decisions_enabled(owner.project)?
+                let Some(summarizer) = recipe.summarization_model else {
+                    return Ok(());
+                };
+                if policy.mode != crate::db::entities::PredictionMode::Prepare {
+                    return Ok(());
+                }
+                if policy
+                    .acceptance
+                    .as_ref()
+                    .is_none_or(|acceptance| !acceptance.accepts(&result))
                 {
                     return Ok(());
                 }
-                let min_prob = pred
-                    .acceptance
-                    .as_ref()
-                    .map_or(500_000, |a| a.minimum_probability_millionths);
-                if true_probability * 1_000_000.0 >= f64::from(min_prob) {
-                    let summarizer = policy.summarization_model.or(match &decision_frozen {
-                        FrozenDecisionConfig::Generative(g, _) => Some(g.llm.model.id),
-                        FrozenDecisionConfig::Native(_) => None,
-                    });
-                    if let Some(summarizer) = summarizer {
-                        let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-                        ctx.update(b"native-predictive-compaction");
-                        ctx.update(&job.parent_id.get().to_le_bytes());
-                        ctx.update(&job_id.get().to_le_bytes());
-                        let digest: [u8; 32] = ctx.finish().as_ref().try_into().unwrap_or([0; 32]);
-                        let submission = crate::db::entities::Submission {
-                            key: crate::db::entities::SubmissionKey::from_digest(digest),
-                            fingerprint: crate::db::entities::RequestFingerprint::from_digest(
-                                digest,
-                            ),
-                        };
-                        batch.request_compaction_for(
-                            job.parent_id,
-                            summarizer,
-                            submission,
-                            None,
-                        )?;
-                    }
+                let limited = crate::ai::decisive_model::constrain_compaction_prediction(
+                    predictor,
+                    &request,
+                    policy.max_prediction_tokens,
+                )
+                .ok()
+                .flatten();
+                if limited.as_ref() != Some(&decision_frozen) {
+                    return Ok(());
                 }
+                let submission =
+                    super::job_records::prediction_preparation_submission(job.parent_id, job_id);
+                batch.request_preparation(
+                    job.parent_id,
+                    summarizer,
+                    submission,
+                    Some(recipe),
+                    Some(&policy),
+                    None,
+                )?;
                 Ok(())
             })?;
         }
         Ok(outcome)
+    }
+
+    fn speculative_usage_exceeded(
+        &mut self,
+        job: JobId,
+        model: &crate::db::entities::FrozenLlmConfig,
+    ) -> Result<bool, BatchError> {
+        let limits = crate::ai::compact::ContextLimits::for_profile(model);
+        let Some(window) = limits.context_window else {
+            return Ok(false);
+        };
+        self.step(|tx| observations::exceeded_request_budget(tx, job, window, limits.max_tokens))
+    }
+
+    fn compaction_budget_failure(
+        (code, summary): (&str, &str),
+    ) -> crate::db::entities::JobFinalization {
+        crate::db::entities::JobFinalization::Failed(crate::db::entities::FinalResult {
+            summary: Some(summary.to_owned()),
+            code: Some(code.to_owned()),
+            goal_reached: Some(false),
+            value: None,
+        })
     }
 
     pub(crate) fn finalize_development_job(
@@ -1174,6 +1225,17 @@ impl Batch {
     ) -> Result<crate::db::entities::AppendedOutput, BatchError> {
         let job =
             self.require_development_write_for(proof, Some(ExecutionOperation::LlmRequest))?;
+        if matches!(
+            finalization,
+            crate::db::entities::JobFinalization::Completed(_)
+        ) && job.input.priority == crate::db::entities::JobQueuePriority::Speculative
+            && self.is_summary_work(&job)?
+            && let Some(crate::db::entities::MutableFrozenConfiguration::Generative(frozen)) =
+                &job.frozen
+            && self.speculative_usage_exceeded(job.id, &frozen.llm)?
+        {
+            finalization = Self::compaction_budget_failure(PREDICTION_USAGE_EXCEEDED);
+        }
         if let crate::db::entities::JobFinalization::Completed(ref mut output) = finalization {
             self.normalize_summary_output(&job, output)?;
         }
@@ -1291,7 +1353,7 @@ impl Batch {
         self.freed_capacity = true;
         self.probe = Some(Probe::Outcome(token.job));
         if kind == OutcomeKind::Completed
-            && job.summary_source.is_none()
+            && !self.is_summary_work(job)?
             && matches!(
                 job.input.content,
                 crate::db::entities::MutableJobContent::Generative { .. }
@@ -1299,9 +1361,7 @@ impl Batch {
             && let Some(crate::db::entities::MutableFrozenConfiguration::Generative(frozen)) =
                 &job.frozen
         {
-            self.automatic_compaction(|batch| {
-                batch.maybe_trigger_native_compaction(job.parent_id, frozen)
-            })?;
+            self.automatic_compaction(|batch| batch.maybe_trigger_native_compaction(job, frozen))?;
         }
         Ok(crate::db::entities::AppendedOutput {
             output: id,

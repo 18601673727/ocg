@@ -199,6 +199,26 @@ impl DatabaseHandle {
         .await
     }
 
+    pub(crate) async fn rotate_provider_credential(
+        &self,
+        provider: ConfigId,
+        expected_edit_seq: u32,
+        headers_revision: u32,
+        secret: entities::CredentialSecret,
+    ) -> Result<(String, usize), DatabaseError> {
+        let bytes = byte_count(secret.as_str().len()).saturating_add(4096);
+        let credential = self.credential_payload(secret).await?;
+        self.write(
+            bytes,
+            OperationKind::UpdateProfile,
+            (provider, expected_edit_seq, headers_revision, credential),
+            |batch, (provider, edit_seq, headers_revision, credential)| {
+                batch.rotate_provider_credential(provider, edit_seq, headers_revision, &credential)
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn save_model_profile(
         &self,
         mut save: mutations::ModelProfileSave,

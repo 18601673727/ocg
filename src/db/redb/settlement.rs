@@ -11,16 +11,16 @@ use crate::db::redb::batch::{
 };
 use crate::db::redb::codec::Code;
 use crate::db::redb::jobs::{
-    TurnMembership, decode_mutable_job, is_predictive_helper, mutable_priority,
+    TurnMembership, decode_mutable_job, is_predictive_helper_in, mutable_priority,
 };
 use crate::db::redb::reads::execution_context::{
-    NativeSourceError, summary_child_job, summary_history_job, summary_job_state, summary_turn_head,
+    NativeSourceError, summary_child_job, summary_job_state,
 };
 use crate::db::redb::reservations::mutable_configuration_requirement;
 use crate::db::redb::rows::decode_output;
 use crate::db::redb::schema::{
-    CHILDREN, CONVERSATIONS, DEPENDENCY_WAITERS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, META,
-    MUTABLE_READY, RECURRENCE_DUE, RECURRENCES, TURNS,
+    CHILDREN, CONVERSATIONS, DEPENDENCY_WAITERS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, MUTABLE_READY,
+    RECURRENCE_DUE, RECURRENCES, TURNS,
 };
 use crate::db::redb::{reads, state};
 use ::redb::{Database, ReadableTable};
@@ -172,89 +172,35 @@ impl Batch {
 
     pub(super) fn maybe_trigger_native_compaction(
         &mut self,
-        conversation: JobId,
+        job: &crate::db::entities::MutableJob,
         frozen: &FrozenExecutionConfig,
     ) -> Result<(), BatchError> {
-        let Some(window) = frozen.llm.config.context_window else {
+        let conversation = job.parent_id;
+        let owner = self.require_mutable_conversation(conversation)?;
+        let resolved = self
+            .step(|tx| reads::catalog::conversation_compaction_policy(tx, &owner, Some(frozen)))?;
+        let Some(recipe) = resolved.recipe else {
             return Ok(());
         };
-        let reserve = frozen
-            .llm
-            .config
-            .parameters
-            .max_completion_tokens
-            .or(frozen.llm.config.parameters.max_tokens)
-            .unwrap_or(crate::db::entities::SUMMARIZER_OUTPUT_RESERVE);
-        let (policy, _) =
-            self.step(|tx| reads::catalog::effective_context_policy(&tx.open_table(META)?))?;
-        let Ok(recipe) = policy.recipe(Some(window), reserve, 1024, 0) else {
+        let Some(usage) = self.step(|tx| super::observations::sent_context_usage(tx, job.id))?
+        else {
             return Ok(());
         };
-        let Some(trigger) = recipe.trigger else {
-            return Ok(());
-        };
-        let summarizer = policy.summarization_model.unwrap_or(frozen.llm.model.id);
-        let total_tokens = self.read_summary_source(|tx| {
-            let Some(tip) = summary_turn_head(tx, conversation)? else {
-                return Ok(0usize);
-            };
-            let jobs = tx.table(JOBS)?;
-            let outputs = tx.table(JOB_OUTPUTS)?;
-            let states = tx.table(JOB_RUNTIME)?;
-            let conversations = tx.table(CONVERSATIONS)?;
-            let events = tx.table(super::schema::REQUEST_EVENTS)?;
-            let messages = tx.table(super::schema::MESSAGES)?;
-            let mut cursor = Some(tip);
-            let mut total_tokens = 0usize;
-            let mut steps = 0usize;
-            while let Some(turn_id) = cursor {
-                steps += 1;
-                if steps > 4096 {
-                    break;
-                }
-                let turn_job = summary_history_job(&jobs, turn_id, conversation)?;
-                let mut bytes = 16usize
-                    .saturating_add(turn_job.input.text().len())
-                    .saturating_add(turn_job.input.attachments().len().saturating_mul(4800));
-                for entry in outputs.range((turn_id.get(), 0)..=(turn_id.get(), u32::MAX))? {
-                    let (key, value) = entry?;
-                    let out = NativeSourceError::decoded(
-                        turn_id,
-                        decode_output(key.value(), value.value()),
-                    )?;
-                    if out.kind == OutputKind::Result {
-                        let answer = super::observations::answer_text_in(
-                            &jobs,
-                            &states,
-                            &conversations,
-                            &events,
-                            &messages,
-                            turn_id,
-                            &out,
-                        )?;
-                        bytes = bytes.saturating_add(
-                            answer
-                                .or_else(|| out.display_text())
-                                .as_ref()
-                                .map_or(0, String::len),
-                        );
-                    }
-                }
-                total_tokens = total_tokens.saturating_add(bytes.div_ceil(3));
-                cursor = turn_job.previous;
-            }
-            Ok(total_tokens)
-        })?;
+        let total_tokens = usage.tokens;
+        let policy = resolved.policy;
         let cooldown_micros = i64::from(recipe.cooldown_seconds).saturating_mul(1_000_000);
         let pred_interval_micros = policy.predictive.as_ref().map_or(0, |p| {
             i64::from(p.minimum_interval_seconds).saturating_mul(1_000_000)
         });
         let now_micros = self.now.as_unix_micros();
+        let cutoff =
+            now_micros.saturating_sub(crate::db::entities::PredictiveCompaction::HOUR_MICROS);
         let (summary_blocked, pred_blocked, pred_count) = self.read_summary_source(|tx| {
             let children = tx.table(CHILDREN)?;
             let jobs = tx.table(JOBS)?;
             let groups = tx.table(CONVERSATIONS)?;
             let states = tx.table(JOB_RUNTIME)?;
+            let turns = tx.table(TURNS)?;
             let mut summary_blocked = false;
             let mut pred_blocked = false;
             let mut pred_count = 0u32;
@@ -277,8 +223,10 @@ impl Batch {
                     {
                         summary_blocked = true;
                     }
-                } else if is_predictive_helper(tx, &child_job)? {
-                    pred_count = pred_count.saturating_add(1);
+                } else if is_predictive_helper_in(&children, &turns, &groups, &child_job)? {
+                    if child_job.created_at.as_unix_micros() > cutoff {
+                        pred_count = pred_count.saturating_add(1);
+                    }
                     if outcome.is_none()
                         || (pred_interval_micros > 0
                             && now_micros.saturating_sub(child_job.created_at.as_unix_micros())
@@ -290,10 +238,11 @@ impl Batch {
             }
             Ok((summary_blocked, pred_blocked, pred_count))
         })?;
-        if summary_blocked {
-            return Ok(());
-        }
-        if total_tokens >= trigger as usize {
+        let rule_triggered = !summary_blocked
+            && recipe
+                .trigger
+                .is_some_and(|trigger| total_tokens >= u64::from(trigger));
+        if rule_triggered && let Some(summarizer) = recipe.summarization_model {
             let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
             ctx.update(b"native-auto-compaction");
             ctx.update(&conversation.get().to_le_bytes());
@@ -304,32 +253,44 @@ impl Batch {
                 fingerprint: crate::db::entities::RequestFingerprint::from_digest(digest),
             };
             self.request_compaction_for(conversation, summarizer, submission, Some(recipe))?;
-        } else if let Some(pred) = &policy.predictive
-            && pred.mode == crate::db::entities::PredictionMode::Prepare
-            && !pred_blocked
-            && pred_count < pred.max_preparations
-            && total_tokens >= (trigger as usize).saturating_mul(3) / 4
+        }
+        if let (Some(pred), Ok(decision_frozen), Some(trigger)) = (
+            &policy.predictive,
+            resolved.prediction,
+            resolved.prediction_trigger,
+        ) && !pred_blocked
+            && pred_count
+                < if pred.max_preparations_per_hour == 0 {
+                    6
+                } else {
+                    pred.max_preparations_per_hour
+                }
+            && total_tokens >= u64::from(trigger) * 3 / 4
         {
-            let owner = self.require_mutable_conversation(conversation)?;
-            if owner.parent_id.is_some() || !self.project_decisions_enabled(owner.project)? {
+            use crate::db::entities::PredictionMode;
+            let may_schedule = match pred.mode {
+                PredictionMode::Shadow => true,
+                PredictionMode::Prepare => {
+                    !summary_blocked
+                        && !rule_triggered
+                        && self
+                            .remaining_preparation_capacity(conversation, pred)?
+                            .available()
+                }
+            };
+            if !may_schedule {
                 return Ok(());
             }
-            let decision_request = crate::db::entities::DecisionRequest {
-                question: crate::db::entities::DecisionQuestion::BinaryProbability {
-                    prompt: "Predict whether context compaction should be prepared before the next turn."
-                        .to_owned(),
-                },
-                state: serde_json::json!({
-                    "kind": "predictive_compaction",
-                    "conversation": conversation.get().to_string(),
-                    "tokens": total_tokens,
-                    "trigger": trigger,
-                }),
+            let decision_request = pred.request(total_tokens, trigger, conversation);
+            let Some(decision_frozen) = crate::ai::decisive_model::constrain_compaction_prediction(
+                decision_frozen,
+                &decision_request,
+                pred.max_prediction_tokens,
+            )
+            .ok()
+            .flatten() else {
+                return Ok(());
             };
-            let decision_frozen = self.freeze_decision_profile(pred.decision_agent)?;
-            if let Err(reason) = decision_request.validate(&decision_frozen.capabilities()) {
-                return self.reject(Violation::InvalidValue("decision_agent", reason));
-            }
             let input = crate::db::entities::MutableJobInput {
                 priority: crate::db::entities::JobQueuePriority::Speculative,
                 content: crate::db::entities::MutableJobContent::Decision {
@@ -485,6 +446,55 @@ impl Batch {
         if inserted {
             self.wake_scheduler();
         }
+        Ok(())
+    }
+
+    pub(super) fn wait_for_retry_compaction(
+        &mut self,
+        retry: JobId,
+        producer: JobId,
+    ) -> Result<(), BatchError> {
+        let retry = self.mutable_job(retry)?.ok_or_else(|| {
+            BatchError(Failure::Storage(StorageError::corrupted(
+                "compaction retry missing",
+            )))
+        })?;
+        let submitted = retry.submitted_at.ok_or_else(|| {
+            BatchError(Failure::Storage(StorageError::corrupted(
+                "compaction retry was not submitted",
+            )))
+        })?;
+        let ready_key = (
+            mutable_priority(retry.input.priority),
+            submitted.as_unix_micros(),
+            retry.id.get(),
+            mutable_configuration_requirement(&self.frozen_configuration(&retry)?),
+        );
+        let retry = retry.id;
+        self.step(|tx| {
+            let Some((dependencies, children)) = state::pending(tx, retry)? else {
+                return Err(StorageError::corrupted(
+                    "compaction retry has no pending state",
+                ));
+            };
+            let dependencies = dependencies.checked_add(1).ok_or_else(|| {
+                StorageError::corrupted("compaction retry dependency count overflow")
+            })?;
+            state::set_pending(tx, retry, Some((dependencies, children)))?;
+            tx.open_table(MUTABLE_READY)?.remove(ready_key)?;
+            tx.open_table(DEPENDENCY_WAITERS)?.insert(
+                (producer.get(), retry.get()),
+                DependencyCondition::Success.code(),
+            )?;
+            Ok(())
+        })?;
+        self.record_execution_event(
+            retry,
+            ExecutionEventKind::DependencyAdded {
+                prerequisite: producer,
+                condition: DependencyCondition::Success,
+            },
+        )?;
         Ok(())
     }
 

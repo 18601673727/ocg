@@ -92,7 +92,6 @@ export function CompactionPolicyFields(props: {
             else if (mode === "conservative" || mode === "balanced" || mode === "aggressive")
               change({
                 mode: { kind: "auto", preset: mode },
-                predictive: prediction() ? { ...prediction()!, mode: "prepare" } : null,
               });
           }}
           class={selectClass}
@@ -164,6 +163,48 @@ export function CompactionPolicyFields(props: {
           </label>
           <div class="space-y-3">
             <p class="text-xs text-muted-foreground">{i18n.t("context.predictionHint")}</p>
+            <label class="grid gap-1 text-xs">
+              {i18n.t("context.shadowPredictor")}
+              <Select
+                value={prediction()?.mode === "shadow" ? prediction()!.decision_agent : ""}
+                items={[
+                  { value: "", label: i18n.t("context.projectPredictor") },
+                  ...(props.profiles.decision_agent_profiles ?? []).map((profile) => ({
+                    value: profile.id,
+                    label: profile.name,
+                  })),
+                ]}
+                onValueChange={(id) => {
+                  if (!id) {
+                    if (prediction()?.mode === "shadow") change({ predictive: null });
+                    return;
+                  }
+                  change({
+                    predictive: {
+                      ...{
+                        minimum_interval_seconds: 60,
+                        max_preparations: 1,
+                        max_prediction_tokens: 8192,
+                        max_preparation_tokens: 16384,
+                        max_preparations_per_hour: 6,
+                        max_requests_per_hour: 24,
+                        max_tokens_per_hour: 98304,
+                        acceptance: null,
+                      },
+                      ...prediction(),
+                      decision_agent: id,
+                      mode: "shadow",
+                    },
+                  });
+                }}
+                class={selectClass}
+              >
+                <SelectItem value="">{i18n.t("context.projectPredictor")}</SelectItem>
+                {(props.profiles.decision_agent_profiles ?? []).map((profile) => (
+                  <SelectItem value={profile.id}>{profile.name}</SelectItem>
+                ))}
+              </Select>
+            </label>
             {prediction() && (
               <details class="space-y-3">
                 <summary class="cursor-pointer text-sm">{i18n.t("context.advanced")}</summary>
@@ -174,9 +215,16 @@ export function CompactionPolicyFields(props: {
                   {number("context.predictionBudget", prediction()!.max_prediction_tokens, (n) =>
                     updatePrediction({ max_prediction_tokens: n }),
                   )}
-                  {number("context.preparationBudget", prediction()!.max_preparation_tokens, (n) =>
-                    updatePrediction({ max_preparation_tokens: n }),
-                  )}
+                  {prediction()!.mode === "prepare" &&
+                    number("context.preparationBudget", prediction()!.max_preparation_tokens, (n) =>
+                      updatePrediction({ max_preparation_tokens: n }),
+                    )}
+                  {prediction()!.mode === "shadow" &&
+                    number(
+                      "context.hourlyPreparations",
+                      prediction()!.max_preparations_per_hour || 6,
+                      (n) => updatePrediction({ max_preparations_per_hour: n }),
+                    )}
                 </div>
                 {prediction()!.mode === "prepare" && prediction()!.acceptance && (
                   <div class="space-y-2">

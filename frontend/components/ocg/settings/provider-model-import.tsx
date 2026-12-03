@@ -18,7 +18,7 @@ import type { ApiClient } from "../runtime/api-client";
 import { draftsToInputs, type HeaderDraft, type HeaderDraftError } from "./header-drafts";
 import { HeadersEditor } from "./headers-editor";
 import { type LlmProtocol, ProtocolSelect } from "./protocol-select";
-import { ApiKeyInput, describeError } from "./settings-parts";
+import { ApiKeyInput, describeProviderError } from "./settings-parts";
 
 function sourceName(name: string) {
   return name.replace(/\s+provider\s*$/i, "");
@@ -81,8 +81,13 @@ function ImportContent(props: {
   const [loading, setLoading] = createSignal(Boolean(provider()?.endpoint));
   const [saving, setSaving] = createSignal(false);
   const [removing, setRemoving] = createSignal<ProfilesSnapshot["providers"][number] | null>(null);
-  const [error, setError] = createSignal<string | null>(null);
-  const [removeError, setRemoveError] = createSignal<string | null>(null);
+  const [error, setError] = createSignal<{ cause: unknown; source?: string }>();
+  const [removeError, setRemoveError] = createSignal<unknown>();
+  const [rotatingSource, setRotatingSource] = createSignal<ProfilesSnapshot["providers"][number]>();
+  const [rotationSecret, setRotationSecret] = createSignal("");
+  const [rotationError, setRotationError] = createSignal<unknown>();
+  const [rotating, setRotating] = createSignal(false);
+  let verifiedConnection: { source: string; credentialRef: string } | undefined;
   const [result, setResult] = createSignal<string | null>(null);
   const endpoint = createMemo(() =>
     sourceId() === "new" ? newConnection()?.endpoint : provider()?.endpoint,
@@ -114,15 +119,23 @@ function ImportContent(props: {
       revision(),
       savedProfile(),
       sourceId(),
-      i18n.t,
     ],
     () => {
       if (!endpoint() || !canDiscover()) return;
+      const source = sourceId();
+      if (
+        verifiedConnection?.source === source &&
+        verifiedConnection.credentialRef === credentialRef()
+      ) {
+        verifiedConnection = undefined;
+        return;
+      }
       const controller = new AbortController();
       let active = true;
       const timer = setTimeout(
         () => {
           setLoading(true);
+          setError(undefined);
           void props.client
             .discoverProviderModels(
               {
@@ -136,15 +149,14 @@ function ImportContent(props: {
               controller.signal,
             )
             .then((answer) => {
-              if (active)
-                setModels(
-                  [...new Map(answer.models.map((model) => [model.id, model])).values()].sort(
-                    (a, b) => a.id.localeCompare(b.id),
-                  ),
-                );
+              if (active) showModels(answer.models);
             })
             .catch((reason) => {
-              if (active) setError(describeError(reason, i18n.t));
+              if (active) {
+                setModels([]);
+                setSelected(new Set<string>());
+                setError({ cause: reason, source });
+              }
             })
             .finally(() => {
               if (active) setLoading(false);
@@ -180,15 +192,56 @@ function ImportContent(props: {
       model.id.toLocaleLowerCase().includes(query().trim().toLocaleLowerCase()),
     ),
   );
+  function showModels(discovered: ProviderModel[]) {
+    setModels(
+      [...new Map(discovered.map((model) => [model.id, model])).values()].sort((a, b) =>
+        a.id.localeCompare(b.id),
+      ),
+    );
+  }
+
+  function closeRotation() {
+    setRotationSecret("");
+    setRotationError(undefined);
+    setRotatingSource(undefined);
+  }
+
+  async function rotateCredential() {
+    const source = rotatingSource();
+    const credential = rotationSecret().trim();
+    if (!source || !credential || rotating()) return;
+    setRotating(true);
+    setRotationError(undefined);
+    try {
+      const saved = await props.client.rotateProviderCredential(
+        source.id,
+        source.credential_ref,
+        credential,
+      );
+      verifiedConnection = { source: source.id, credentialRef: saved.credential_ref };
+      showModels(saved.models);
+      setSelected(new Set<string>());
+      setError(undefined);
+      setLoading(false);
+      setResult(i18n.t("settings.llm.credentialUpdated", { count: saved.updated }));
+      closeRotation();
+    } catch (reason) {
+      setRotationError(reason);
+    } finally {
+      setRotating(false);
+    }
+  }
+
   function focusNewSource() {
     setTimeout(() => document.getElementById("import-source-name")?.focus(), 0);
   }
   function selectSource(id: string) {
+    verifiedConnection = undefined;
     setSourceChoice(id);
     setModels([]);
     setSelected(new Set<string>());
     setQuery("");
-    setError(null);
+    setError(undefined);
     setResult(null);
     setLoading(Boolean(providers().find((entry) => entry.id === id)?.endpoint));
     setRevision((value) => value + 1);
@@ -201,14 +254,14 @@ function ImportContent(props: {
     setModels([]);
     setSelected(new Set<string>());
     setLoading(false);
-    setError(null);
+    setError(undefined);
     setResult(null);
   }
   async function save() {
     const source = sourceId() === "new" ? newConnection() : provider()?.profile_ids[0];
     if (!source) return;
     setSaving(true);
-    setError(null);
+    setError(undefined);
     try {
       const chosen = importable().filter((model) => selected().has(model.id));
       const answer = await props.client.importModels(source, chosen, ["chat"]);
@@ -233,7 +286,7 @@ function ImportContent(props: {
         setModels([]);
       }
     } catch (reason) {
-      setError(describeError(reason, i18n.t));
+      setError({ cause: reason });
     } finally {
       setSaving(false);
     }
@@ -257,7 +310,7 @@ function ImportContent(props: {
           </DialogHeader>
           {removeError() && (
             <p role="alert" class="text-sm text-destructive">
-              {removeError()}
+              {describeProviderError(removeError(), i18n.t)}
             </p>
           )}
           <DialogFooter>
@@ -270,7 +323,7 @@ function ImportContent(props: {
               onClick={() => {
                 if (!removing()) return;
                 setSaving(true);
-                setRemoveError(null);
+                setRemoveError(undefined);
                 void props.client
                   .removeProvider(removing()!.id)
                   .then(() => {
@@ -278,13 +331,70 @@ function ImportContent(props: {
                     setRemoving(null);
                     props.onImported(i18n.t("settings.llm.sourceRemoved"));
                   })
-                  .catch((reason) => setRemoveError(describeError(reason, i18n.t)))
+                  .catch(setRemoveError)
                   .finally(() => setSaving(false));
               }}
             >
               {saving() ? i18n.t("settings.saving") : i18n.t("common.remove")}
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={rotatingSource() !== undefined}
+        onOpenChange={(open) => {
+          if (!open && !rotating()) closeRotation();
+        }}
+      >
+        <DialogContent showCloseButton={!rotating()}>
+          <DialogHeader>
+            <DialogTitle>{i18n.t("settings.llm.rotateCredential")}</DialogTitle>
+            <DialogDescription>
+              {i18n.t("settings.llm.rotateCredentialDescription", {
+                name: sourceName(rotatingSource()?.name ?? ""),
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            class="space-y-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void rotateCredential();
+            }}
+          >
+            <label class="flex flex-col gap-2 text-sm">
+              {i18n.t("settings.llm.newCredential")}
+              <Input
+                type="password"
+                autocomplete="new-password"
+                spellcheck="false"
+                disabled={rotating()}
+                required
+                value={rotationSecret()}
+                onInput={(event) => {
+                  setRotationSecret(event.currentTarget.value);
+                  setRotationError(undefined);
+                }}
+              />
+            </label>
+            {rotationError() && (
+              <p role="alert" class="text-sm text-destructive">
+                {describeProviderError(rotationError(), i18n.t)}
+              </p>
+            )}
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={rotating()} onClick={closeRotation}>
+                {i18n.t("common.cancel")}
+              </Button>
+              <Button type="submit" disabled={rotating() || !rotationSecret().trim()}>
+                {i18n.t(
+                  rotating()
+                    ? "settings.llm.verifyingCredential"
+                    : "settings.llm.verifyAndUpdateCredential",
+                )}
+              </Button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
       <div class="grid min-h-0 flex-1 grid-cols-1 gap-5 md:grid-cols-[14rem_minmax(0,1fr)] md:overflow-hidden">
@@ -328,7 +438,7 @@ function ImportContent(props: {
                   title={i18n.t("settings.llm.removeSource")}
                   disabled={saving()}
                   onClick={() => {
-                    setRemoveError(null);
+                    setRemoveError(undefined);
                     setRemoving(entry);
                   }}
                 >
@@ -443,7 +553,7 @@ function ImportContent(props: {
               <p role="status" class="p-3 text-muted-foreground">
                 {i18n.t("settings.llm.fetching")}
               </p>
-            ) : matching().length === 0 ? (
+            ) : error()?.source === sourceId() ? null : matching().length === 0 ? (
               <p class="p-3 text-muted-foreground">{i18n.t("settings.llm.noModels")}</p>
             ) : (
               matching().map((model) => (
@@ -492,9 +602,23 @@ function ImportContent(props: {
         </div>
       </div>
       {error() && (
-        <p role="alert" class="break-words text-sm text-destructive">
-          {error()}
-        </p>
+        <div class="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
+          <p role="alert" class="break-words text-destructive">
+            {describeProviderError(error()!.cause, i18n.t)}
+          </p>
+          {provider() && error()!.source === provider()!.id && (
+            <Button
+              type="button"
+              variant="link"
+              size="xs"
+              class="h-auto px-0"
+              disabled={saving() || loading()}
+              onClick={() => setRotatingSource(provider())}
+            >
+              {i18n.t("settings.llm.rotateCredential")}
+            </Button>
+          )}
+        </div>
       )}
       {result() && (
         <p role="status" class="text-sm text-emerald-700 dark:text-emerald-400">

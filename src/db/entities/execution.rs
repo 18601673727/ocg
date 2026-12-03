@@ -2,9 +2,10 @@ use crate::db::entities::identity::JobId;
 use crate::db::entities::{
     Actor, AllocationExecutor, AllocationPhase, AllocationPool, AttachmentRecord,
     DependencyCondition, DependencyState, FrozenDecisionConfig, FrozenExecutionConfig,
-    GlobalCompactionSettings, JobClosing, JobLifecycle, JobOutputRecord, JobSpec, MutableJob,
-    MutableJobPhase, MutableJobRecord, NativeSummaryManifest, OutcomeRecord, PoolAllocation,
-    ProjectRecord, RequestNumber, StopProof, SummarizationResult, Timestamp, ToolCallRef,
+    GlobalCompactionSettings, JobClosing, JobLifecycle, JobOutputRecord, JobSpec,
+    MutableContextSelection, MutableJob, MutableJobPhase, MutableJobRecord, NativeSummaryManifest,
+    OutcomeRecord, PoolAllocation, ProjectRecord, RequestNumber, StopProof, SummarizationResult,
+    Timestamp, ToolCallRef,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,13 +153,34 @@ pub(crate) struct DevelopmentExecutionContext {
     pub project: Option<ProjectRecord>,
     pub compaction: GlobalCompactionSettings,
     pub attachments: Vec<AttachmentRecord>,
+    pub context_selection: MutableContextSelection,
+    pub compaction_candidates: Vec<Self>,
     pub adopted_summary: Option<VerifiedNativeSummary>,
     pub covered_inputs: Vec<DevelopmentRetainedInput>,
+    pub superseded_inputs: std::collections::BTreeSet<JobId>,
     pub history: Vec<DevelopmentContextTurn>,
     pub input_text: String,
 }
 
 impl DevelopmentExecutionContext {
+    pub(crate) fn includes_turn_input(&self, turn: JobId) -> bool {
+        !self.superseded_inputs.contains(&turn)
+    }
+
+    pub(crate) fn request_attachments(&self) -> impl Iterator<Item = &AttachmentRecord> {
+        self.covered_inputs
+            .iter()
+            .filter(|input| self.includes_turn_input(input.job))
+            .flat_map(|input| &input.attachments)
+            .chain(
+                self.history
+                    .iter()
+                    .filter(|turn| self.includes_turn_input(turn.record.job.id))
+                    .flat_map(|turn| &turn.attachments),
+            )
+            .chain(&self.attachments)
+    }
+
     pub(crate) fn is_summary_work(&self) -> bool {
         self.job.summary_source.is_some() || self.conversation.is_chunk_group()
     }

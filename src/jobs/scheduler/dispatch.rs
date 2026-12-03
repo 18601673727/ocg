@@ -406,7 +406,11 @@ async fn start_and_exchange(
                 None => Ok(()),
             };
             let snapshot = database
-                .development_execution_context(token, &crate::ai::compact::DevelopmentContextBudget)
+                .development_execution_context(
+                    token,
+                    &crate::ai::compact::DevelopmentContextBudget,
+                    false,
+                )
                 .await
                 .map_err(classify_unstarted)?;
             check_cancelled()?;
@@ -444,8 +448,28 @@ async fn start_and_exchange(
             check_cancelled()?;
             authorize_development_candidate(&resolved, offer.as_ref())
                 .map_err(classify_unstarted)?;
-            let mut prepared = prepare_development_handoff(resolved, offer.as_ref())
+            let token_probe = grant.is_none().then_some((database, cancellation));
+            let mut prepared = prepare_development_handoff(resolved, offer.as_ref(), token_probe)
+                .await
                 .map_err(classify_unstarted)?;
+            if !prepared.evidence.fits_context_window() {
+                drop(prepared);
+                check_cancelled()?;
+                let snapshot = database
+                    .development_execution_context(
+                        token,
+                        &crate::ai::compact::DevelopmentContextBudget,
+                        true,
+                    )
+                    .await
+                    .map_err(classify_unstarted)?;
+                let resolved = resolve_development_candidate(database, snapshot).await?;
+                authorize_development_candidate(&resolved, offer.as_ref())
+                    .map_err(classify_unstarted)?;
+                prepared = prepare_development_handoff(resolved, offer.as_ref(), token_probe)
+                    .await
+                    .map_err(classify_unstarted)?;
+            }
             check_cancelled()?;
             database
                 .load_handoff_credentials(&mut prepared.evidence)
@@ -525,7 +549,7 @@ async fn start_and_exchange(
         }
     };
     match handoff {
-        Ok(None) => "automatic project decision skipped before execution".to_owned(),
+        Ok(None) => "the reservation was settled before execution".to_owned(),
         Ok(Some((handoff, policy))) => {
             let tools = tooling.into_execution();
             let exchange = if operation == ExecutionOperation::Decision

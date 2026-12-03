@@ -183,6 +183,15 @@ pub struct MutableJob {
     pub prerequisite_context: Option<String>,
 }
 
+impl MutableJob {
+    pub(crate) fn automatic_retry_source(&self) -> Option<JobId> {
+        self.retry
+            .as_ref()
+            .filter(|_| self.submitted_by == Actor::Auto)
+            .map(|retry| retry.original)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MutableJobRecord {
     pub job: MutableJob,

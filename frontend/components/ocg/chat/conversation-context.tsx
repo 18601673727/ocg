@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal } from "solid-js";
+import { createEffect, createMemo, createSignal, For } from "solid-js";
 import { WorkspaceLink } from "@/components/ocg/layout/workspace-link";
 import { Button } from "@/components/ui/button";
 import {
@@ -12,10 +12,13 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectItem } from "@/components/ui/select";
 import { elementRef } from "@/lib/ui-state";
 import type { ContextStatus, ProfilesSnapshot } from "../contracts";
+import type { CompactionPolicy } from "../contracts/api";
 import { type TranslateFn, useI18n } from "../i18n";
 import { DismissibleNotice } from "../primitives/dismissible-notice";
 import { useOcgRuntime } from "../runtime/runtime-context";
+import { CompactionPolicyFields } from "../settings/compaction-policy-fields";
 import { describeError, selectableLlmProfiles } from "../settings/settings-parts";
+import { ContextSummary, ContextWorkProgress, hasCompactionSummary } from "./context-transcript";
 
 type Status = ContextStatus;
 
@@ -55,11 +58,7 @@ function compactionNotice(reason: string, t: TranslateFn): string {
   }
 }
 
-export function ConversationContext(props: {
-  conversation: string;
-  agentProfile?: string;
-  actionsSupported?: boolean;
-}) {
+export function ConversationContext(props: { conversation: string; agentProfile?: string }) {
   const { api } = useOcgRuntime();
   const i18n = useI18n();
   const [open, setOpen] = createSignal(false);
@@ -69,6 +68,7 @@ export function ConversationContext(props: {
   const [error, setError] = createSignal<string>();
   const [notice, setNotice] = createSignal<string>();
   const [busy, setBusy] = createSignal(false);
+  const [overrideDraft, setOverrideDraft] = createSignal<CompactionPolicy | null>();
   const [retrying, setRetrying] = createSignal(false);
   const [refresh, setRefresh] = createSignal(0);
   const [older, setOlder] = createSignal<Status["work"]>([]);
@@ -139,6 +139,7 @@ export function ConversationContext(props: {
     ...(status()?.work ?? []),
     ...older().filter((work) => !status()?.work.some((current) => current.job === work.job)),
   ]);
+  const workByJob = createMemo(() => new Map(work().map((item) => [item.job, item])));
   const running = createMemo(() => busy() || Boolean(status()?.steer_blocked_by));
   const agent = createMemo(() =>
     props.agentProfile && profiles()
@@ -182,9 +183,15 @@ export function ConversationContext(props: {
       <div class="grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-2">
         <dt class="text-muted-foreground">{i18n.t("context.used")}</dt>
         <dd class="flex items-center gap-2">
-          <span class="tabular-nums">
+          <button
+            type="button"
+            aria-label={i18n.t("context.title")}
+            class="tabular-nums underline-offset-2 hover:underline"
+            disabled={!status()}
+            onClick={() => setOpen(true)}
+          >
             {status()?.estimated_tokens == null ? "—" : formatTokens(status()!.estimated_tokens!)}
-          </span>
+          </button>
           <button
             type="button"
             class="text-foreground underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default disabled:text-muted-foreground"
@@ -205,7 +212,13 @@ export function ConversationContext(props: {
           </dd>
         )}
       </div>
-      <Dialog open={open()} onOpenChange={setOpen}>
+      <Dialog
+        open={open()}
+        onOpenChange={(value) => {
+          if (!value) setOverrideDraft(undefined);
+          setOpen(value);
+        }}
+      >
         <DialogContent class="flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>{i18n.t("context.title")}</DialogTitle>
@@ -233,7 +246,29 @@ export function ConversationContext(props: {
                   })}
                 </p>
                 <p>{i18n.t("context.preparedMode", { mode: status()!.prediction_mode })}</p>
-                {status()!.predictive_unavailable && status()!.predictive && (
+                {status()!.last_shadow_prediction &&
+                  (() => {
+                    const prediction = status()!.last_shadow_prediction!;
+                    const percent = (value: number | null) =>
+                      value === null
+                        ? "—"
+                        : new Intl.NumberFormat(undefined, { style: "percent" }).format(value);
+                    return (
+                      <p>
+                        {i18n.t("context.shadowResult", {
+                          state:
+                            prediction.selected === "prepare"
+                              ? i18n.t("context.shadowPrepare")
+                              : prediction.selected === "defer"
+                                ? i18n.t("context.shadowDefer")
+                                : prediction.state,
+                          probability: percent(prediction.probability),
+                          confidence: percent(prediction.confidence),
+                        })}
+                      </p>
+                    );
+                  })()}
+                {status()!.predictive_unavailable && (
                   <p>
                     {status()!.predictive_unavailable === "foreground model capacity is unknown"
                       ? i18n.t("context.capacityUnavailable")
@@ -247,6 +282,63 @@ export function ConversationContext(props: {
                 <WorkspaceLink href="/settings/system" class="text-sm underline">
                   {i18n.t("context.globalTitle")}
                 </WorkspaceLink>
+                <div class="space-y-2">
+                  <label class="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      disabled={busy()}
+                      checked={
+                        (overrideDraft() === undefined
+                          ? status()!.policy_override
+                          : overrideDraft()) !== null
+                      }
+                      onChange={(event) =>
+                        setOverrideDraft(
+                          event.currentTarget.checked
+                            ? (status()!.policy_override ?? {
+                                ...status()!.policy,
+                                predictive: null,
+                              })
+                            : null,
+                        )
+                      }
+                    />
+                    {i18n.t("context.conversationOverride")}
+                  </label>
+                  {(overrideDraft() === undefined
+                    ? status()!.policy_override
+                    : overrideDraft()) && (
+                    <CompactionPolicyFields
+                      value={
+                        (overrideDraft() === undefined
+                          ? status()!.policy_override
+                          : overrideDraft()) ?? null
+                      }
+                      onChange={setOverrideDraft}
+                      profiles={profiles()!}
+                      disabled={busy()}
+                    />
+                  )}
+                  {overrideDraft() !== undefined && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={busy()}
+                      onClick={() =>
+                        void act(async () => {
+                          if (!api) return;
+                          await api.editConversation(props.conversation, {
+                            compaction_policy: overrideDraft() ?? null,
+                          });
+                          setOverrideDraft(undefined);
+                          setNotice(i18n.t("context.saved"));
+                        })
+                      }
+                    >
+                      {i18n.t("common.save")}
+                    </Button>
+                  )}
+                </div>
                 <div class="space-y-2 border-t border-border pt-3">
                   <label class="grid gap-1 text-xs">
                     {i18n.t("context.summarizer")}
@@ -295,59 +387,48 @@ export function ConversationContext(props: {
             )}
             {work().length > 0 && (
               <ol class="space-y-2 border-t border-border pt-3">
-                {work().map((work) => (
-                  <li class="space-y-1 rounded-md bg-muted p-2 text-xs [overflow-wrap:anywhere]">
-                    <p>
-                      {work.kind === "summarization"
-                        ? `${i18n.t("context.summarizer")} · ${work.stage}`
-                        : i18n.t("context.predictor")}{" "}
-                      · {work.state}
-                    </p>
-                    {work.kind === "summarization" && work.failure && (
-                      <p class="text-destructive">{work.failure}</p>
-                    )}
-                    <p class="font-mono text-muted-foreground">{work.job}</p>
-                    {work.kind === "summarization" && (
-                      <>
-                        <p>
-                          {i18n.t("context.sourceRange", { count: work.source.turn_count })} ·{" "}
-                          {work.source.first.turn} → {work.source.through.turn}
-                        </p>
-                        {work.prediction && (
-                          <p>
-                            {i18n.t("context.reservation", {
-                              requests: work.reserved_requests,
-                              tokens: work.reserved_tokens,
-                            })}
-                          </p>
+                <For each={[...workByJob().keys()]}>
+                  {(job) => {
+                    const item = createMemo(() => workByJob().get(job)!);
+                    return (
+                      <li class="space-y-1 rounded-md bg-muted p-2 text-xs [overflow-wrap:anywhere]">
+                        <ContextWorkProgress work={item()} />
+                        <p class="font-mono text-muted-foreground">{item().job}</p>
+                        {item().kind === "summarization" && (
+                          <>
+                            <p>
+                              {item().source.first.turn} → {item().source.through.turn}
+                            </p>
+                            {item().reserved_requests > 0 && (
+                              <p>
+                                {i18n.t("context.reservation", {
+                                  requests: item().reserved_requests,
+                                  tokens: item().reserved_tokens,
+                                })}
+                              </p>
+                            )}
+                          </>
                         )}
-                      </>
-                    )}
-                    {work.kind === "summarization" &&
-                      ["queued", "preparing", "prepared", "part_ready"].includes(work.state) && (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          disabled={
-                            busy() ||
-                            !(props.actionsSupported === undefined ? true : props.actionsSupported)
-                          }
-                          title={
-                            (props.actionsSupported === undefined ? true : props.actionsSupported)
-                              ? undefined
-                              : i18n.t("context.nativeUnsupported")
-                          }
-                          onClick={() =>
-                            void act(async () => {
-                              await api!.stopConversation(work.conversation);
-                            })
-                          }
-                        >
-                          {i18n.t("context.stop")}
-                        </Button>
-                      )}
-                  </li>
-                ))}
+                        {hasCompactionSummary(item().state) && <ContextSummary job={item().job} />}
+                        {item().kind === "summarization" &&
+                          (item().state === "queued" || item().state === "preparing") && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={busy()}
+                              onClick={() =>
+                                void act(async () => {
+                                  await api!.stopCompaction(props.conversation, item().job);
+                                })
+                              }
+                            >
+                              {i18n.t("context.stop")}
+                            </Button>
+                          )}
+                      </li>
+                    );
+                  }}
+                </For>
               </ol>
             )}
             {before() && (

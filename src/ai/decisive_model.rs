@@ -509,6 +509,57 @@ pub(crate) fn prepare_request(
     }
 }
 
+pub(crate) fn constrain_compaction_prediction(
+    mut frozen: FrozenDecisionConfig,
+    input: &DecisionRequest,
+    total: u32,
+) -> Result<Option<FrozenDecisionConfig>, ProviderExecutionError> {
+    use super::compact::{ContextLimits, constrain_request, small_request_input_estimate};
+
+    let (body, conversation) = prepare_request(&frozen, input)?;
+    match &mut frozen {
+        FrozenDecisionConfig::Generative(config, _) => {
+            let Some(conversation) = conversation else {
+                return Ok(None);
+            };
+            let limits = ContextLimits::for_profile(&config.llm);
+            let total = limits
+                .context_window
+                .map_or(total, |window| window.min(total));
+            let input = small_request_input_estimate(&conversation);
+            let output = total.saturating_sub(input).min(limits.max_tokens);
+            if output == 0 {
+                return Ok(None);
+            }
+            constrain_request(&mut config.llm, total, output);
+        }
+        FrozenDecisionConfig::Native(config) => {
+            let bytes =
+                crate::db::serialized_len(&body).map_err(|_| ProviderExecutionError::Build {
+                    message: "decision request could not be serialized".to_owned(),
+                })?;
+            // Native decision requests already use the serialized byte bound plus framing.
+            let input = u32::try_from(bytes).unwrap_or(u32::MAX).saturating_add(32);
+            let limits = &mut config.model.limits;
+            let output = [
+                Some(total.saturating_sub(input)),
+                limits.max_output_tokens_per_request,
+                limits.max_output_tokens_per_question,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(0);
+            if output == 0 {
+                return Ok(None);
+            }
+            limits.max_input_tokens_per_request = Some(input);
+            limits.max_output_tokens_per_request = Some(output);
+        }
+    }
+    Ok(Some(frozen))
+}
+
 fn decision_conversation(
     frozen: &crate::db::entities::FrozenExecutionConfig,
     input: &DecisionRequest,

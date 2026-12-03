@@ -14,6 +14,10 @@ pub(crate) struct PreparedDevelopmentHandoff {
     pub(super) request: serde_json::Value,
     offers_tools: bool,
     pub(super) credentials: DevelopmentHandoffCredentials,
+    pub(crate) compared_contexts: Vec<entities::DevelopmentCandidate>,
+    pub(crate) compaction_adoption: Option<entities::SummaryAdoptionCheck>,
+    pub(crate) compaction_rejection: Option<entities::SummaryRejection>,
+    pub(crate) fits_context_window: bool,
 }
 
 #[derive(Default)]
@@ -60,7 +64,38 @@ impl PreparedDevelopmentHandoff {
             request,
             offers_tools,
             credentials: DevelopmentHandoffCredentials::default(),
+            compared_contexts: Vec::new(),
+            compaction_adoption: None,
+            compaction_rejection: None,
+            fits_context_window: true,
         }
+    }
+
+    pub(crate) fn replace_generative_context(
+        &mut self,
+        context: entities::DevelopmentExecutionContext,
+        request: serde_json::Value,
+        check: entities::SummaryAdoptionCheck,
+    ) {
+        let previous = std::mem::replace(
+            &mut self.candidate,
+            entities::DevelopmentCandidate::Generative(context),
+        );
+        self.compared_contexts.push(previous);
+        self.request = request;
+        self.compaction_adoption = Some(check);
+    }
+
+    pub(crate) fn loaded_credential(&self, reference: &str) -> Option<&str> {
+        self.credentials
+            .items
+            .iter()
+            .find(|item| item.reference == reference)
+            .map(|item| item.secret.as_str())
+    }
+
+    pub(crate) fn fits_context_window(&self) -> bool {
+        self.fits_context_window
     }
 
     pub(crate) fn request(&self) -> &serde_json::Value {
@@ -154,11 +189,7 @@ impl PreparedDevelopmentHandoff {
             crate::db::entities::DevelopmentCandidate::Decision(_) => self.image_ids.is_empty(),
             crate::db::entities::DevelopmentCandidate::Generative(context) => {
                 let expected = context
-                    .covered_inputs
-                    .iter()
-                    .flat_map(|turn| &turn.attachments)
-                    .chain(context.history.iter().flat_map(|turn| &turn.attachments))
-                    .chain(&context.attachments)
+                    .request_attachments()
                     .map(|attachment| attachment.id);
                 expected.eq(self.image_ids.iter().copied())
             }
@@ -169,6 +200,7 @@ impl PreparedDevelopmentHandoff {
 pub(crate) struct DevelopmentHandoff {
     pub(super) prepared: PreparedDevelopmentHandoff,
     pub(super) started: entities::MutableJob,
+    pub(super) first_output_sequence: u32,
     pub(super) owner: Arc<Shared>,
     pub(super) output_busy: AtomicBool,
     pub(super) output_uncertain: AtomicBool,
@@ -182,6 +214,10 @@ impl DevelopmentHandoff {
 
     pub(crate) fn job(&self) -> entities::JobId {
         self.started.id
+    }
+
+    pub(crate) fn first_output_sequence(&self) -> u32 {
+        self.first_output_sequence
     }
 
     pub(crate) fn contains_secret(&self, value: &str) -> bool {

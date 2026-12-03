@@ -1,12 +1,14 @@
 use super::reads::execution_context::{
-    NativeSourceError, summary_child_job, summary_history_job, summary_job_state, summary_turn_head,
+    NativeSourceError, summary_child_job, summary_chunk_jobs, summary_history_job,
+    summary_job_state, summary_turn_head,
 };
 use super::{StorageError, TxRead, jobs};
 use crate::db::entities::ToolCallRef;
 use crate::db::entities::{
     AttachmentId, AttachmentRecord, ConfigId, ContentDigest, DependencyCondition,
-    FrozenExecutionConfig, JobId, JobLifecycle, JobSpec, JobState, Origin, ProjectId,
-    ProjectRecord, RecordRef, RequestNumber, SubmissionKey, SubmissionRecord, ToolEvidenceRecord,
+    FrozenExecutionConfig, JobId, JobLifecycle, JobSpec, JobState, MessageBody, Origin,
+    PredictiveCompaction, ProjectId, ProjectRecord, RecordRef, RequestNumber, SubmissionKey,
+    SubmissionRecord, ToolEvidenceRecord,
 };
 use crate::db::entities::{
     ConfigBody, ConfigKind, ExecutionConfiguration, OutcomeKind, Submission, Violation,
@@ -19,14 +21,232 @@ use crate::db::redb::rows::{
 };
 use crate::db::redb::schema::{
     ATTACHMENTS, CHILDREN, CONVERSATIONS, DEPENDENCY_WAITERS, EXECUTORS, JOB_OUTPUTS, JOB_RUNTIME,
-    JOBS, LIVE_CHILDREN, MESSAGES, META, MUTABLE_READY, P_MAX, PENDING, POOL_ALLOCATIONS, POOLS,
-    PROJECTS, REQUEST_EVENTS, SUBMISSIONS, TOOL_CALLS,
+    JOBS, LIVE_CHILDREN, MESSAGES, MUTABLE_READY, P_MAX, PENDING, POOL_ALLOCATIONS, POOLS,
+    PROJECTS, REQUEST_EVENTS, SUBMISSIONS, TOOL_CALLS, TURNS,
 };
 use crate::db::redb::{allocations, indexes, reads, reservations, rows, state};
 use ::redb::ReadableTable;
 use ::redb::ReadableTableMetadata;
 
+pub(super) fn prediction_preparation_submission(
+    conversation: JobId,
+    prediction: JobId,
+) -> Submission {
+    let mut key = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    key.update(b"native-predictive-compaction");
+    key.update(&conversation.get().to_le_bytes());
+    key.update(&prediction.get().to_le_bytes());
+    let digest = *ContentDigest::finish(key).as_bytes();
+    Submission {
+        key: SubmissionKey::from_digest(digest),
+        fingerprint: crate::db::entities::RequestFingerprint::from_digest(digest),
+    }
+}
+
+pub(super) fn preparation_for_prediction(
+    submissions: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    conversation: JobId,
+    prediction: JobId,
+) -> Result<Option<JobId>, StorageError> {
+    let key = prediction_preparation_submission(conversation, prediction).key;
+    let bytes = key.as_bytes().as_slice();
+    submissions
+        .get(bytes)?
+        .map(|row| decode_submission(bytes, row.value()).map(|record| record.job))
+        .transpose()
+}
+
+pub(super) struct PreparationCapacity {
+    requests: u32,
+    tokens: u32,
+}
+
+impl PreparationCapacity {
+    pub(super) fn available(&self) -> bool {
+        self.requests > 0 && self.tokens > 0
+    }
+}
+
+struct PreparationPlan {
+    output: u32,
+    windows: Vec<u32>,
+}
+
+impl PreparationPlan {
+    fn new(
+        model: &crate::db::entities::FrozenLlmConfig,
+        source: &str,
+        chunks: &[(MessageBody, String)],
+        producer: &str,
+        window: u32,
+        target: u32,
+        budget: u32,
+    ) -> Option<Self> {
+        use crate::ai::compact::{small_request_input_estimate, summary_conversation};
+
+        let mut inputs = chunks
+            .iter()
+            .map(|(_, prompt)| {
+                small_request_input_estimate(&summary_conversation(model, "", prompt))
+            })
+            .collect::<Vec<_>>();
+        // Include the merged input-message framing. Actual chunk output is checked again
+        // against the frozen merge budget before sending the request.
+        let producer_source = if chunks.is_empty() { source } else { " " };
+        let producer_input =
+            small_request_input_estimate(&summary_conversation(model, producer_source, producer));
+        inputs.push(producer_input);
+        let base = inputs
+            .iter()
+            .try_fold(0u32, |total, &input| total.checked_add(input))?;
+        let chunk_count = u32::try_from(chunks.len()).ok()?;
+        let output = target
+            .min(budget.checked_sub(base)? / (1 + 2 * chunk_count))
+            .min(window.checked_sub(producer_input)? / (1 + chunk_count))
+            .min(window.checked_sub(*inputs.iter().max()?)?);
+        if output == 0 {
+            return None;
+        }
+        let mut windows = inputs
+            .into_iter()
+            .map(|input| input + output)
+            .collect::<Vec<_>>();
+        *windows.last_mut()? += chunk_count * output;
+        Some(Self { output, windows })
+    }
+}
+
 impl Batch {
+    pub(super) fn remaining_preparation_capacity(
+        &mut self,
+        conversation: JobId,
+        policy: &PredictiveCompaction,
+    ) -> Result<PreparationCapacity, BatchError> {
+        use crate::db::entities::{
+            DecisionQuestion, JobQueuePriority, MutableFrozenConfiguration, MutableJobContent,
+        };
+
+        let cutoff = self
+            .now
+            .as_unix_micros()
+            .saturating_sub(PredictiveCompaction::HOUR_MICROS);
+        self.read_summary_source(|tx| {
+            let jobs = tx.table(JOBS)?;
+            let states = tx.table(JOB_RUNTIME)?;
+            let events = tx.table(REQUEST_EVENTS)?;
+            let producers = {
+                let children = tx.table(CHILDREN)?;
+                let turns = tx.table(TURNS)?;
+                let groups = tx.table(CONVERSATIONS)?;
+                let submissions = tx.table(SUBMISSIONS)?;
+                let mut producers = std::collections::BTreeSet::new();
+                for entry in
+                    children.range((conversation.get(), 0)..=(conversation.get(), u128::MAX))?
+                {
+                    let id = JobId::new(entry?.0.value().1);
+                    let Some(job) = summary_child_job(&jobs, &groups, conversation, id)? else {
+                        continue;
+                    };
+                    if job.summary_source.is_some()
+                        && job.input.priority == JobQueuePriority::Speculative
+                    {
+                        producers.insert(id);
+                    } else if matches!(
+                        job.input.content,
+                        MutableJobContent::Decision {
+                            request: crate::db::entities::DecisionRequest {
+                                question: DecisionQuestion::BinaryProbability { .. },
+                                ..
+                            },
+                            ..
+                        }
+                    ) && jobs::is_predictive_helper_in(&children, &turns, &groups, &job)?
+                    {
+                        // Earlier predictive producers were tagged Automatic. Their existing
+                        // submission key still identifies the work they admitted.
+                        if let Some(producer) =
+                            preparation_for_prediction(&submissions, conversation, id)?
+                        {
+                            producers.insert(producer);
+                        }
+                    }
+                }
+
+                producers
+            };
+            let mut active = 0u32;
+            let mut plans = 0u32;
+            let mut requests = 0u32;
+            let mut tokens = 0u32;
+            for producer in producers {
+                let mut plan_active = false;
+                let mut plan_recent = false;
+                let job = summary_history_job(&jobs, producer, conversation)?;
+                let mut chunks = if job.input.text().starts_with("Merge ") {
+                    summary_chunk_jobs(tx, conversation, producer)?
+                } else {
+                    Vec::new()
+                };
+                chunks.push(producer);
+                for id in chunks {
+                    let outcome = summary_job_state(&states, id)?.outcome;
+                    plan_active |= outcome.is_none();
+                    let recent = outcome
+                        .as_ref()
+                        .is_none_or(|outcome| outcome.at.as_unix_micros() > cutoff);
+                    plan_recent |= recent;
+                    if !recent
+                        || (outcome.is_some()
+                            && !super::observations::first_request_was_sent(&events, id)?)
+                    {
+                        continue;
+                    }
+                    requests = requests.saturating_add(1);
+                    let reserved = jobs
+                        .get(id.get())?
+                        .map(|bytes| jobs::decode_mutable_job(id.get(), bytes.value()))
+                        .transpose()?
+                        .and_then(|job| match job.frozen {
+                            Some(MutableFrozenConfiguration::Generative(config)) => {
+                                config.llm.config.context_window
+                            }
+                            Some(MutableFrozenConfiguration::Decision(_)) | None => None,
+                        })
+                        .unwrap_or(policy.max_preparation_tokens);
+                    let final_usage = if outcome.is_some() {
+                        super::observations::request_token_sample(
+                            &events,
+                            id,
+                            RequestNumber::FIRST,
+                        )?
+                    } else {
+                        None
+                    };
+                    let used = match final_usage.map(|sample| (sample.input, sample.output)) {
+                        Some((
+                            crate::db::entities::TokenCount::Final(input),
+                            crate::db::entities::TokenCount::Final(output),
+                        )) => input.saturating_add(output),
+                        _ => reserved,
+                    };
+                    tokens = tokens.saturating_add(used);
+                }
+                active = active.saturating_add(u32::from(plan_active));
+                plans = plans.saturating_add(u32::from(plan_recent));
+            }
+            let requests =
+                if active >= policy.max_preparations || plans >= policy.max_preparations_per_hour {
+                    0
+                } else {
+                    policy.max_requests_per_hour.saturating_sub(requests)
+                };
+            Ok(PreparationCapacity {
+                requests,
+                tokens: policy.max_tokens_per_hour.saturating_sub(tokens),
+            })
+        })
+    }
+
     pub(crate) fn request_compaction(
         &mut self,
         conversation: JobId,
@@ -48,20 +268,21 @@ impl Batch {
         submission: Submission,
         automatic: Option<crate::db::entities::ResolvedCompaction>,
     ) -> Result<crate::db::entities::CompactionRequest, BatchError> {
-        self.request_preparation(conversation, model, submission, automatic, None)
+        self.request_preparation(conversation, model, submission, automatic, None, None)
     }
-    fn request_preparation(
+    pub(super) fn request_preparation(
         &mut self,
         conversation: JobId,
         model: ConfigId,
         submission: Submission,
         automatic: Option<crate::db::entities::ResolvedCompaction>,
-        prediction: Option<JobId>,
+        prediction: Option<&PredictiveCompaction>,
+        recovery_output: Option<u32>,
     ) -> Result<crate::db::entities::CompactionRequest, BatchError> {
         use crate::db::entities::{
-            AllocationPhase, ComposerContextId, JobQueuePriority, MessageBody,
-            MutableContextSelection, MutableFrozenConfiguration, MutableJob, MutableJobContent,
-            MutableJobInput, MutableJobPhase, NativeSummaryManifest, SummarizationStage,
+            AllocationPhase, ComposerContextId, JobQueuePriority, MutableContextSelection,
+            MutableFrozenConfiguration, MutableJob, MutableJobContent, MutableJobInput,
+            MutableJobPhase, NativeSummaryManifest, SummarizationStage,
         };
         macro_rules! refuse {
             ($code:literal, $reason:literal) => {
@@ -130,8 +351,12 @@ impl Batch {
             );
         }
         if automatic.is_none() {
-            let (policy, _) =
-                self.step(|tx| reads::catalog::effective_context_policy(&tx.open_table(META)?))?;
+            let (settings, _, _) = self.step(|tx| {
+                let tip = reads::jobs::turn_head(tx, conversation)?;
+                let foreground = reads::conversations::foreground_context(tx, tip)?;
+                reads::catalog::effective_compaction_settings(tx, &row, foreground.as_ref())
+            })?;
+            let policy = settings.policy;
             let allowed_by_policy = policy.summarization_model == Some(model);
             let allowed_by_agent = match row.agent {
                 Some(agent_id) => match self.require_config_kind(agent_id, ConfigKind::Agent)?.body
@@ -373,7 +598,9 @@ impl Batch {
                             ))
                             .into());
                         }
-                        return Ok(Some(child_id));
+                        if recovery_output.is_none() {
+                            return Ok(Some(child_id));
+                        }
                     }
                     Some(OutcomeKind::Failed | OutcomeKind::Cancelled | OutcomeKind::Unknown) => {}
                 }
@@ -444,7 +671,7 @@ impl Batch {
         if let Some(reason) = frozen.provider_refusal() {
             return self.reject(Violation::InvalidValue("configuration", reason));
         }
-        let mut target = reserve;
+        let mut target = recovery_output.map_or(reserve, |limit| reserve.min(limit));
         if let Some(recipe) = automatic {
             if source_context_tokens <= recipe.minimum_savings as usize {
                 return Ok(crate::db::entities::CompactionRequest::Noop {
@@ -453,10 +680,95 @@ impl Batch {
             }
             target = target.min(recipe.target);
         }
-        let priority = if automatic.is_some() || prediction.is_some() {
+        let priority = if prediction.is_some() {
+            JobQueuePriority::Speculative
+        } else if automatic.is_some() {
             JobQueuePriority::Automatic
         } else {
             JobQueuePriority::Foreground
+        };
+        let mut chunks = Vec::new();
+        if chunked {
+            for (idx, stage) in stages.iter().enumerate() {
+                if let SummarizationStage::Chunk { start, end, .. } = *stage {
+                    let slice = &source_text[start as usize..end as usize];
+                    let message = MessageBody::new_exact(&serde_json::json!({
+                        "source": source_digest,
+                        "chunk_index": idx,
+                        "text": slice,
+                    }))
+                    .map_err(|error| {
+                        BatchError(Failure::Storage(StorageError::corrupted(error.to_string())))
+                    })?;
+                    let prompt = format!(
+                        "Summarize chunk {} (digest {}) for source {} into a JSON object matching {{\"summary\":\"...\",\"omitted_details\":[...]}}. Target <= {} tokens.\n\n{}",
+                        idx + 1,
+                        message.digest(),
+                        source_digest,
+                        target,
+                        slice,
+                    );
+                    chunks.push((message, prompt));
+                }
+            }
+        }
+        let mut producer_prompt = if chunked {
+            format!(
+                "Merge {} chunk summaries for source {} into a single JSON object matching {{\"source\":\"{}\",\"summary\":\"...\",\"omitted_details\":[...]}}. Target <= {} tokens.",
+                chunks.len(),
+                source_digest,
+                source_digest,
+                target,
+            )
+        } else {
+            format!(
+                "Summarize conversation source {} into a single JSON object matching {{\"source\":\"{}\",\"summary\":\"...\",\"omitted_details\":[...]}}. Target <= {} tokens. Output ONLY valid JSON.",
+                source_digest, source_digest, target,
+            )
+        };
+        let plan = if let Some(prediction) = prediction {
+            let capacity = self.remaining_preparation_capacity(conversation, prediction)?;
+            if u32::try_from(work_count).unwrap_or(u32::MAX) > capacity.requests {
+                return Ok(crate::db::entities::CompactionRequest::Noop {
+                    reason: "predictive preparation has no room for all summary requests",
+                });
+            }
+            let Some(plan) = PreparationPlan::new(
+                &frozen.llm,
+                &source_text,
+                &chunks,
+                &producer_prompt,
+                window,
+                target,
+                prediction.max_preparation_tokens.min(capacity.tokens),
+            ) else {
+                return Ok(crate::db::entities::CompactionRequest::Noop {
+                    reason: "predictive preparation does not fit its token budget",
+                });
+            };
+            if plan.output < target {
+                let old_target = format!("Target <= {target} tokens.");
+                let target = format!("Target <= {} tokens.", plan.output);
+                producer_prompt = producer_prompt.replacen(&old_target, &target, 1);
+                for (_, prompt) in &mut chunks {
+                    *prompt = prompt.replacen(&old_target, &target, 1);
+                }
+            }
+            Some(plan)
+        } else {
+            None
+        };
+        let execution_for = |index: usize| {
+            let mut execution = frozen.clone();
+            if let Some(plan) = &plan {
+                let window = plan.windows.get(index).copied().ok_or_else(|| {
+                    StorageError::corrupted("summary request does not have a token reservation")
+                })?;
+                crate::ai::compact::constrain_request(&mut execution.llm, window, plan.output);
+            } else if recovery_output.is_some() {
+                crate::ai::compact::constrain_request(&mut execution.llm, window, target);
+            }
+            Ok::<_, StorageError>(execution)
         };
         self.atomic(|batch| {
             batch.put_message(&manifest_body)?;
@@ -484,83 +796,52 @@ impl Batch {
                 batch.insert(CHILDREN, (conversation.get(), chunk_group.get()), ())?;
                 batch.link_job_group(conversation, chunk_group)?;
                 batch.adjust_open_children(conversation, 1)?;
-                for (idx, stage) in stages.iter().enumerate() {
-                    if let SummarizationStage::Chunk { start, end, .. } = *stage {
-                        let chunk_slice = &source_text[start as usize..end as usize];
-                        let chunk_msg = MessageBody::new_exact(&serde_json::json!({
-                            "source": source_digest,
-                            "chunk_index": idx,
-                            "text": chunk_slice,
-                        }))
-                        .map_err(|e| {
-                            BatchError(Failure::Storage(StorageError::corrupted(e.to_string())))
-                        })?;
-                        batch.put_message(&chunk_msg)?;
-                        let chunk_id = JobId::new(batch.next_id()?);
-                        let chunk_prompt = format!(
-                            "Summarize chunk {} (digest {}) for source {} into a JSON object matching {{\"summary\":\"...\",\"omitted_details\":[...]}}. Target <= {} tokens.\n\n{}",
-                            idx + 1,
-                            chunk_msg.digest(),
-                            source_digest,
-                            target,
-                            chunk_slice
-                        );
-                        let chunk_job = MutableJob {
-                            id: chunk_id,
-                            parent_id: chunk_group,
-                            previous: None,
-                            submitted_by: crate::db::entities::Actor::Auto,
-            retry: None,
-                            composer_context: ComposerContextId::new(batch.next_id()?),
-                            created_at: batch.now,
-                            submitted_at: Some(batch.now),
-                            revision: 1,
-                            phase: MutableJobPhase::Queued,
-                            input: MutableJobInput {
-                                priority,
-                                content: MutableJobContent::Generative {
-                                    text: chunk_prompt,
-                                    attachments: Vec::new(),
-                                    configuration: Some(configuration),
-                                },
+                for (index, (message, prompt)) in chunks.into_iter().enumerate() {
+                    batch.put_message(&message)?;
+                    let chunk_id = JobId::new(batch.next_id()?);
+                    let execution = execution_for(index)?;
+                    let chunk_job = MutableJob {
+                        id: chunk_id,
+                        parent_id: chunk_group,
+                        previous: None,
+                        submitted_by: crate::db::entities::Actor::Auto,
+                        retry: None,
+                        composer_context: ComposerContextId::new(batch.next_id()?),
+                        created_at: batch.now,
+                        submitted_at: Some(batch.now),
+                        revision: 1,
+                        phase: MutableJobPhase::Queued,
+                        input: MutableJobInput {
+                            priority,
+                            content: MutableJobContent::Generative {
+                                text: prompt,
+                                attachments: Vec::new(),
+                                configuration: Some(configuration),
                             },
-                            context_selection: MutableContextSelection::FullHistory,
-                            summary_source: None,
-                            frozen: Some(MutableFrozenConfiguration::Generative(frozen.clone())),
-                            child_results: Vec::new(),
-                            child_notice: None,
-                            prerequisite_context: None,
-                        };
-                        batch.insert_native_summary_job(&chunk_job, &frozen, 0, true)?;
-                        batch.insert(
-                            DEPENDENCY_WAITERS,
-                            (chunk_id.get(), producer_id.get()),
-                            DependencyCondition::Success.code(),
-                        )?;
-                        dependency_ids.push(chunk_id);
-                    }
+                        },
+                        context_selection: MutableContextSelection::FullHistory,
+                        summary_source: None,
+                        frozen: Some(MutableFrozenConfiguration::Generative(execution.clone())),
+                        child_results: Vec::new(),
+                        child_notice: None,
+                        prerequisite_context: None,
+                    };
+                    batch.insert_native_summary_job(&chunk_job, &execution, 0, true)?;
+                    batch.insert(
+                        DEPENDENCY_WAITERS,
+                        (chunk_id.get(), producer_id.get()),
+                        DependencyCondition::Success.code(),
+                    )?;
+                    dependency_ids.push(chunk_id);
                 }
             }
-            let producer_prompt = if chunked {
-                format!(
-                    "Merge {} chunk summaries for source {} into a single JSON object matching {{\"source\":\"{}\",\"summary\":\"...\",\"omitted_details\":[...]}}. Target <= {} tokens.",
-                    dependency_ids.len(),
-                    source_digest,
-                    source_digest,
-                    target
-                )
-            } else {
-                format!(
-                    "Summarize conversation source {} into a single JSON object matching {{\"source\":\"{}\",\"summary\":\"...\",\"omitted_details\":[...]}}. Target <= {} tokens. Output ONLY valid JSON.",
-                    source_digest, source_digest, target
-                )
-            };
+            let execution = execution_for(dependency_ids.len())?;
             let producer_job = MutableJob {
                 id: producer_id,
                 parent_id: conversation,
                 previous: None,
                 submitted_by: crate::db::entities::Actor::Auto,
-            retry: None,
+                retry: None,
                 composer_context: ComposerContextId::new(batch.next_id()?),
                 created_at: batch.now,
                 submitted_at: Some(batch.now),
@@ -576,14 +857,14 @@ impl Batch {
                 },
                 context_selection: MutableContextSelection::FullHistory,
                 summary_source: Some(source_digest),
-                frozen: Some(MutableFrozenConfiguration::Generative(frozen.clone())),
+                frozen: Some(MutableFrozenConfiguration::Generative(execution.clone())),
                 child_results: Vec::new(),
                 child_notice: None,
                 prerequisite_context: None,
             };
             batch.insert_native_summary_job(
                 &producer_job,
-                &frozen,
+                &execution,
                 dependency_ids.len() as u32,
                 dependency_ids.is_empty(),
             )?;

@@ -723,8 +723,13 @@ impl Batch {
                 if context.configuration != configuration {
                     return Err(stale());
                 }
-                let compaction = self
-                    .step(|tx| reads::catalog::global_compaction_settings(&tx.open_table(META)?))?;
+                let (compaction, _, _) = self.step(|tx| {
+                    reads::catalog::effective_compaction_settings(
+                        tx,
+                        conversation,
+                        Some(&configuration),
+                    )
+                })?;
                 if context.compaction != compaction {
                     return Err(stale());
                 }
@@ -732,7 +737,7 @@ impl Batch {
                     let crate::db::entities::MutableContextSelection::AdoptedSummary {
                         producer,
                         source,
-                    } = job.context_selection
+                    } = context.context_selection
                     else {
                         return Err(stale());
                     };
@@ -759,7 +764,7 @@ impl Batch {
                         return Err(stale());
                     }
                 } else if !matches!(
-                    job.context_selection,
+                    context.context_selection,
                     crate::db::entities::MutableContextSelection::FullHistory
                 ) {
                     return Err(stale());
@@ -900,7 +905,7 @@ impl Batch {
     pub(crate) fn start_mutable_job(
         &mut self,
         prepared: &crate::db::handoff::PreparedDevelopmentHandoff,
-    ) -> Result<Option<crate::db::entities::MutableJob>, BatchError> {
+    ) -> Result<Option<(MutableJob, u32)>, BatchError> {
         self.require_allocation_durability()?;
         if !prepared.has_bounded_inputs() {
             return self.reject(Violation::InvalidValue(
@@ -921,6 +926,9 @@ impl Batch {
             return Ok(None);
         }
         self.revalidate_development_snapshot(candidate)?;
+        for compared in &prepared.compared_contexts {
+            self.revalidate_development_snapshot(compared)?;
+        }
         let job_id = match candidate {
             DevelopmentCandidate::Generative(context) => context.job.id,
             DevelopmentCandidate::Decision(context) => context.job.id,
@@ -990,17 +998,136 @@ impl Batch {
                 "the Job has no frozen configuration",
             ));
         }
+        use crate::db::entities::{
+            FinalResult, OutputKind, SummaryAdoptionCheck, SummaryRejection, UnstartedCause,
+        };
         let mut job = snapshot.clone();
+        if let DevelopmentCandidate::Generative(context) = candidate {
+            job.context_selection = context.context_selection;
+        }
+        let rejection = prepared
+            .compaction_rejection
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| StorageError::corrupted(error.to_string()))?;
+        if !prepared.fits_context_window {
+            let cause = UnstartedCause::InputContextTooLarge;
+            if job.context_selection != snapshot.context_selection {
+                self.store_mutable_job(&job)?;
+            }
+            self.end_untouched_reservation(
+                allocation.token,
+                cause.outcome(),
+                FinalResult {
+                    summary: Some(cause.summary().to_owned()),
+                    code: Some(cause.code().to_owned()),
+                    goal_reached: Some(false),
+                    value: rejection
+                        .map(|rejection| serde_json::json!({ "compaction_rejection": rejection })),
+                },
+            )?;
+            if let DevelopmentCandidate::Generative(context) = candidate {
+                self.automatic_compaction(|batch| batch.recover_context_overflow(context))?;
+            }
+            return Ok(None);
+        }
         let mut allocation = allocation.clone();
         job.phase = MutableJobPhase::Executing;
         allocation.phase = AllocationPhase::Running;
         allocation.started_at = Some(self.now.max(allocation.claimed_at));
         self.store_mutable_job(&job)?;
+        if let Some(rejection) = rejection {
+            self.write_output(
+                job.id,
+                OutputKind::Evaluation,
+                None,
+                None,
+                Some(SummaryRejection::CODE.to_owned()),
+                None,
+                Some(rejection),
+            )?;
+        }
+        if let Some(check) = prepared.compaction_adoption {
+            let check = serde_json::to_value(check)
+                .map_err(|error| StorageError::corrupted(error.to_string()))?;
+            self.write_output(
+                job.id,
+                OutputKind::Evaluation,
+                None,
+                None,
+                Some(SummaryAdoptionCheck::CODE.to_owned()),
+                None,
+                Some(check),
+            )?;
+        }
+        let last_output = self.step(|tx| {
+            Ok(tx
+                .open_table(JOB_OUTPUTS)?
+                .range((job.id.get(), 0)..=(job.id.get(), u32::MAX))?
+                .next_back()
+                .transpose()?
+                .map_or(0, |(key, _)| key.value().1))
+        })?;
+        let Some(first_output_sequence) = last_output.checked_add(1) else {
+            return self.reject(Violation::ValueOutOfRange("seq"));
+        };
         let previous = self.allocation_for_token(allocation.token)?;
         self.put_pool_allocation(&allocation, Some(&previous))?;
         self.catalog_changed = true;
         self.probe = Some(Probe::MutableJobStarted(allocation.token, job.revision));
-        Ok(Some(job))
+        Ok(Some((job, first_output_sequence)))
+    }
+
+    fn recover_context_overflow(
+        &mut self,
+        context: &crate::db::entities::DevelopmentExecutionContext,
+    ) -> Result<(), BatchError> {
+        use crate::db::entities::{
+            Actor, CompactionRequest, ContentDigest, Submission, SubmissionKey,
+        };
+        let job = &context.job;
+        let conversation = &context.conversation;
+        if conversation.parent_id.is_some()
+            || conversation.agent.is_none()
+            || job.submitted_by != Actor::User
+            || job.retry.is_some()
+            || self.group_head(conversation.id)? != Some(job.id)
+            || !self.unsettled_turns(conversation.id)?.is_empty()
+        {
+            return Ok(());
+        }
+        let limits = crate::ai::compact::ContextLimits::for_profile(&context.configuration.llm);
+        let Ok(recipe) =
+            crate::ai::compact::resolve_compaction_recipe(&context.compaction.policy, limits)
+        else {
+            return Ok(());
+        };
+        if recipe.trigger.is_none() {
+            return Ok(());
+        }
+        let model = recipe
+            .summarization_model
+            .unwrap_or(context.configuration.llm.model.id);
+        let digest =
+            *ContentDigest::of(format!("ocg-context-overflow-recovery-v1:{}", job.id).as_bytes())
+                .as_bytes();
+        let submission = Submission {
+            key: SubmissionKey::from_digest(digest),
+            fingerprint: crate::db::entities::RequestFingerprint::from_digest(digest),
+        };
+        let output = (recipe.target / 4).clamp(64, 512).min(recipe.target);
+        if let CompactionRequest::Prepared { job: producer, .. } = self.request_preparation(
+            conversation.id,
+            model,
+            submission,
+            Some(recipe),
+            None,
+            Some(output),
+        )? {
+            self.atomic(|batch| batch.retry_after_compaction(conversation.id, job.id, producer))?;
+        }
+        Ok(())
     }
 
     pub(super) fn require_development_write_for(

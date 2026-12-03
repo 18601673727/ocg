@@ -924,6 +924,50 @@ pub(super) async fn compact(
     Ok(Reply::ok(envelope(serde_json::json!(wire))))
 }
 
+pub(super) async fn stop_compaction(
+    shared: &Shared,
+    conversation: JobId,
+    summary: JobId,
+    body: &[u8],
+) -> Result<Reply, Refusal> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Stop {}
+
+    let Stop {} = serde_json::from_slice(body).map_err(|_| INVALID_ROUTE_BODY)?;
+    let result = shared
+        .database
+        .stop_compaction(conversation, summary)
+        .await
+        .map_err(|error| match error {
+            DatabaseError::Rejected(Violation::NotFound(crate::db::entities::RecordRef::Job(
+                _,
+            ))) => super::JOB_NOT_FOUND,
+            other => action_error(other),
+        })?;
+    for &token in &result.running {
+        shared.native_stops.cancel(token);
+    }
+    let requested = !result.running.is_empty() || !result.ended.is_empty();
+    Ok(Reply::new(
+        if requested {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::OK
+        },
+        envelope(serde_json::json!(StopView {
+            conversation: conversation.to_string(),
+            status: if requested {
+                "requested"
+            } else {
+                "already_settled"
+            }
+            .to_owned(),
+            record_seq: None,
+        })),
+    ))
+}
+
 pub(super) async fn action(
     shared: &Shared,
     conversation: JobId,

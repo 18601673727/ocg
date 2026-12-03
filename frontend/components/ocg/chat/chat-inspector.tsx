@@ -106,9 +106,6 @@ export function ChatInspector(props: {
                   <ConversationContext
                     conversation={props.session.conversationId}
                     agentProfile={props.session.agentProfile}
-                    actionsSupported={
-                      !props.messages.some((m) => m.execution?.actionsSupported === false)
-                    }
                   />
                 )}
               </dl>

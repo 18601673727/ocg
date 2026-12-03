@@ -56,6 +56,43 @@ export function describeError(error: unknown, t: TranslateFn): string {
   return error instanceof Error ? error.message : t("settings.error.incomplete");
 }
 
+export function describeProviderError(error: unknown, t: TranslateFn): string {
+  if (!(error instanceof ApiError)) return t("settings.error.incomplete");
+  if (error.code === "provider_rejected") {
+    const reason = error.provider?.reason;
+    const status = error.provider?.status;
+    if (reason === "credential_expired") return t("settings.llm.providerError.expired");
+    if (reason === "unauthorized" || status === 401)
+      return t("settings.llm.providerError.unauthorized");
+    if (reason === "forbidden" || status === 403) return t("settings.llm.providerError.forbidden");
+    if (reason === "quota_exceeded" || status === 402) return t("settings.llm.providerError.quota");
+    if (reason === "rate_limited" || status === 429) return t("settings.llm.providerError.rate");
+    if (reason === "unavailable" || (status !== undefined && status >= 500)) {
+      return t("settings.llm.providerError.unavailable");
+    }
+    return status === undefined
+      ? t("settings.llm.providerError.rejected")
+      : t("settings.llm.providerError.status", { status });
+  }
+  const messages: Partial<Record<string, I18nKey>> = {
+    provider_unreachable: "settings.llm.providerError.unreachable",
+    models_not_listed: "settings.llm.providerError.notListed",
+    invalid_endpoint: "settings.llm.providerError.endpoint",
+    invalid_credential: "settings.llm.providerError.invalidCredential",
+    invalid_credential_ref: "settings.llm.providerError.credentialRef",
+    credential_origin_mismatch: "settings.llm.providerError.credentialOrigin",
+    invalid_headers: "settings.llm.providerError.headers",
+    invalid_body: "settings.llm.providerError.invalidRequest",
+    profile_changed: "settings.llm.providerError.changed",
+    profile_revision_changed: "settings.llm.providerError.changed",
+    profile_not_found: "settings.llm.providerError.notFound",
+    connection_lost: "settings.llm.providerError.connectionLost",
+    executor_unavailable: "settings.error.executorUnavailable",
+  };
+  const key = messages[error.code];
+  return key ? t(key) : t("settings.error.refused", { code: error.code, status: error.status });
+}
+
 export function refusalText(
   t: TranslateFn,
   error: unknown,

@@ -3,11 +3,17 @@ use crate::db::entities::{
     ProfilePageRecord, ProfilePageRecords, ProjectRecord, SubmissionKey, SubmissionRecord,
 };
 use crate::db::entities::{AttachmentId, ExecutorId, ProjectId};
+use crate::db::entities::{
+    CompactionMode, CompactionPolicy, DecisionCapability, FrozenDecisionConfig,
+    FrozenExecutionConfig, JobSpec, PredictionMode, ResolvedCompaction,
+};
 use crate::db::entities::{ConfigBody, ConfigId, ConfigKind, ConfigRecord};
 use crate::db::redb::StorageError;
 use crate::db::redb::TxRead;
 use crate::db::redb::allocations;
+use crate::db::redb::batch::{BatchError, Failure};
 use crate::db::redb::codec::{Dec, TAG_GLOBAL_COMPACTION, TAG_GLOBAL_HEADERS};
+use crate::db::redb::configs::ConfigurationResolver;
 use crate::db::redb::reads::read;
 use crate::db::redb::rows::{
     ConfigRow, CredentialKey, decode_attachment, decode_credential, decode_project,
@@ -515,17 +521,200 @@ pub(crate) fn read_global_compaction_settings(
     global_compaction_settings(&read(database)?.open_table(META)?)
 }
 
-pub(crate) fn effective_context_policy(
-    meta: &impl ReadableTable<&'static str, &'static [u8]>,
-) -> Result<(crate::db::entities::CompactionPolicy, u64), StorageError> {
-    let mut settings = global_compaction_settings(meta)?;
-    if !settings.prediction_enabled
-        || matches!(
-            settings.policy.mode,
-            crate::db::entities::CompactionMode::Off
-        )
-    {
-        settings.policy.predictive = None;
+pub(in crate::db::redb) fn effective_compaction_settings(
+    tx: &impl TxRead,
+    conversation: &JobSpec,
+    foreground: Option<&FrozenExecutionConfig>,
+) -> Result<
+    (
+        crate::db::entities::GlobalCompactionSettings,
+        &'static str,
+        Option<CompactionPolicy>,
+    ),
+    StorageError,
+> {
+    let mut settings = global_compaction_settings(&tx.table(META)?)?;
+    let lifecycle = super::super::state::require(tx, conversation.id)?.lifecycle;
+    if let Some(policy) = lifecycle.compaction_policy {
+        settings.revision = lifecycle.compaction_revision;
+        settings.policy = policy.clone();
+        return Ok((settings, "conversation", Some(policy)));
     }
-    Ok((settings.policy, settings.revision))
+    if let Some(foreground) = foreground {
+        if let Some(policy) = foreground
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.compaction_policy.as_ref())
+        {
+            settings.policy = policy.clone();
+            if let Some(agent) = foreground.agent_ref {
+                settings.revision = u64::from(agent.edit_seq);
+            }
+            return Ok((settings, "agent", None));
+        }
+    } else if let Some(id) = conversation.agent {
+        let configs = tx.table(CONFIGS)?;
+        if let Some(bytes) = configs.get(id.get())? {
+            let row = ConfigRow::decode_at(id.get(), bytes.value())?;
+            if let ConfigBody::Agent(agent) = row.body
+                && let Some(policy) = agent.compaction_policy
+            {
+                settings.policy = policy;
+                settings.revision = u64::from(row.edit_seq);
+                return Ok((settings, "agent", None));
+            }
+        }
+    }
+    Ok((settings, "global", None))
+}
+
+pub(in crate::db::redb) struct ConversationCompactionPolicy {
+    pub policy: CompactionPolicy,
+    pub revision: u64,
+    pub policy_source: &'static str,
+    pub stored_override: Option<CompactionPolicy>,
+    pub prediction_trigger: Option<u32>,
+    pub recipe: Option<ResolvedCompaction>,
+    pub prediction: Result<FrozenDecisionConfig, String>,
+}
+
+pub(in crate::db::redb) fn conversation_compaction_policy(
+    tx: &impl TxRead,
+    conversation: &JobSpec,
+    foreground: Option<&FrozenExecutionConfig>,
+) -> Result<ConversationCompactionPolicy, StorageError> {
+    let (settings, policy_source, stored_override) =
+        effective_compaction_settings(tx, conversation, foreground)?;
+    let mut policy = settings.policy;
+    let recipe = foreground.and_then(|foreground| {
+        let llm = &foreground.llm;
+        let limits = crate::ai::compact::ContextLimits::for_profile(llm);
+        let mut recipe = crate::ai::compact::resolve_compaction_recipe(&policy, limits).ok()?;
+        recipe.summarization_model.get_or_insert(llm.model.id);
+        Some(recipe)
+    });
+    let prediction_trigger = recipe
+        .as_ref()
+        .and_then(|recipe| recipe.trigger)
+        .or_else(|| {
+            let foreground = foreground?;
+            if policy.predictive.as_ref()?.mode != PredictionMode::Shadow
+                || policy.mode != CompactionMode::Off
+            {
+                return None;
+            }
+            crate::ai::compact::resolve_compaction_recipe(
+                &crate::db::entities::GlobalCompactionSettings::default().policy,
+                crate::ai::compact::ContextLimits::for_profile(&foreground.llm),
+            )
+            .ok()?
+            .trigger
+        });
+    let prediction = resolve_context_prediction(
+        tx,
+        conversation,
+        foreground,
+        settings.prediction_enabled,
+        &mut policy,
+        prediction_trigger,
+    )?;
+    Ok(ConversationCompactionPolicy {
+        policy,
+        revision: settings.revision,
+        policy_source,
+        stored_override,
+        prediction_trigger,
+        recipe,
+        prediction,
+    })
+}
+
+fn resolve_context_prediction(
+    tx: &impl TxRead,
+    conversation: &JobSpec,
+    foreground: Option<&FrozenExecutionConfig>,
+    enabled: bool,
+    policy: &mut CompactionPolicy,
+    trigger: Option<u32>,
+) -> Result<Result<FrozenDecisionConfig, String>, StorageError> {
+    let configured = policy.predictive.clone();
+    let shadow = configured
+        .as_ref()
+        .is_some_and(|binding| binding.mode == PredictionMode::Shadow);
+    if !enabled || (policy.mode == CompactionMode::Off && !shadow) {
+        let reason = if enabled {
+            "automatic compaction is disabled"
+        } else {
+            "prediction is disabled in global settings"
+        };
+        return Ok(Err(reason.to_owned()));
+    }
+    if conversation.parent_id.is_some() || conversation.is_standalone_decision_group() {
+        return Ok(Err(
+            "predictive compaction requires a top-level chat".to_owned()
+        ));
+    }
+    let decision = if let Some(id) = conversation.project {
+        let projects = tx.table(PROJECTS)?;
+        let bytes = projects
+            .get(id.get())?
+            .ok_or_else(|| StorageError::corrupted("context project missing"))?;
+        decode_project(id.get(), bytes.value())?.decision_policy()
+    } else {
+        Default::default()
+    };
+    if !decision.is_enabled() {
+        return Ok(Err(
+            "prediction is disabled by the project decision configuration".to_owned(),
+        ));
+    }
+    let Some(foreground) = foreground else {
+        return Ok(Err("foreground model is unavailable".to_owned()));
+    };
+    if foreground.llm.config.context_window.is_none() {
+        return Ok(Err("foreground model capacity is unknown".to_owned()));
+    }
+    if trigger.is_none() {
+        return Ok(Err(
+            "automatic compaction budgets do not fit the foreground model".to_owned(),
+        ));
+    }
+    let mut resolver = ConfigurationResolver::for_execution(tx)?;
+    let prediction = if let Some(binding) = &configured {
+        resolver
+            .freeze_decision_profile(binding.decision_agent)
+            .map(Some)
+    } else {
+        resolver.project_decision(&decision, foreground)
+    };
+    let frozen = match prediction {
+        Ok(Some(frozen)) => frozen,
+        Ok(None) => {
+            return Ok(Err(
+                "prediction is disabled by the project decision configuration".to_owned(),
+            ));
+        }
+        Err(BatchError(Failure::Rejected(violation))) => return Ok(Err(violation.to_string())),
+        Err(BatchError(Failure::Storage(error))) => return Err(error),
+    };
+    if !frozen.capabilities().contains(&DecisionCapability::Choice) {
+        return Ok(Err(
+            "project decision model does not support Choice".to_owned()
+        ));
+    }
+    let (operation, protocol) = match &frozen {
+        FrozenDecisionConfig::Native(_) => (ExecutionOperation::Decision, None),
+        FrozenDecisionConfig::Generative(config, _) => (
+            ExecutionOperation::LlmRequest,
+            Some(config.llm.provider.transport),
+        ),
+    };
+    if allocations::pools_offering_capability(tx, operation, protocol)?.is_empty() {
+        return Ok(Err(
+            "no enabled Executor offers the project decision model".to_owned()
+        ));
+    }
+    policy.predictive = configured;
+    policy.bind_prediction(&frozen);
+    Ok(Ok(frozen))
 }

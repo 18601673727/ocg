@@ -93,6 +93,8 @@ pub fn typescript() -> String {
     declarations.visit::<crate::api::v1::ProfilesView>();
     declarations.visit::<crate::api::v1::ImportedModelsView>();
     declarations.visit::<crate::api::v1::ProviderModelsView>();
+    declarations.visit::<crate::api::v1::ProviderCredentialView>();
+    declarations.visit::<crate::ai::providers::ModelListRejection>();
     declarations.visit::<crate::api::v1::AdmissionResponseView>();
     declarations.visit::<crate::api::v1::AppendView>();
     declarations.visit::<crate::api::v1::StopView>();

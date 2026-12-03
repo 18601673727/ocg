@@ -1,7 +1,7 @@
 use std::{future::Future, pin::Pin};
 
 use super::{CredentialResolver, EnvironmentCredentialResolver, ProviderExecutionError};
-use crate::db::{DatabaseHandle, DevelopmentHandoff, StoredCredential};
+use crate::db::{DatabaseHandle, DevelopmentHandoff, PreparedDevelopmentHandoff, StoredCredential};
 
 impl CredentialResolver for DatabaseHandle {
     fn resolve<'a>(
@@ -48,6 +48,26 @@ impl CredentialResolver for DevelopmentHandoff {
                 .map_err(|_| ProviderExecutionError::Build {
                     message: "handoff credential reference mismatch".to_owned(),
                 })
+        })
+    }
+}
+
+impl CredentialResolver for PreparedDevelopmentHandoff {
+    fn resolve<'a>(
+        &'a self,
+        reference: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, ProviderExecutionError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            reference
+                .map(|reference| {
+                    self.loaded_credential(reference)
+                        .map(str::to_owned)
+                        .ok_or_else(|| ProviderExecutionError::Build {
+                            message: "handoff credential reference mismatch".to_owned(),
+                        })
+                })
+                .transpose()
         })
     }
 }

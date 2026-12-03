@@ -34,6 +34,7 @@ import { runtimeStateLabel, useI18n } from "../i18n";
 import { WorkspaceLink } from "../layout/workspace-link";
 import { MarkdownBody } from "../markdown/markdown-body";
 import { providerRejectionText } from "../runtime/provider-rejection";
+import { ContextSummary, compactionTriggerLabel } from "./context-transcript";
 import { MessageContext, useConversationView, useThreadMessage } from "./conversation-view";
 import { ImageGallery } from "./image-attachments";
 import { followAfterScroll } from "./message-bounds";
@@ -569,7 +570,7 @@ export function AssistantMessage(props: { footer?: JSX.Element }) {
 
   return (
     <Show
-      when={message().compaction?.kind}
+      when={message().compaction}
       fallback={
         <Show
           when={!message().intermediate || visible() || message().failureReason || props.footer}
@@ -735,27 +736,22 @@ export function AssistantMessage(props: { footer?: JSX.Element }) {
         </Show>
       }
     >
-      {(kind) => (
+      {(compaction) => (
         <div
           data-slot="context-compacted"
           data-message-id={message().id}
           data-turn-id={message().jobId}
           tabindex={-1}
-          class="my-4 flex items-center gap-3 px-2 text-xs text-muted-foreground"
-          role="status"
+          class="my-4 space-y-1 px-2 text-xs text-muted-foreground"
         >
-          <span class="h-px flex-1 bg-border" />
-          <span>
-            {t("chat.compacted")} ·{" "}
-            {t(
-              kind() === "predictive"
-                ? "chat.compactionPredictive"
-                : kind() === "rule_based"
-                  ? "chat.compactionRule"
-                  : "chat.compactionManual",
-            )}
-          </span>
-          <span class="h-px flex-1 bg-border" />
+          <div class="flex items-center gap-3" role="status">
+            <span class="h-px flex-1 bg-border" />
+            <span>
+              {t("chat.compacted")} · {t(compactionTriggerLabel[compaction().kind])}
+            </span>
+            <span class="h-px flex-1 bg-border" />
+          </div>
+          <ContextSummary job={compaction().artifact} />
         </div>
       )}
     </Show>

@@ -80,6 +80,7 @@ pub(crate) async fn supervise_development_generative(
             "handoff",
             "generative handoff required",
         )))?;
+    let mut output_seq = handoff.first_output_sequence();
     let local_rejection =
         if config.max_output_bytes == 0 || config.max_output_bytes > 16 * 1024 * 1024 {
             Some("loopback output limit is invalid")
@@ -93,7 +94,7 @@ pub(crate) async fn supervise_development_generative(
             database,
             handoff,
             RequestNumber::FIRST,
-            1,
+            output_seq,
             None,
             NOT_SENT,
             message,
@@ -107,7 +108,6 @@ pub(crate) async fn supervise_development_generative(
     let mut estimate = None;
     let mut body = Cow::Borrowed(prepared);
     let mut request = RequestNumber::FIRST;
-    let mut output_seq = 1u32;
     loop {
         let mut sink = DevelopmentLoopbackSink {
             database,
@@ -134,6 +134,7 @@ pub(crate) async fn supervise_development_generative(
         .await;
         output_seq = sink.output_seq;
         let (sent, incomplete) = (sink.sent, sink.evidence_incomplete);
+        drop(sink);
         let result = match result {
             Ok(result) if tools.is_none() => result.admitted(),
             other => other,

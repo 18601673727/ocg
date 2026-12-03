@@ -579,7 +579,7 @@ pub(crate) struct UncertainCallView {
 #[ts(rename = "CompactionUse")]
 pub(crate) struct CompactionUseView {
     artifact: String,
-    kind: String,
+    kind: crate::db::entities::CompactionTrigger,
     at_us: i64,
 }
 
@@ -706,7 +706,11 @@ pub(super) async fn conversation_turns(
                     },
                 };
                 Ok(TurnView {
-                    compaction: None,
+                    compaction: item.compaction.map(|(adoption, trigger)| CompactionUseView {
+                        artifact: adoption.producer.to_string(),
+                        kind: trigger,
+                        at_us: adoption.sent_at.as_unix_micros(),
+                    }),
                     content_kind: Some(if decision.is_some() { TurnContentKind::Decision } else { TurnContentKind::Generative }),
                     submitted_at_us: turn.job.submitted_at.map(|at| at.as_unix_micros()),
                     native_decision: decision.clone(),
@@ -1024,6 +1028,60 @@ pub(crate) struct ContextUseView {
     turn: String,
     seq: u32,
     artifact: Option<String>,
+    at_us: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    check: Option<crate::db::entities::SummaryAdoptionCheck>,
+}
+
+impl From<crate::db::entities::SummaryAdoption> for ContextUseView {
+    fn from(adoption: crate::db::entities::SummaryAdoption) -> Self {
+        Self {
+            turn: adoption.turn.to_string(),
+            seq: crate::db::entities::RequestNumber::FIRST.get(),
+            artifact: Some(adoption.producer.to_string()),
+            at_us: adoption.sent_at.as_unix_micros(),
+            check: adoption.check,
+        }
+    }
+}
+
+#[derive(serde::Serialize, ts_rs::TS)]
+#[ts(rename = "ContextRejection")]
+pub(crate) struct ContextRejectionView {
+    turn: String,
+    reason: crate::db::entities::SummaryRejectionReason,
+    method: crate::db::entities::CompactionTokenMethod,
+    #[ts(type = "number")]
+    before_tokens: u64,
+    #[ts(type = "number")]
+    after_tokens: u64,
+    target_tokens: Option<u32>,
+    minimum_savings_tokens: Option<u32>,
+}
+
+impl
+    From<(
+        crate::db::entities::JobId,
+        crate::db::entities::SummaryRejection,
+    )> for ContextRejectionView
+{
+    fn from(
+        (turn, rejection): (
+            crate::db::entities::JobId,
+            crate::db::entities::SummaryRejection,
+        ),
+    ) -> Self {
+        Self {
+            turn: turn.to_string(),
+            reason: rejection.reason,
+            method: rejection.method,
+            before_tokens: rejection.before_tokens,
+            after_tokens: rejection.after_tokens,
+            target_tokens: rejection.target_tokens,
+            minimum_savings_tokens: rejection.minimum_savings_tokens,
+        }
+    }
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
@@ -1045,6 +1103,13 @@ pub(crate) struct ContextSourceView {
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
+#[ts(rename = "ContextChunk")]
+pub(crate) struct ContextChunkView {
+    job: String,
+    state: String,
+}
+
+#[derive(serde::Serialize, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(rename = "ContextWork")]
 pub(crate) enum ContextWorkView {
@@ -1055,13 +1120,27 @@ pub(crate) enum ContextWorkView {
         summarizer: String,
         failure: Option<String>,
         automatic: bool,
-        stage: String,
+        trigger: crate::db::entities::CompactionTrigger,
+        stage: crate::db::entities::ContextPreparationStage,
         chain: Option<String>,
+        chunks: Vec<ContextChunkView>,
+        last_adoption: Option<ContextUseView>,
+        last_rejection: Option<ContextRejectionView>,
         prediction: Option<String>,
         reserved_tokens: u32,
         reserved_requests: u32,
         source: ContextSourceView,
     },
+}
+
+#[derive(serde::Serialize, ts_rs::TS)]
+#[ts(rename = "ContextShadowPrediction")]
+pub(crate) struct ContextShadowPredictionView {
+    job: String,
+    state: String,
+    selected: Option<String>,
+    probability: Option<f64>,
+    confidence: Option<f64>,
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
@@ -1081,6 +1160,7 @@ pub(crate) struct ContextStatusView {
     predictor_model: Option<String>,
     prediction_mode: String,
     predictive_preparation_enabled: bool,
+    last_shadow_prediction: Option<ContextShadowPredictionView>,
     foreground_model: Option<ContextModelView>,
     estimated_tokens: Option<u64>,
     estimate_method: String,
@@ -1118,11 +1198,20 @@ pub(super) async fn conversation_context(
         .policy
         .summarization_model
         .or_else(|| state.model.as_ref().map(|model| model.model.id));
-    let predictive_preparation_enabled =
-        state.prediction_unavailable.is_none()
-            && state.policy.predictive.as_ref().is_some_and(|binding| {
-                binding.mode == crate::db::entities::PredictionMode::Prepare
-            });
+    let prediction_mode = match state.policy.predictive.as_ref().map(|binding| binding.mode) {
+        Some(crate::db::entities::PredictionMode::Shadow)
+            if state.prediction_unavailable.is_none() =>
+        {
+            "shadow"
+        }
+        Some(crate::db::entities::PredictionMode::Prepare)
+            if state.prediction_unavailable.is_none() =>
+        {
+            "prepare"
+        }
+        _ => "disabled",
+    };
+    let predictive_preparation_enabled = prediction_mode == "prepare";
     let boundary = |source: crate::db::entities::SourceBoundary| ContextBoundaryView {
         turn: source.turn.to_string(),
         input_through: source.input_through,
@@ -1133,7 +1222,7 @@ pub(super) async fn conversation_context(
         conversation: conversation.to_string(),
         mode: mode.to_owned(),
         summarizer: summarizer.map(|id| id.to_string()),
-        predictive: state.policy.predictive.is_some(),
+        predictive: prediction_mode != "disabled",
         predictive_unavailable: state.prediction_unavailable,
         revision: state.revision,
         uncalibrated: true,
@@ -1142,16 +1231,17 @@ pub(super) async fn conversation_context(
         policy_source: state.policy_source.to_owned(),
         predictor: state.predictor.map(|id| id.to_string()),
         predictor_model: state.predictor_model.map(|id| id.to_string()),
-        prediction_mode: state
-            .policy
-            .predictive
-            .as_ref()
-            .map_or("disabled", |binding| match binding.mode {
-                crate::db::entities::PredictionMode::Shadow => "shadow",
-                crate::db::entities::PredictionMode::Prepare => "prepare",
-            })
-            .to_owned(),
+        prediction_mode: prediction_mode.to_owned(),
         predictive_preparation_enabled,
+        last_shadow_prediction: state.last_shadow_prediction.map(|prediction| {
+            ContextShadowPredictionView {
+                job: prediction.job.to_string(),
+                state: prediction.state.to_owned(),
+                selected: prediction.selected,
+                probability: prediction.probability,
+                confidence: prediction.confidence,
+            }
+        }),
         foreground_model: state.model.map(|model| ContextModelView {
             profile: model.model.id.to_string(),
             edit_seq: model.model.edit_seq,
@@ -1169,13 +1259,9 @@ pub(super) async fn conversation_context(
             ),
         }),
         estimated_tokens: state.estimated_tokens,
-        estimate_method: "utf8_bytes_per_three_plus_framing_and_image_allowance".to_owned(),
+        estimate_method: state.estimate_method.to_owned(),
         recent_growth_tokens: state.growth,
-        last_context_use: state.last_use.map(|(turn, seq, artifact)| ContextUseView {
-            turn: turn.to_string(),
-            seq,
-            artifact: artifact.map(|id| id.to_string()),
-        }),
+        last_context_use: state.last_use.map(ContextUseView::from),
         steer_blocked_by: state.steer_blocked_by.map(str::to_owned),
         work: state
             .work
@@ -1184,9 +1270,12 @@ pub(super) async fn conversation_context(
                 crate::db::entities::ContextWorkDetails::Summary {
                     summarizer,
                     failure,
-                    automatic,
+                    trigger,
                     stage,
                     chain,
+                    chunks,
+                    last_adoption,
+                    last_rejection,
                     prediction,
                     reserved_tokens,
                     reserved_requests,
@@ -1200,9 +1289,19 @@ pub(super) async fn conversation_context(
                     state: work.state.to_owned(),
                     summarizer: summarizer.to_string(),
                     failure,
-                    automatic,
-                    stage: stage.to_owned(),
+                    automatic: trigger != crate::db::entities::CompactionTrigger::Manual,
+                    trigger,
+                    stage,
                     chain: chain.map(|id| id.to_string()),
+                    chunks: chunks
+                        .into_iter()
+                        .map(|chunk| ContextChunkView {
+                            job: chunk.job.to_string(),
+                            state: chunk.state.to_owned(),
+                        })
+                        .collect(),
+                    last_adoption: last_adoption.map(ContextUseView::from),
+                    last_rejection: last_rejection.map(ContextRejectionView::from),
                     prediction: prediction.map(|id| id.to_string()),
                     reserved_tokens,
                     reserved_requests,
@@ -1235,12 +1334,8 @@ pub(super) async fn edit_conversation(
         (None, Some(true), None, None) => JobEdit::Hide,
         (None, Some(false), None, None) => JobEdit::Unhide,
         (None, None, Some(limits), None) => JobEdit::Limits(limits),
-        (None, None, None, Some(_)) => {
-            return Err(Refusal::new(
-                ntex::http::StatusCode::UNPROCESSABLE_ENTITY,
-                "global_compaction_policy",
-                "change compaction through /api/v1/settings/compaction",
-            ));
+        (None, None, None, Some(policy)) => {
+            JobEdit::CompactionPolicy(policy.map(CompactionPolicyInput::into_policy).transpose()?)
         }
         _ => return Err(INVALID_REQUEST),
     };

@@ -610,17 +610,7 @@ impl Batch {
         for model in body.models {
             self.require_config_kind(model, ConfigKind::DecisionModel)?;
         }
-        let frozen = self.freeze_decision_profile(id)?;
-        let capabilities = frozen.capabilities();
-        if !capabilities.contains(&DecisionCapability::Choice)
-            || !capabilities.contains(&DecisionCapability::BinaryProbability)
-        {
-            return self.reject(Violation::InvalidValue(
-                "decision_agent",
-                "context prediction requires Choice and BinaryProbability capabilities",
-            ));
-        }
-        Ok(frozen)
+        self.freeze_decision_profile(id)
     }
 
     fn put_config(&mut self, row: &ConfigRow) -> Result<(), BatchError> {
@@ -1214,6 +1204,66 @@ impl Batch {
         ))
     }
 
+    pub(crate) fn rotate_provider_credential(
+        &mut self,
+        provider: ConfigId,
+        expected_edit_seq: u32,
+        headers_revision: u32,
+        credential: &crate::db::mutations::CredentialPayload,
+    ) -> Result<(String, usize), BatchError> {
+        let row = self.require_config_kind(provider, ConfigKind::Connection)?;
+        if row.archived_at.is_some() || !row.discovery_visible {
+            return self.reject(Violation::NotFound(RecordRef::Profile(provider.into())));
+        }
+        if row.edit_seq != expected_edit_seq || self.global_headers()?.revision != headers_revision
+        {
+            return self.reject(Violation::ProfileChanged);
+        }
+        let ConfigBody::Connection(mut connection) = row.body else {
+            return self.corrupted("provider is not a Connection".into());
+        };
+        let models = self.step(|tx| {
+            let configs = tx.open_table(CONFIGS)?;
+            let mut models = Vec::new();
+            for entry in configs.iter()? {
+                let (key, value) = entry?;
+                let row = ConfigRow::decode_at(key.value(), value.value())?;
+                if row.archived_at.is_none()
+                    && matches!(row.body, ConfigBody::Model(model) if model.connection_id == provider)
+                {
+                    models.push(row.id);
+                }
+            }
+            Ok(models)
+        })?;
+        if models.is_empty() {
+            return self.reject(Violation::NotFound(RecordRef::Profile(provider.into())));
+        }
+        self.atomic(|batch| {
+            let generated = format!(
+                "OCG_PROVIDER_{}_API_KEY",
+                provider.to_string().replace('-', "")
+            );
+            let base = connection.credential_ref.as_deref().unwrap_or(&generated);
+            let reference = batch.credential_generation(base)?;
+            batch.write_credential(&reference, credential)?;
+            connection.credential_ref = Some(reference.clone());
+            batch.update_config_from(
+                provider,
+                row.name,
+                ConfigBody::Connection(connection),
+                Some(expected_edit_seq),
+            )?;
+            // Model edit forms opened before the rotation may still carry the old reference.
+            for &id in &models {
+                let model = batch.require_config_kind(id, ConfigKind::Model)?;
+                batch.update_config(id, model.name, model.body)?;
+            }
+            batch.purge_unused_credentials()?;
+            Ok((reference, models.len()))
+        })
+    }
+
     pub(crate) fn remove_provider(&mut self, id: ConfigId) -> Result<(), BatchError> {
         self.atomic(|batch| {
             batch.set_config_enabled(id, ConfigKind::Connection, false)?;
@@ -1260,7 +1310,7 @@ impl<'a, Tx: TxRead> ConfigurationResolver<'a, Tx> {
         Self { tx, global_headers }
     }
 
-    fn for_execution(tx: &'a Tx) -> Result<Self, StorageError> {
+    pub(super) fn for_execution(tx: &'a Tx) -> Result<Self, StorageError> {
         let headers = reads::catalog::global_outbound_headers(&tx.table(META)?)?;
         Ok(Self::new(tx, headers))
     }
@@ -1563,7 +1613,7 @@ impl<'a, Tx: TxRead> ConfigurationResolver<'a, Tx> {
         }))
     }
 
-    fn freeze_decision_profile(
+    pub(super) fn freeze_decision_profile(
         &mut self,
         profile: ConfigId,
     ) -> Result<FrozenDecisionConfig, BatchError> {

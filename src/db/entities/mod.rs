@@ -44,8 +44,10 @@ pub use job_context::{
     SummarizationResult, SummarizationStage,
 };
 pub(crate) use job_context::{
-    ChildNotice, ChildNoticeKind, ChildResultReport, ContextState, ContextWorkDetails,
-    ContextWorkState, MutableConversationPage, MutableConversationTurn,
+    ChildNotice, ChildNoticeKind, ChildResultReport, CompactionTokenMethod, CompactionTrigger,
+    ContextChunkState, ContextPreparationStage, ContextShadowPrediction, ContextState,
+    ContextWorkDetails, ContextWorkState, MutableConversationPage, MutableConversationTurn,
+    SummaryAdoption, SummaryAdoptionCheck, SummaryRejection, SummaryRejectionReason,
 };
 pub use jobs::*;
 pub use metrics::*;

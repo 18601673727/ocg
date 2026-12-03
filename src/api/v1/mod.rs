@@ -71,7 +71,9 @@ pub use listener::{ApiServer, StartError, StopError};
 pub(crate) use outputs::OutputsView;
 use outputs::outputs;
 pub(crate) use pools::{PoolAnswerView, PoolsView};
-pub(crate) use profiles::{ImportedModelsView, ProfilesView, ProviderModelsView};
+pub(crate) use profiles::{
+    ImportedModelsView, ProfilesView, ProviderCredentialView, ProviderModelsView,
+};
 pub(crate) use projects::{ProjectAnswerView, ProjectsView};
 pub(crate) use responses::ProviderResponsesView;
 use routing::{ApiRequest, Route, authorize, decimal, respond, route};

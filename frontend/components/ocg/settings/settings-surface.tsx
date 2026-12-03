@@ -31,8 +31,10 @@ import { Textarea } from "@/components/ui/textarea";
 import { ariaState, elementRef, type FormEvent, type View } from "@/lib/ui-state";
 import { cn } from "@/lib/utils";
 import { useTheme } from "../appearance/theme-provider";
+import type { CompactionPolicy } from "../contracts/api";
 import { type I18nKey, LanguageSwitcher, useI18n } from "../i18n";
 import { ContentHeader } from "../layout/content-container";
+import { CompactionPolicyFields } from "./compaction-policy-fields";
 import { DecisionProfilesSection } from "./decision-profiles-section";
 import { GlobalCompactionSection } from "./global-compaction-section";
 import { GlobalHeadersSection } from "./global-headers-section";
@@ -177,6 +179,7 @@ export function SettingsSurface(props: {
   const [editingAgentSeq, setEditingAgentSeq] = createSignal<number | null>(null);
   const [agentName, setAgentName] = createSignal("");
   const [agentInstructions, setAgentInstructions] = createSignal("");
+  const [agentCompaction, setAgentCompaction] = createSignal<CompactionPolicy | null>(null);
   const [agentCapabilities, setAgentCapabilities] = createSignal<AgentCapability[]>(["chat"]);
   const [agentTargets, setAgentTargets] = createSignal<string[]>([]);
   const [agentSaving, setAgentSaving] = createSignal(false);
@@ -491,6 +494,7 @@ export function SettingsSurface(props: {
     setEditingAgentSeq(null);
     setAgentName("");
     setAgentInstructions("");
+    setAgentCompaction(null);
     setAgentCapabilities(["chat"]);
     setAgentTargets([]);
     setAgentError(null);
@@ -501,6 +505,7 @@ export function SettingsSurface(props: {
     setEditingAgentSeq(agent.edit_seq);
     setAgentName(agent.name);
     setAgentInstructions(agent.instructions ?? "");
+    setAgentCompaction(agent.compaction_policy ?? null);
     setAgentCapabilities([...agent.capabilities]);
     setAgentTargets([...agent.llm_targets]);
     setAgentError(null);
@@ -586,6 +591,7 @@ export function SettingsSurface(props: {
         instructions: agentInstructions().trim() ? agentInstructions().trim() : null,
         capabilities: agentCapabilities(),
         llm_targets: assignedModels(),
+        compaction_policy: agentCompaction(),
         ...(editingAgentSeq() === null ? {} : { expected_edit_seq: editingAgentSeq()! }),
       };
       const updated = editingAgentId()
@@ -1436,6 +1442,37 @@ export function SettingsSurface(props: {
                       </div>
                     </fieldset>
 
+                    {snapshot() && (
+                      <section class="space-y-2">
+                        <label class="flex items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            disabled={agentSaving()}
+                            checked={agentCompaction() !== null}
+                            onChange={(event) =>
+                              setAgentCompaction(
+                                event.currentTarget.checked
+                                  ? {
+                                      mode: { kind: "auto", preset: "balanced" },
+                                      summarization_model: null,
+                                      predictive: null,
+                                    }
+                                  : null,
+                              )
+                            }
+                          />
+                          {i18n.t("context.agentOverride")}
+                        </label>
+                        {agentCompaction() && (
+                          <CompactionPolicyFields
+                            value={agentCompaction()}
+                            onChange={setAgentCompaction}
+                            profiles={snapshot()!}
+                            disabled={agentSaving()}
+                          />
+                        )}
+                      </section>
+                    )}
                     {agentError() ? (
                       <DismissibleNotice message={agentError()!} class="text-sm text-destructive">
                         {agentError()}

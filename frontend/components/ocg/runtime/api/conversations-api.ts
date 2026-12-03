@@ -33,6 +33,7 @@ function appendScope(query: string[], scope?: ConversationSearchScope) {
 export type ConversationEdit =
   | { title: string; hidden?: never }
   | { hidden: boolean; title?: never }
+  | { compaction_policy: Api.CompactionPolicy | null; title?: never; hidden?: never }
   | {
       limits: Pick<Api.ConversationLimits, "max_depth" | "max_auto_turns" | "max_iterations">;
       title?: never;
@@ -121,6 +122,11 @@ export function createConversationsApi(send: Send, conversationListeners: Set<()
           sign: true,
         })
       ).input as Api.Compaction;
+    },
+    async stopCompaction(conversation: string, summary: string) {
+      const path = `/api/v1/conversations/${jobIdentity(conversation)}/compact/${jobIdentity(summary)}/stop`;
+      const answer = await send("POST", path, { body: {}, sign: true });
+      return answer.input as Api.Stop;
     },
 
     async readConversationLimits(conversation: string, signal?: AbortSignal) {

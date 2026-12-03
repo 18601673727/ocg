@@ -403,6 +403,20 @@ impl DatabaseHandle {
         .await
     }
 
+    pub(crate) async fn stop_compaction(
+        &self,
+        conversation: JobId,
+        summary: JobId,
+    ) -> Result<JobAction, DatabaseError> {
+        self.write(
+            4096,
+            OperationKind::StopTurn,
+            (conversation, summary),
+            |batch, (conversation, summary)| batch.stop_compaction(conversation, summary),
+        )
+        .await
+    }
+
     pub async fn stop_turn(
         &self,
         conversation: JobId,

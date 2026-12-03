@@ -96,6 +96,10 @@ impl DatabaseHandle {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        if !prepared.credentials.items.is_empty() {
+            return Ok(());
+        }
+        let mut credentials = crate::db::handoff::DevelopmentHandoffCredentials::default();
         for reference in references {
             if !crate::db::entities::valid_credential_ref(&reference) {
                 return Err(classify_unstarted(DatabaseError::Rejected(
@@ -126,8 +130,9 @@ impl DatabaseHandle {
                     Violation::InvalidValue("credential", "stored credential is unavailable"),
                 )));
             };
-            prepared.credentials.push(reference, secret, encrypted);
+            credentials.push(reference, secret, encrypted);
         }
+        prepared.credentials = credentials;
         Ok(())
     }
 
@@ -150,12 +155,15 @@ impl DatabaseHandle {
                         return batch
                             .reject(Violation::InvalidValue("handoff", CANCELLED_BEFORE_CLAIM));
                     }
-                    let Some(started) = batch.start_mutable_job(&prepared)? else {
+                    let Some((started, first_output_sequence)) =
+                        batch.start_mutable_job(&prepared)?
+                    else {
                         return Ok(None);
                     };
                     Ok(Some(DevelopmentHandoff {
                         prepared,
                         started,
+                        first_output_sequence,
                         owner,
                         output_busy: AtomicBool::new(false),
                         output_uncertain: AtomicBool::new(false),
@@ -744,9 +752,10 @@ impl DatabaseHandle {
         &self,
         token: entities::AllocationToken,
         requirements: &'static dyn entities::DevelopmentContextRequirements,
+        alternatives: bool,
     ) -> Result<crate::db::entities::DevelopmentCandidate, DatabaseError> {
         self.read(move |database| {
-            redb::read_development_execution_context(database, token, requirements)
+            redb::read_development_execution_context(database, token, requirements, alternatives)
         })
         .await
     }

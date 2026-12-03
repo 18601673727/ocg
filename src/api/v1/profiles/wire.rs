@@ -259,6 +259,14 @@ pub(crate) struct ImportedModelsView {
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
+#[ts(rename = "ProviderCredential")]
+pub(crate) struct ProviderCredentialView {
+    pub(super) credential_ref: String,
+    pub(super) updated: usize,
+    pub(super) models: Vec<crate::db::entities::DiscoveredModel>,
+}
+
+#[derive(serde::Serialize, ts_rs::TS)]
 #[ts(rename = "ProviderModels")]
 pub(crate) struct ProviderModelsView {
     pub(super) models: Vec<crate::db::entities::DiscoveredModel>,

@@ -131,6 +131,31 @@ pub struct PredictionAcceptance {
 }
 
 impl PredictionAcceptance {
+    pub(crate) fn accepts(&self, result: &super::DecisionResult) -> bool {
+        use super::{DecisionAnswer, DecisionOutcome};
+
+        let DecisionOutcome::Answer {
+            answer:
+                DecisionAnswer::Choice {
+                    selected,
+                    distribution: Some(distribution),
+                    confidence: Some(confidence),
+                },
+        } = &result.outcome
+        else {
+            return false;
+        };
+        result.model == self.model
+            && (self.reported_model.is_empty()
+                || result.reported_model.as_deref() == Some(self.reported_model.as_str()))
+            && selected == "prepare"
+            && distribution.get("prepare").is_some_and(|probability| {
+                *probability * 1_000_000.0 >= f64::from(self.minimum_probability_millionths)
+            })
+            && confidence.semantics == self.confidence_semantics
+            && confidence.value * 1_000_000.0 >= f64::from(self.minimum_confidence_millionths)
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.model.edit_seq == 0
             || self.reported_model.len() > 512
@@ -179,6 +204,38 @@ impl Default for GlobalCompactionSettings {
 }
 
 impl PredictiveCompaction {
+    pub(crate) const HOUR_MICROS: i64 = 3_600_000_000;
+
+    pub(crate) fn request(
+        &self,
+        tokens: u64,
+        trigger: u32,
+        conversation: super::JobId,
+    ) -> super::DecisionRequest {
+        super::DecisionRequest {
+            question: super::DecisionQuestion::Choice {
+                prompt: "Predict whether context compaction should be prepared before the next turn. Report the probability of each option and your confidence in the prediction.".to_owned(),
+                options: vec![
+                    super::ChoiceOption {
+                        id: "prepare".to_owned(),
+                        description: "The next turn is likely to require compaction.".to_owned(),
+                    },
+                    super::ChoiceOption {
+                        id: "defer".to_owned(),
+                        description: "Wait for another turn before preparing compaction.".to_owned(),
+                    },
+                ],
+            },
+            state: serde_json::json!({
+                "kind": "predictive_compaction",
+                "mode": self.mode,
+                "conversation": conversation.to_string(),
+                "tokens": tokens,
+                "trigger": trigger,
+            }),
+        }
+    }
+
     pub fn automatic(decision_agent: ConfigId, model: ConfigRef) -> Self {
         Self {
             decision_agent,
@@ -231,17 +288,13 @@ impl CompactionPolicy {
             PredictiveCompaction::automatic(decision.profile_ref().id, decision.model_ref())
         });
         binding.decision_agent = decision.profile_ref().id;
-        binding.mode = PredictionMode::Prepare;
-        let acceptance = binding.acceptance.get_or_insert(PredictionAcceptance {
-            model: decision.model_ref(),
-            reported_model: String::new(),
-            confidence_semantics: decision.confidence_semantics().into(),
-            minimum_probability_millionths: 800_000,
-            minimum_confidence_millionths: 800_000,
-        });
-        acceptance.model = decision.model_ref();
-        acceptance.reported_model.clear();
-        acceptance.confidence_semantics = decision.confidence_semantics().into();
+        if let Some(acceptance) = &mut binding.acceptance {
+            if acceptance.model != decision.model_ref() {
+                acceptance.reported_model.clear();
+            }
+            acceptance.model = decision.model_ref();
+            acceptance.confidence_semantics = decision.confidence_semantics().into();
+        }
         self.predictive = Some(binding);
     }
 
@@ -665,6 +718,7 @@ pub(crate) struct MutableConversationPage {
 
 pub(crate) struct MutableConversationTurn {
     pub planning_target: Option<JobId>,
+    pub compaction: Option<(SummaryAdoption, CompactionTrigger)>,
     pub child_results: Vec<ChildResultReport>,
     pub child_notice: Option<ChildNotice>,
     pub details: MutableJobDetails,
@@ -747,13 +801,92 @@ pub(crate) struct ContextWorkState {
     pub details: ContextWorkDetails,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CompactionTrigger {
+    Manual,
+    RuleBased,
+    Predictive,
+}
+
+#[derive(Clone, Copy, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ContextPreparationStage {
+    Direct,
+    Chunk,
+    Merge,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SummaryAdoption {
+    pub turn: JobId,
+    pub producer: JobId,
+    pub sent_at: Timestamp,
+    pub check: Option<SummaryAdoptionCheck>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize, ts_rs::TS)]
+pub(crate) struct SummaryAdoptionCheck {
+    pub method: CompactionTokenMethod,
+    #[ts(type = "number")]
+    pub before_tokens: u64,
+    #[ts(type = "number")]
+    pub after_tokens: u64,
+    pub target_tokens: u32,
+    pub minimum_savings_tokens: u32,
+}
+
+impl SummaryAdoptionCheck {
+    pub(crate) const CODE: &str = "context_compaction_adopted";
+}
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SummaryRejectionReason {
+    AboveTarget,
+    InsufficientSavings,
+    PolicyUnavailable,
+}
+
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CompactionTokenMethod {
+    #[default]
+    LocalEstimate,
+    ProviderCount,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct SummaryRejection {
+    pub producer: JobId,
+    pub reason: SummaryRejectionReason,
+    #[serde(default)]
+    pub method: CompactionTokenMethod,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub target_tokens: Option<u32>,
+    pub minimum_savings_tokens: Option<u32>,
+}
+
+impl SummaryRejection {
+    pub(crate) const CODE: &str = "context_compaction_rejected";
+}
+
+pub(crate) struct ContextChunkState {
+    pub job: JobId,
+    pub state: &'static str,
+}
+
 pub(crate) enum ContextWorkDetails {
     Summary {
         summarizer: ConfigId,
         failure: Option<String>,
-        automatic: bool,
-        stage: &'static str,
+        trigger: CompactionTrigger,
+        stage: ContextPreparationStage,
         chain: Option<JobId>,
+        chunks: Vec<ContextChunkState>,
+        last_adoption: Option<SummaryAdoption>,
+        last_rejection: Option<(JobId, SummaryRejection)>,
         prediction: Option<JobId>,
         reserved_tokens: u32,
         reserved_requests: u32,
@@ -764,6 +897,14 @@ pub(crate) enum ContextWorkDetails {
     },
 }
 
+pub(crate) struct ContextShadowPrediction {
+    pub job: JobId,
+    pub state: &'static str,
+    pub selected: Option<String>,
+    pub probability: Option<f64>,
+    pub confidence: Option<f64>,
+}
+
 pub(crate) struct ContextState {
     pub policy: crate::db::entities::CompactionPolicy,
     pub stored_override: Option<crate::db::entities::CompactionPolicy>,
@@ -771,11 +912,13 @@ pub(crate) struct ContextState {
     pub revision: u64,
     pub model: Option<FrozenLlmConfig>,
     pub estimated_tokens: Option<u64>,
+    pub estimate_method: &'static str,
     pub growth: u32,
     pub predictor: Option<ConfigId>,
     pub predictor_model: Option<ConfigId>,
     pub prediction_unavailable: Option<String>,
-    pub last_use: Option<(JobId, u32, Option<JobId>)>,
+    pub last_shadow_prediction: Option<ContextShadowPrediction>,
+    pub last_use: Option<SummaryAdoption>,
     pub steer_blocked_by: Option<&'static str>,
     pub work: Vec<ContextWorkState>,
     pub next_before: Option<JobId>,

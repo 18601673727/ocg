@@ -547,16 +547,25 @@ pub(super) fn project_answer(
             .ok_or_else(|| StorageError::corrupted("answer Result value is not an object"))?;
         object.insert("text".to_owned(), serde_json::Value::String(text));
     } else if output.kind == crate::db::entities::OutputKind::Result
-        && output.summary.is_none()
         && let Some(value) = output
             .value
             .as_ref()
-            .filter(|v| v.get("producer_job").is_some())
+            .filter(|v| v.get("producer_job").is_some() && v.get("omitted_details").is_none())
     {
         let link = serde::Deserialize::deserialize(value)
             .map_err(|_| StorageError::corrupted("invalid summary result link"))?;
-        let summary = linked_summary(tx, id, link)?.summary;
-        output.summary = Some(crate::db::entities::output_filter::text(&summary).into_owned());
+        let summary = linked_summary(tx, id, link)?;
+        let omissions = summary
+            .omitted_details
+            .iter()
+            .map(|detail| crate::db::entities::output_filter::text(detail).into_owned())
+            .collect::<Vec<_>>();
+        output.summary.get_or_insert_with(|| {
+            crate::db::entities::output_filter::text(&summary.summary).into_owned()
+        });
+        if let Some(object) = output.value.as_mut().and_then(Value::as_object_mut) {
+            object.insert("omitted_details".to_owned(), serde_json::json!(omissions));
+        }
     }
     Ok(())
 }
@@ -667,6 +676,119 @@ pub(super) fn latest_request(
         .next_back()
         .transpose()?
         .map(|(key, _)| key.value().1))
+}
+
+pub(super) struct SentContextUsage {
+    pub tokens: u64,
+    pub method: &'static str,
+}
+
+pub(super) fn request_token_sample(
+    events: &impl ReadableTable<(u128, u32, u32), &'static [u8]>,
+    job: JobId,
+    request: RequestNumber,
+) -> Result<Option<crate::db::entities::TokenRequestSample>, StorageError> {
+    use crate::db::entities::{TokenEvidence, TokenObservation};
+
+    let mut evidence = TokenEvidence::default();
+    for entry in
+        events.range((job.get(), request.get(), 2)..=(job.get(), request.get(), u32::MAX))?
+    {
+        let (key, bytes) = entry?;
+        let event = decode_request_event(job, request, key.value().2, bytes.value())?;
+        if let RequestPayload::Measurement { .. } = event.payload
+            && let Some(record) = metric_record(events, None, &event)?
+            && let Some(observation) = TokenObservation::from_record(&record)
+        {
+            evidence
+                .add(observation)
+                .map_err(|error| StorageError::corrupted(error.to_string()))?;
+        }
+    }
+    Ok(evidence.sample())
+}
+
+pub(super) fn first_request_was_sent(
+    events: &impl ReadableTable<(u128, u32, u32), &'static [u8]>,
+    job: JobId,
+) -> Result<bool, StorageError> {
+    Ok(first_request_sent_at(events, job)?.is_some())
+}
+
+pub(super) fn first_request_sent_at(
+    events: &impl ReadableTable<(u128, u32, u32), &'static [u8]>,
+    job: JobId,
+) -> Result<Option<Timestamp>, StorageError> {
+    Ok(event_at_key(events, job, RequestNumber::FIRST, 1)?
+        .filter(|event| matches!(event.payload, RequestPayload::Sent { .. }))
+        .map(|event| event.observed_at))
+}
+
+pub(super) fn exceeded_request_budget(
+    tx: &impl TxRead,
+    job: JobId,
+    total: u32,
+    output: u32,
+) -> Result<bool, StorageError> {
+    let sample = request_token_sample(&tx.table(REQUEST_EVENTS)?, job, RequestNumber::FIRST)?;
+    Ok(sample.is_some_and(|sample| {
+        let returned = sample.output.value().unwrap_or(0);
+        returned > output || sample.input.value().unwrap_or(0).saturating_add(returned) > total
+    }))
+}
+
+pub(super) fn sent_context_usage(
+    tx: &impl TxRead,
+    job: JobId,
+) -> Result<Option<SentContextUsage>, StorageError> {
+    use crate::db::entities::TokenCount;
+
+    let events = tx.table(REQUEST_EVENTS)?;
+    let Some(request) = latest_request(&events, job)?.and_then(RequestNumber::new) else {
+        return Ok(None);
+    };
+    let Some(RequestPayload::Sent {
+        messages,
+        tools,
+        parameters,
+        ..
+    }) = event_at_key(&events, job, request, 1)?.map(|event| event.payload)
+    else {
+        return Ok(None);
+    };
+    if let Some(sample) = request_token_sample(&events, job, request)?
+        && let TokenCount::Final(tokens) = sample.input
+    {
+        return Ok(Some(SentContextUsage {
+            tokens: u64::from(tokens),
+            method: "provider_input_tokens",
+        }));
+    }
+
+    let stored = tx.table(MESSAGES)?;
+    let body = |digest: ContentDigest| {
+        stored
+            .get(digest.as_bytes().as_slice())?
+            .ok_or_else(|| StorageError::corrupted("sent context references a missing message"))
+    };
+    let invalid_json =
+        |error| StorageError::corrupted(format!("invalid sent context JSON: {error}"));
+    let mut estimate = crate::ai::compact::RecordedContextEstimate::default();
+    estimate
+        .add_parameters(body(parameters)?.value())
+        .map_err(invalid_json)?;
+    if let Some(tools) = tools {
+        estimate.add_tools(body(tools)?.value().len());
+    }
+    for digest in messages {
+        estimate
+            .add_message(body(digest)?.value())
+            .map_err(invalid_json)?;
+    }
+    Ok(Some(SentContextUsage {
+        tokens: estimate.tokens(),
+        method: "recorded_request_bytes_and_image_allowance",
+    }))
 }
 
 fn received_digest(

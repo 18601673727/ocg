@@ -294,13 +294,6 @@ pub(crate) async fn save_profile(
             compaction_policy,
             expected_edit_seq,
         } => {
-            if compaction_policy.is_some() {
-                return Err(Refusal::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "global_compaction_policy",
-                    "change compaction through /api/v1/settings/compaction",
-                ));
-            }
             if !valid_single_line(&name, MAX_PROFILE_NAME_BYTES) {
                 return Err(INVALID_PROFILE_NAME);
             }
@@ -342,7 +335,12 @@ pub(crate) async fn save_profile(
                         instructions: normalized_instructions,
                         capabilities: selected_capabilities,
                         models: parsed_targets,
-                        compaction_policy: prior.compaction_policy,
+                        compaction_policy: match compaction_policy {
+                            Some(policy) => policy
+                                .map(super::super::contracts::CompactionPolicyInput::into_policy)
+                                .transpose()?,
+                            None => prior.compaction_policy,
+                        },
                     }),
                 },
                 expected,

@@ -1,7 +1,9 @@
 use std::sync::Mutex;
+use std::time::Instant;
 
 use crate::ai::providers::{
-    CancellationToken, RequestRecorder,
+    CancellationToken, INPUT_TOKEN_COUNT_TIMEOUT, RequestRecorder, count_input_tokens,
+    input_token_count_endpoint,
     openai_compatible::{ChatConversation, ChatMessage, ContentPartWire, MessageContentWire},
 };
 use crate::db::entities::{
@@ -180,18 +182,7 @@ pub(crate) async fn resolve_development_candidate(
         cause: UnstartedCause::InputUnavailable,
         detail: detail.to_owned(),
     };
-    let records: Vec<_> = snapshot
-        .covered_inputs
-        .iter()
-        .flat_map(|turn| turn.attachments.iter())
-        .chain(
-            snapshot
-                .history
-                .iter()
-                .flat_map(|turn| turn.attachments.iter()),
-        )
-        .chain(snapshot.attachments.iter())
-        .collect();
+    let records: Vec<_> = snapshot.request_attachments().collect();
     if records.len() > MAX_REQUEST_IMAGES {
         return Err(unavailable("context has too many images"));
     }
@@ -227,20 +218,12 @@ pub(crate) async fn resolve_development_candidate(
     ))
 }
 
-pub(crate) fn prepare_development_handoff(
+pub(crate) async fn prepare_development_handoff(
     resolved: DevelopmentResolvedCandidate,
     offer: Option<&DevelopmentToolOffer>,
+    token_probe: Option<(&DatabaseHandle, &CancellationToken)>,
 ) -> Result<PreparedDevelopmentExecution, DatabaseError> {
-    use crate::ai::compact::{
-        ContextLimits, ContextNotices, estimate_request_tokens, fit_with_notices,
-    };
-    use crate::ai::providers::openai_compatible::image::ImageInput;
-    let unavailable = || {
-        DatabaseError::Rejected(Violation::InvalidValue(
-            "handoff",
-            "execution context or policy cannot be safely prepared",
-        ))
-    };
+    use crate::ai::compact::ContextLimits;
     match resolved {
         DevelopmentResolvedCandidate::Decision(context) => {
             let entities::MutableJobContent::Decision { request, .. } = &context.job.input.content
@@ -265,28 +248,26 @@ pub(crate) fn prepare_development_handoff(
                 frozen.llm.provider.transport == entities::LlmTransport::OpenAiResponses;
             let is_summary = snapshot.is_summary_work();
             if is_summary {
-                let prompt = "You are a context summarizer. Return ONLY valid JSON matching {\"source\":\"...\",\"summary\":\"...\",\"omitted_details\":[...]}. Do not use tools, Markdown fences, or extra prose.";
-                let mut messages = vec![if responses {
-                    ChatMessage::developer(prompt)
-                } else {
-                    ChatMessage::system(prompt)
-                }];
                 let mut combined = String::new();
                 for input in &snapshot.covered_inputs {
                     combined.push_str(&input.text);
                 }
-                if !combined.is_empty() {
-                    messages.push(crate::ai::providers::openai_compatible::ChatMessage::user(
-                        combined,
-                    ));
+                let conversation = super::compact::summary_conversation(
+                    &frozen.llm,
+                    &combined,
+                    snapshot.job.input.text(),
+                );
+                if snapshot.job.input.priority == entities::JobQueuePriority::Speculative {
+                    let limits = ContextLimits::for_profile(&frozen.llm);
+                    let tokens = super::compact::small_request_input_estimate(&conversation)
+                        .saturating_add(limits.max_tokens);
+                    if limits.context_window.is_none_or(|window| tokens > window) {
+                        return Err(DatabaseError::Rejected(Violation::InvalidValue(
+                            "context",
+                            entities::UnstartedCause::CONTEXT_BUDGET_DETAIL,
+                        )));
+                    }
                 }
-                messages.push(crate::ai::providers::openai_compatible::ChatMessage::user(
-                    snapshot.job.input.text().to_owned(),
-                ));
-                let conversation = crate::ai::providers::openai_compatible::ChatConversation {
-                    messages,
-                    ..Default::default()
-                };
                 let mut request =
                     crate::ai::generative_model::request_body(&frozen.llm, &conversation)
                         .map_err(|_| unavailable())?;
@@ -301,164 +282,420 @@ pub(crate) fn prepare_development_handoff(
                     false,
                 ));
             }
-            let mut image_cursor = context.images.iter();
-            let mut images_for =
-                |records: &[entities::AttachmentRecord]| -> Result<Vec<ImageInput>, DatabaseError> {
-                    records
-                        .iter()
-                        .map(|record| {
-                            let (id, image) = image_cursor.next().ok_or_else(unavailable)?;
-                            if *id != record.id {
-                                return Err(unavailable());
-                            }
-                            Ok(image.clone())
-                        })
-                        .collect()
-                };
-            let mut prior = Vec::new();
-            if let Some(summary) = &snapshot.adopted_summary {
-                prior.push((
-                    Some(format!(
-                        "{}{}",
-                        super::compact::ADOPTED_SUMMARY_NOTICE,
-                        summary.summary.context_text()
-                    )),
-                    Vec::new(),
-                    Vec::new(),
-                ));
-            }
-            for input in &snapshot.covered_inputs {
-                prior.push((
-                    Some(input.text.clone()),
-                    images_for(&input.attachments)?,
-                    Vec::new(),
-                ));
-            }
-            for turn in &snapshot.history {
-                let mut replay = Vec::new();
-                for message in &turn.response_replay {
-                    if frozen.llm.provider.transport == entities::LlmTransport::AnthropicMessages {
-                        super::providers::anthropic::replay(message, &mut replay)
-                            .map_err(|_| unavailable())?;
-                    } else if let Some(items) = message["output"]
-                        .as_array()
-                        .filter(|items| !items.is_empty())
-                    {
-                        replay.push(ChatMessage::responses(items.clone()));
-                    } else if message["type"] == "function_call_output"
-                        && let (Some(id), Some(output)) =
-                            (message["call_id"].as_str(), message["output"].as_str())
-                    {
-                        replay.push(ChatMessage::tool(id, output));
-                    } else {
-                        return Err(unavailable());
-                    }
-                }
-                let mut answer = if turn
-                    .record
-                    .outcome
-                    .as_ref()
-                    .is_some_and(|outcome| outcome.kind == entities::OutcomeKind::Cancelled)
-                    || turn.record.job.phase != entities::MutableJobPhase::Executing
-                    || (!replay.is_empty() && turn.awaiting_batch.is_empty())
-                {
-                    None
-                } else {
-                    turn.answer_text
-                        .clone()
-                        .or_else(|| {
-                            turn.outputs
-                                .last()
-                                .and_then(entities::JobOutputRecord::display_text)
-                        })
-                        .filter(|text| !text.is_empty())
-                };
-                if !turn.awaiting_batch.is_empty() {
-                    let context = paused_tool_context(&turn.awaiting_batch);
-                    let answer = answer.get_or_insert_with(String::new);
-                    if !answer.is_empty() {
-                        answer.push_str("\n\n");
-                    }
-                    answer.push_str(&context);
-                }
-                if let Some(answer) = answer {
-                    replay.push(ChatMessage::assistant(Some(answer), Vec::new()));
-                }
-                prior.push((
-                    Some(turn.input_text.clone()),
-                    images_for(&turn.attachments)?,
-                    replay,
-                ));
-            }
-            let current_images = images_for(&snapshot.attachments)?;
-            if image_cursor.next().is_some() {
-                return Err(unavailable());
-            }
-            let limits = ContextLimits::for_profile(&frozen.llm);
-            let mut conversation = fit_with_notices(
-                frozen,
-                prior,
-                Some(&snapshot.input_text),
-                &current_images,
-                snapshot.project.as_ref(),
-                offer.and_then(|offer| offer.grant),
-                offer.and_then(|offer| offer.agents_md.as_deref()),
-                offer.map(|offer| offer.wires.clone()).unwrap_or_default(),
-                limits,
-                ContextNotices::default(),
-            )
-            .ok_or_else(unavailable)?;
-            if frozen.llm.provider.transport == entities::LlmTransport::OpenAiChatCompletions
-                && offer.is_none_or(|offer| offer.grant.is_none())
-                && let Some(project) = &snapshot.project
-            {
-                let first = conversation.messages.first_mut().ok_or_else(unavailable)?;
-                *first = crate::ai::providers::openai_compatible::ChatMessage::system(format!(
-                    "You work in the Project {:?}. Its workspace root is {}. No workspace access or tools are available for this execution; do not claim to read or change project files.",
-                    project.name, project.root
-                ));
-            }
-            if conversation.dropped_turns != 0
-                || conversation.tools.len() != offer.map_or(0, |offer| offer.wires.len())
-                || estimate_request_tokens(&conversation, limits.max_tokens)
-                    > u64::from(limits.context_window.ok_or_else(unavailable)?)
-            {
-                return Err(unavailable());
-            }
-            let request = crate::ai::generative_model::request_body(&frozen.llm, &conversation)
-                .map_err(|_| unavailable())?;
-            let mut verified = context.images.iter();
-            for (index, message) in conversation.messages.iter().enumerate() {
-                let mut ids = Vec::new();
-                if let Some(MessageContentWire::Parts(parts)) = &message.content {
-                    for part in parts {
-                        let ContentPartWire::ImageUrl { image_url } = part else {
-                            continue;
-                        };
-                        let (id, image) = verified.next().ok_or_else(unavailable)?;
-                        if !matches!(image.part(), ContentPartWire::ImageUrl { image_url: expected } if expected == *image_url)
-                        {
-                            return Err(unavailable());
-                        }
-                        ids.push(*id);
-                    }
-                }
-                if !ids.is_empty() {
-                    conversation.image_attachments.insert(index, ids);
-                }
-            }
-            if verified.next().is_some() {
-                return Err(unavailable());
-            }
-            Ok(PreparedDevelopmentExecution::new(
-                DevelopmentCandidate::Generative(context.snapshot),
-                context.images.into_iter().map(|(id, _)| id).collect(),
-                request,
-                Some(conversation),
-                offer.is_some(),
-            ))
+            // Keep the provider count requests out of the scheduler task's inline future.
+            Box::pin(prepare_context_selection(context, offer, token_probe)).await
         }
     }
+}
+
+fn unavailable() -> DatabaseError {
+    DatabaseError::Rejected(Violation::InvalidValue(
+        "handoff",
+        "execution context or policy cannot be safely prepared",
+    ))
+}
+
+async fn prepare_context_selection(
+    context: DevelopmentResolvedContext,
+    offer: Option<&DevelopmentToolOffer>,
+    token_probe: Option<(&DatabaseHandle, &CancellationToken)>,
+) -> Result<PreparedDevelopmentExecution, DatabaseError> {
+    use crate::ai::compact::{ContextLimits, estimate_request_tokens};
+    use entities::MutableContextSelection;
+
+    let DevelopmentResolvedContext {
+        mut snapshot,
+        images,
+    } = context;
+    let (request, conversation) = assemble_development_request(&snapshot, &images, offer)?;
+    let limits = ContextLimits::for_profile(&snapshot.configuration.llm);
+    let provider = snapshot.configuration.llm.provider.clone();
+    let has_predecessor = snapshot.job.previous.is_some();
+    let candidates = std::mem::take(&mut snapshot.compaction_candidates);
+    let estimated_before = if candidates.is_empty() {
+        estimate_request_tokens(&conversation, 0)
+    } else {
+        estimated_input_tokens(&snapshot, &request, &conversation)?
+    };
+    let fits = |input: u64| {
+        limits.context_window.is_some_and(|window| {
+            input.saturating_add(u64::from(limits.max_tokens)) <= u64::from(window)
+        })
+    };
+    let mut prepared = PreparedDevelopmentExecution::new(
+        DevelopmentCandidate::Generative(snapshot),
+        images.iter().map(|(id, _)| *id).collect(),
+        request,
+        Some(conversation),
+        offer.is_some(),
+    );
+    let probe = match token_probe {
+        Some((database, cancellation)) if !candidates.is_empty() => {
+            if let Some(endpoint) = input_token_count_endpoint(&provider)
+                && database
+                    .load_handoff_credentials(&mut prepared.evidence)
+                    .await
+                    .is_ok()
+            {
+                Some((
+                    endpoint,
+                    cancellation,
+                    Instant::now() + INPUT_TOKEN_COUNT_TIMEOUT,
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let mut selected_tokens = estimated_before;
+    let mut counted_before = None;
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let (request, conversation) = assemble_development_request(&candidate, &images, offer)?;
+        let counted_after = match &probe {
+            Some((endpoint, cancellation, deadline)) if index == 0 => {
+                let (before, after) = ntex::util::join(
+                    count_input_tokens(
+                        endpoint.clone(),
+                        &provider,
+                        &prepared.evidence,
+                        prepared.evidence.request(),
+                        cancellation,
+                        *deadline,
+                    ),
+                    count_input_tokens(
+                        endpoint.clone(),
+                        &provider,
+                        &prepared.evidence,
+                        &request,
+                        cancellation,
+                        *deadline,
+                    ),
+                )
+                .await;
+                counted_before = before;
+                selected_tokens = before.unwrap_or(estimated_before);
+                after
+            }
+            Some((endpoint, cancellation, deadline)) if counted_before.is_some() => {
+                count_input_tokens(
+                    endpoint.clone(),
+                    &provider,
+                    &prepared.evidence,
+                    &request,
+                    cancellation,
+                    *deadline,
+                )
+                .await
+            }
+            _ => None,
+        };
+        let (before, after, method) = match counted_before.zip(counted_after) {
+            Some((before, after)) => (
+                before,
+                after,
+                entities::CompactionTokenMethod::ProviderCount,
+            ),
+            None => (
+                estimated_before,
+                estimated_input_tokens(&candidate, &request, &conversation)?,
+                entities::CompactionTokenMethod::LocalEstimate,
+            ),
+        };
+        let MutableContextSelection::AdoptedSummary { producer, .. } = candidate.context_selection
+        else {
+            return Err(unavailable());
+        };
+        let check =
+            match check_summary_adoption(&candidate, limits, producer, before, after, method) {
+                Ok(check) => check,
+                Err(rejection) => {
+                    if prepared.evidence.compaction_rejection.is_none() {
+                        prepared.evidence.compaction_rejection = Some(rejection);
+                        prepared
+                            .evidence
+                            .compared_contexts
+                            .push(DevelopmentCandidate::Generative(candidate));
+                    }
+                    if fits(selected_tokens) {
+                        break;
+                    }
+                    continue;
+                }
+            };
+        selected_tokens = after;
+        prepared
+            .evidence
+            .replace_generative_context(candidate, request, check);
+        prepared.conversation = Some(conversation);
+        break;
+    }
+    let fits = fits(selected_tokens);
+    if !fits && (limits.context_window.is_none() || !has_predecessor) {
+        return Err(DatabaseError::Rejected(Violation::InvalidValue(
+            "context",
+            UnstartedCause::CONTEXT_BUDGET_DETAIL,
+        )));
+    }
+    prepared.evidence.fits_context_window = fits;
+    Ok(prepared)
+}
+
+fn check_summary_adoption(
+    candidate: &DevelopmentExecutionContext,
+    limits: crate::ai::compact::ContextLimits,
+    producer: entities::JobId,
+    before_tokens: u64,
+    after_tokens: u64,
+    method: entities::CompactionTokenMethod,
+) -> Result<entities::SummaryAdoptionCheck, entities::SummaryRejection> {
+    use entities::{
+        CompactionMode, SummaryAdoptionCheck, SummaryRejection, SummaryRejectionReason,
+    };
+
+    let policy = &candidate.compaction.policy;
+    let bounds = if policy.mode == CompactionMode::Off {
+        limits
+            .context_window
+            .and_then(|window| window.checked_sub(limits.max_tokens))
+            .map(|target| (target, 1))
+    } else {
+        crate::ai::compact::resolve_compaction_recipe(policy, limits)
+            .ok()
+            .map(|recipe| (recipe.target, recipe.minimum_savings))
+    };
+    let reason = match bounds {
+        None => SummaryRejectionReason::PolicyUnavailable,
+        Some((target, _)) if after_tokens > u64::from(target) => {
+            SummaryRejectionReason::AboveTarget
+        }
+        Some((_, minimum))
+            if before_tokens < after_tokens
+                || before_tokens.saturating_sub(after_tokens) < u64::from(minimum) =>
+        {
+            SummaryRejectionReason::InsufficientSavings
+        }
+        Some((target_tokens, minimum_savings_tokens)) => {
+            return Ok(SummaryAdoptionCheck {
+                method,
+                before_tokens,
+                after_tokens,
+                target_tokens,
+                minimum_savings_tokens,
+            });
+        }
+    };
+    Err(SummaryRejection {
+        producer,
+        reason,
+        method,
+        before_tokens,
+        after_tokens,
+        target_tokens: bounds.map(|(target, _)| target),
+        minimum_savings_tokens: bounds.map(|(_, minimum)| minimum),
+    })
+}
+
+fn estimated_input_tokens(
+    snapshot: &DevelopmentExecutionContext,
+    request: &serde_json::Value,
+    conversation: &ChatConversation,
+) -> Result<u64, DatabaseError> {
+    let (sent, _) =
+        RequestRecorder::for_transport(Some(snapshot.configuration.llm.provider.transport))
+            .prepare(
+                snapshot.job.id,
+                RequestNumber::FIRST,
+                request,
+                conversation,
+                0,
+            )
+            .map_err(|_| unavailable())?;
+    let bodies: std::collections::BTreeMap<_, _> = sent
+        .bodies
+        .iter()
+        .map(|body| (body.digest(), body.bytes.as_slice()))
+        .collect();
+    let body = |digest| bodies.get(&digest).copied().ok_or_else(unavailable);
+    let mut estimate = crate::ai::compact::RecordedContextEstimate::default();
+    estimate
+        .add_parameters(body(sent.parameters)?)
+        .map_err(|_| unavailable())?;
+    if let Some(tools) = sent.tools {
+        estimate.add_tools(body(tools)?.len());
+    }
+    for digest in sent.messages {
+        estimate
+            .add_message(body(digest)?)
+            .map_err(|_| unavailable())?;
+    }
+    Ok(estimate.tokens())
+}
+
+fn assemble_development_request(
+    snapshot: &DevelopmentExecutionContext,
+    images: &[(
+        AttachmentId,
+        crate::ai::providers::openai_compatible::ImageInput,
+    )],
+    offer: Option<&DevelopmentToolOffer>,
+) -> Result<(serde_json::Value, ChatConversation), DatabaseError> {
+    use crate::ai::compact::{ContextLimits, ContextNotices, fit_with_notices};
+    use crate::ai::providers::openai_compatible::ImageInput;
+    let frozen = &snapshot.configuration;
+    let mut image_cursor = images.iter();
+    let mut images_for =
+        |records: &[entities::AttachmentRecord]| -> Result<Vec<ImageInput>, DatabaseError> {
+            records
+                .iter()
+                .map(|record| {
+                    let (id, image) = image_cursor.next().ok_or_else(unavailable)?;
+                    if *id != record.id {
+                        return Err(unavailable());
+                    }
+                    Ok(image.clone())
+                })
+                .collect()
+        };
+    let mut prior = Vec::new();
+    if let Some(summary) = &snapshot.adopted_summary {
+        prior.push((
+            Some(format!(
+                "{}{}",
+                super::compact::ADOPTED_SUMMARY_NOTICE,
+                summary.summary.context_text()
+            )),
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+    for input in &snapshot.covered_inputs {
+        if !snapshot.includes_turn_input(input.job) {
+            continue;
+        }
+        prior.push((
+            Some(input.text.clone()),
+            images_for(&input.attachments)?,
+            Vec::new(),
+        ));
+    }
+    for turn in &snapshot.history {
+        if !snapshot.includes_turn_input(turn.record.job.id) {
+            continue;
+        }
+        let mut replay = Vec::new();
+        for message in &turn.response_replay {
+            if frozen.llm.provider.transport == entities::LlmTransport::AnthropicMessages {
+                super::providers::anthropic::replay(message, &mut replay)
+                    .map_err(|_| unavailable())?;
+            } else if let Some(items) = message["output"]
+                .as_array()
+                .filter(|items| !items.is_empty())
+            {
+                replay.push(ChatMessage::responses(items.clone()));
+            } else if message["type"] == "function_call_output"
+                && let (Some(id), Some(output)) =
+                    (message["call_id"].as_str(), message["output"].as_str())
+            {
+                replay.push(ChatMessage::tool(id, output));
+            } else {
+                return Err(unavailable());
+            }
+        }
+        let mut answer = if turn
+            .record
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.kind == entities::OutcomeKind::Cancelled)
+            || turn.record.job.phase != entities::MutableJobPhase::Executing
+            || (!replay.is_empty() && turn.awaiting_batch.is_empty())
+        {
+            None
+        } else {
+            turn.answer_text
+                .clone()
+                .or_else(|| {
+                    turn.outputs
+                        .last()
+                        .and_then(entities::JobOutputRecord::display_text)
+                })
+                .filter(|text| !text.is_empty())
+        };
+        if !turn.awaiting_batch.is_empty() {
+            let context = paused_tool_context(&turn.awaiting_batch);
+            let answer = answer.get_or_insert_with(String::new);
+            if !answer.is_empty() {
+                answer.push_str("\n\n");
+            }
+            answer.push_str(&context);
+        }
+        if let Some(answer) = answer {
+            replay.push(ChatMessage::assistant(Some(answer), Vec::new()));
+        }
+        prior.push((
+            Some(turn.input_text.clone()),
+            images_for(&turn.attachments)?,
+            replay,
+        ));
+    }
+    let current_images = images_for(&snapshot.attachments)?;
+    if image_cursor.next().is_some() {
+        return Err(unavailable());
+    }
+    // The comparison includes all selected messages, even when a version is too large to send.
+    let limits = ContextLimits {
+        context_window: None,
+        max_tokens: 0,
+    };
+    let mut conversation = fit_with_notices(
+        frozen,
+        prior,
+        Some(&snapshot.input_text),
+        &current_images,
+        snapshot.project.as_ref(),
+        offer.and_then(|offer| offer.grant),
+        offer.and_then(|offer| offer.agents_md.as_deref()),
+        offer.map(|offer| offer.wires.clone()).unwrap_or_default(),
+        limits,
+        ContextNotices::default(),
+    )
+    .ok_or_else(unavailable)?;
+    if frozen.llm.provider.transport == entities::LlmTransport::OpenAiChatCompletions
+        && offer.is_none_or(|offer| offer.grant.is_none())
+        && let Some(project) = &snapshot.project
+    {
+        let first = conversation.messages.first_mut().ok_or_else(unavailable)?;
+        *first = crate::ai::providers::openai_compatible::ChatMessage::system(format!(
+            "You work in the Project {:?}. Its workspace root is {}. No workspace access or tools are available for this execution; do not claim to read or change project files.",
+            project.name, project.root
+        ));
+    }
+    let request = crate::ai::generative_model::request_body(&frozen.llm, &conversation)
+        .map_err(|_| unavailable())?;
+    let mut verified = images.iter();
+    for (index, message) in conversation.messages.iter().enumerate() {
+        let mut ids = Vec::new();
+        if let Some(MessageContentWire::Parts(parts)) = &message.content {
+            for part in parts {
+                let ContentPartWire::ImageUrl { image_url } = part else {
+                    continue;
+                };
+                let (id, image) = verified.next().ok_or_else(unavailable)?;
+                if !matches!(image.part(), ContentPartWire::ImageUrl { image_url: expected } if expected == *image_url)
+                {
+                    return Err(unavailable());
+                }
+                ids.push(*id);
+            }
+        }
+        if !ids.is_empty() {
+            conversation.image_attachments.insert(index, ids);
+        }
+    }
+    if verified.next().is_some() {
+        return Err(unavailable());
+    }
+    Ok((request, conversation))
 }
 
 fn paused_tool_context(batch: &[entities::ToolEvidenceRecord]) -> String {

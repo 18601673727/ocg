@@ -45,6 +45,7 @@ export type ProfileWriteRequest =
       instructions?: string | null;
       capabilities: ("chat" | "coding" | "decision")[];
       llm_targets: string[];
+      compaction_policy?: Api.CompactionPolicy | null;
       expected_edit_seq?: number;
     }
   | {
@@ -290,6 +291,29 @@ export function createProfilesApi(
         sign: true,
       });
       profileListeners.forEach((listener) => listener({ availability: profileId }));
+    },
+
+    async rotateProviderCredential(
+      providerId: string,
+      expectedCredentialRef: string | null,
+      credential: string,
+    ) {
+      identity(providerId, "provider");
+      const answer = await send("POST", `/api/v1/providers/${providerId}/credential`, {
+        body: { credential, expected_credential_ref: expectedCredentialRef },
+        sign: true,
+      }).catch((error: unknown) => {
+        if (
+          error instanceof ApiError &&
+          ["profile_changed", "connection_lost"].includes(error.code)
+        ) {
+          profileListeners.forEach((listener) => listener());
+        }
+        throw error;
+      });
+      const result = answer.input as Api.ProviderCredential;
+      profileListeners.forEach((listener) => listener());
+      return result;
     },
 
     async removeProvider(providerId: string) {

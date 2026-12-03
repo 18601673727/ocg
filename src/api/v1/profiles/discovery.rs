@@ -10,8 +10,8 @@ use super::validation::{
     profile_id, valid_credential_ref, valid_secret_header, valid_single_line,
     validate_credential_origin,
 };
-use super::wire::{ImportedModelsView, ProviderModelsView};
-use crate::ai::providers::CredentialResolver;
+use super::wire::{ImportedModelsView, ProviderCredentialView, ProviderModelsView};
+use crate::ai::providers::{CredentialResolver, ModelListError};
 use crate::db::DatabaseHandle;
 use crate::db::entities::{
     Config, ConfigBody, ConfigKind, ConnectionConfig, CredentialSecret, DecisionProtocol,
@@ -264,7 +264,6 @@ pub(crate) async fn provider_models(
     {
         return Err(INVALID_CREDENTIAL);
     }
-    use crate::ai::providers::ModelListError;
     let (saved_headers, allow_stored_headers) = match request.profile_id.as_deref() {
         None => (Vec::new(), true),
         Some(id) => {
@@ -312,51 +311,117 @@ pub(crate) async fn provider_models(
         &plan.probe,
     )
     .await;
-    let (code, message, status_code) = match listed {
+    match listed {
         Ok(models) => {
             if saved_connection && let DiscoveryProtocol::Generative(protocol) = protocol {
                 database
                     .refresh_model_metadata(
                         ConnectionConfig {
                             protocol,
-                            endpoint: Some(request.endpoint.clone()),
-                            credential_ref: request.credential_ref.clone(),
+                            endpoint: Some(request.endpoint),
+                            credential_ref: request.credential_ref,
                             headers: Vec::new(),
                         },
                         models.clone(),
                     )
                     .await?;
             }
-            return Ok(Reply::ok(envelope(serde_json::json!(ProviderModelsView {
+            Ok(Reply::ok(envelope(serde_json::json!(ProviderModelsView {
                 models
-            }))));
+            }))))
         }
-        Err(ModelListError::Unreachable) => (
-            "provider_unreachable",
-            "could not connect to the provider".to_owned(),
-            None,
-        ),
-        Err(ModelListError::NotListed) => (
-            "models_not_listed",
-            "the provider does not list models".to_owned(),
-            None,
-        ),
-        Err(ModelListError::Rejected {
+        Err(error) => Ok(model_list_failure(error)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderCredentialInput {
+    credential: String,
+    expected_credential_ref: Option<String>,
+}
+
+pub(crate) async fn rotate_provider_credential(
+    database: &DatabaseHandle,
+    provider: ProfileId,
+    body: &[u8],
+) -> Result<Reply, Refusal> {
+    let input: ProviderCredentialInput =
+        serde_json::from_slice(body).map_err(|_| INVALID_PROFILE_BODY)?;
+    if !valid_secret_header(&input.credential) {
+        return Err(INVALID_CREDENTIAL);
+    }
+    let credential = CredentialSecret::new(input.credential).map_err(|_| INVALID_CREDENTIAL)?;
+    let provider = database
+        .config(provider.into())
+        .await?
+        .filter(|row| row.archived_at.is_none() && row.discovery_visible)
+        .ok_or(PROFILE_NOT_FOUND)?;
+    let ConfigBody::Connection(connection) = provider.body else {
+        return Err(PROFILE_NOT_FOUND);
+    };
+    if connection.credential_ref != input.expected_credential_ref {
+        return Err(map_mutation_error(crate::db::DatabaseError::Rejected(
+            crate::db::entities::Violation::ProfileChanged,
+        )));
+    }
+    let endpoint = connection
+        .protocol
+        .effective_endpoint(connection.endpoint.as_deref());
+    let plan = plan_headers(database, None, &connection.headers, true).await?;
+    let models = match crate::ai::providers::list_models(
+        endpoint,
+        Some(credential.as_str()),
+        Some(connection.protocol),
+        &plan.probe,
+    )
+    .await
+    {
+        Ok(models) if !models.is_empty() => models,
+        Ok(_) => return Ok(model_list_failure(ModelListError::NotListed)),
+        Err(error) => return Ok(model_list_failure(error)),
+    };
+    let (credential_ref, updated) = database
+        .rotate_provider_credential(
+            provider.id,
+            provider.edit_seq,
+            plan.global_revision,
+            credential,
+        )
+        .await
+        .map_err(map_mutation_error)?;
+    Ok(Reply::ok(envelope(serde_json::json!(
+        ProviderCredentialView {
+            credential_ref,
+            updated,
+            models,
+        }
+    ))))
+}
+
+fn model_list_failure(error: ModelListError) -> Reply {
+    let error = match error {
+        ModelListError::Unreachable => serde_json::json!({
+            "code": "provider_unreachable",
+            "message": "could not connect to the provider",
+        }),
+        ModelListError::NotListed => serde_json::json!({
+            "code": "models_not_listed",
+            "message": "the provider does not list models",
+        }),
+        ModelListError::Rejected {
             status_code,
             message,
-        }) => (
-            "provider_rejected",
-            bounded_provider_message(message),
-            Some(status_code),
-        ),
+            reason,
+        } => serde_json::json!({
+            "code": "provider_rejected",
+            "message": bounded_provider_message(message),
+            "status_code": status_code,
+            "provider_reason": reason,
+        }),
     };
-    Ok(Reply::new(
+    Reply::new(
         StatusCode::BAD_GATEWAY,
-        envelope(serde_json::json!({
-            "error": ({ let mut object = serde_json::json!({
-                "code": code.to_owned(),
-                "message": message,
-            }); if let Some(value) = status_code { object["status_code"] = serde_json::json!(value); } object }),
-        })),
-    ))
+        envelope(serde_json::json!({ "error": error })),
+    )
 }

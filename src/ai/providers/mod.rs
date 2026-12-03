@@ -18,6 +18,7 @@ pub(crate) const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_PROVIDER_ERROR_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const INPUT_TOKEN_COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) mod anthropic;
 mod credentials;
@@ -39,7 +40,7 @@ pub(crate) use observe::unannounced_fact;
 pub(crate) fn model_endpoint(endpoint: &str) -> Result<Url, ProviderExecutionError> {
     self::endpoint(endpoint, "models")
 }
-pub(crate) use models::{ModelListError, list_models};
+pub(crate) use models::{ModelListError, ModelListRejection, list_models};
 pub use observe::{error_observations, metrics, result_value, success_observation};
 pub use types::{
     CredentialResolver, DestinationPolicy, EnvironmentCredentialResolver, OutputSinkError,
@@ -118,6 +119,121 @@ pub(crate) fn provider_origins_match(
         })
 }
 
+pub(super) fn input_token_count_endpoint(
+    provider: &crate::db::entities::ProviderSnapshot,
+) -> Option<Url> {
+    use crate::db::entities::LlmTransport;
+    let target = provider_uri(provider.effective_endpoint())?;
+    if target.scheme_str() != Some("https") || target.port_u16().unwrap_or(443) != 443 {
+        return None;
+    }
+    let host = target.host()?.to_ascii_lowercase();
+    let path = target.path().as_str().trim_end_matches('/');
+    let resource = match (provider.transport, host.as_str(), path) {
+        (
+            LlmTransport::OpenAiResponses,
+            "api.openai.com" | "us.api.openai.com" | "eu.api.openai.com",
+            "/v1" | "/v1/responses",
+        ) => "responses/input_tokens",
+        (LlmTransport::AnthropicMessages, "api.anthropic.com", "/v1" | "/v1/messages") => {
+            "messages/count_tokens"
+        }
+        _ => return None,
+    };
+    endpoint(provider.effective_endpoint(), resource).ok()
+}
+
+pub(super) async fn count_input_tokens(
+    endpoint: Url,
+    provider: &crate::db::entities::ProviderSnapshot,
+    resolver: &dyn CredentialResolver,
+    request: &Value,
+    cancellation: &CancellationToken,
+    deadline: Instant,
+) -> Option<u64> {
+    use crate::db::entities::LlmTransport;
+    let timeout = deadline.checked_duration_since(Instant::now())?;
+    let fields: &[&str] = match provider.transport {
+        LlmTransport::OpenAiResponses => &[
+            "model",
+            "input",
+            "instructions",
+            "tools",
+            "tool_choice",
+            "truncation",
+            "previous_response_id",
+            "conversation",
+            "reasoning",
+            "text",
+        ],
+        LlmTransport::AnthropicMessages => &[
+            "model",
+            "messages",
+            "system",
+            "tools",
+            "tool_choice",
+            "thinking",
+        ],
+        LlmTransport::OpenAiChatCompletions => return None,
+    };
+    let input = Value::Object(
+        fields
+            .iter()
+            .filter_map(|&field| {
+                request
+                    .get(field)
+                    .map(|value| (field.to_owned(), value.clone()))
+            })
+            .collect(),
+    );
+    let config = ProviderExecutionConfig {
+        timeout,
+        cancellation: cancellation.clone(),
+        ..ProviderExecutionConfig::default()
+    };
+    let count = async {
+        let (response, _, _) = send(
+            endpoint,
+            (provider.credential_ref.as_deref(), &provider.headers),
+            resolver,
+            &config,
+            &input,
+            None,
+            Some(provider.transport),
+        )
+        .await
+        .map_err(|_| "request failed before a count was received".to_owned())?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status().as_u16()));
+        }
+        let tokens = observe::bounded_bytes(response, 4096)
+            .await
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|body| body["input_tokens"].as_u64());
+        tokens.ok_or_else(|| "response did not contain a valid token count".to_owned())
+    };
+    let result = match select(
+        cancellation.cancelled(),
+        ntex::time::timeout(timeout, count),
+    )
+    .await
+    {
+        Either::Left(()) => return None,
+        Either::Right(Ok(result)) => result,
+        Either::Right(Err(_)) => Err("request timed out".to_owned()),
+    };
+    match result {
+        Ok(tokens) => Some(tokens),
+        Err(reason) => {
+            log::info!(
+                "{} input token count unavailable: {reason}",
+                provider.transport.as_str(),
+            );
+            None
+        }
+    }
+}
+
 pub(super) async fn send(
     endpoint: Url,
     (credential_ref, frozen_headers): (Option<&str>, &FrozenHeaders),
@@ -130,9 +246,13 @@ pub(super) async fn send(
     use self::headers::{credential_header, resolve_request_headers};
     use self::transport::provider_client_for;
 
-    let stream = transport.is_some();
+    let stream = transport.is_some() && body.get("stream").and_then(Value::as_bool) == Some(true);
     let anthropic = transport == Some(crate::db::entities::LlmTransport::AnthropicMessages);
-    let operation = if stream { "provider" } else { "decision" };
+    let operation = if transport.is_some() {
+        "provider"
+    } else {
+        "decision"
+    };
     let credential = resolver.resolve(credential_ref).await?;
     let headers = resolve_request_headers(frozen_headers, resolver).await?;
     let redactor = observe::Redactor::new(credential.as_deref()).with_secrets(headers.secrets());

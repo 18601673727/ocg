@@ -56,6 +56,7 @@ impl CredentialResolver for ProbeResolver {
 pub(super) struct HeaderPlan {
     pub(super) change: HeaderChange,
     pub(super) probe: RequestHeaders,
+    pub(super) global_revision: u32,
 }
 
 pub(super) async fn plan_headers(
@@ -152,7 +153,11 @@ pub(super) async fn plan_headers(
     )
     .await
     .map_err(|_| INVALID_HEADERS)?;
-    Ok(HeaderPlan { change, probe })
+    Ok(HeaderPlan {
+        change,
+        probe,
+        global_revision: global.revision,
+    })
 }
 
 pub(super) fn header_views(

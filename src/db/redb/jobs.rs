@@ -553,41 +553,60 @@ pub(super) fn decode_mutable_job(
     })
 }
 
+fn predictive_helper_candidate(job: &crate::db::entities::MutableJob) -> bool {
+    use crate::db::entities::{JobQueuePriority, MutableContextSelection, MutableJobPhase};
+
+    job.phase != MutableJobPhase::Unsubmitted
+        && job.input.priority == JobQueuePriority::Speculative
+        && job.previous.is_none()
+        && job.retry.is_none()
+        && job.summary_source.is_none()
+        && job.frozen.is_some()
+        && job.submitted_at == Some(job.created_at)
+        && job.context_selection == MutableContextSelection::FullHistory
+        && matches!(
+            &job.input.content,
+            crate::db::entities::MutableJobContent::Decision { request, .. }
+                if request.state.get("kind").and_then(|value| value.as_str())
+                    == Some("predictive_compaction")
+        )
+}
+
 pub(super) fn is_predictive_helper(
     tx: &impl super::TxRead,
     job: &crate::db::entities::MutableJob,
 ) -> Result<bool, StorageError> {
-    use crate::db::entities::{JobQueuePriority, MutableContextSelection, MutableJobPhase};
+    if !predictive_helper_candidate(job) {
+        return Ok(false);
+    }
+    is_predictive_helper_in(
+        &tx.table(CHILDREN)?,
+        &tx.table(TURNS)?,
+        &tx.table(CONVERSATIONS)?,
+        job,
+    )
+}
 
-    if job.phase == MutableJobPhase::Unsubmitted
-        || job.input.priority != JobQueuePriority::Speculative
-        || job.previous.is_some()
-        || job.retry.is_some()
-        || job.summary_source.is_some()
-        || job.frozen.is_none()
-        || job.submitted_at != Some(job.created_at)
-        || job.context_selection != MutableContextSelection::FullHistory
-        || !matches!(
-        &job.input.content,
-        crate::db::entities::MutableJobContent::Decision { request, .. }
-            if request.state.get("kind").and_then(|value| value.as_str())
-                == Some("predictive_compaction")
-        )
-    {
+pub(super) fn is_predictive_helper_in(
+    children: &impl ReadableTable<(u128, u128), ()>,
+    turns: &impl ReadableTable<(u128, u128), ()>,
+    conversations: &impl ReadableTable<u128, &'static [u8]>,
+    job: &crate::db::entities::MutableJob,
+) -> Result<bool, StorageError> {
+    if !predictive_helper_candidate(job) {
         return Ok(false);
     }
     // System Decisions can be non-Turn children. Public Decisions always become Turns.
     let key = (job.parent_id.get(), job.id.get());
-    if tx.table(CHILDREN)?.get(key)?.is_none() {
+    if children.get(key)?.is_none() {
         return Err(StorageError::corrupted(format!(
             "predictive Decision {} is missing its membership in {}",
             job.id, job.parent_id
         )));
     }
-    if tx.table(TURNS)?.get(key)?.is_some() {
+    if turns.get(key)?.is_some() {
         return Ok(false);
     }
-    let conversations = tx.table(CONVERSATIONS)?;
     let Some(parent) = conversations.get(job.parent_id.get())? else {
         return Err(StorageError::corrupted(format!(
             "predictive Helper {} has missing Group {}",

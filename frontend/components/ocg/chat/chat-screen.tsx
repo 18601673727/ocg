@@ -222,6 +222,13 @@ function ChatAssistantMessage() {
 }
 
 export const ChatScreen: Component<ChatScreenProps> = (props) => {
+  const [threadTarget, setThreadTarget] = createSignal(props.searchTarget);
+  createEffect(
+    () => props.searchTarget,
+    (target) => {
+      setThreadTarget(target);
+    },
+  );
   const [selection, setSelection] = createSignal<ChatModelSelection | undefined>(
     (() => {
       if (props.session.llmProfile) {
@@ -278,7 +285,7 @@ export const ChatScreen: Component<ChatScreenProps> = (props) => {
           <div class="flex h-full min-h-0 w-full flex-col">
             <Thread
               conversationId={props.session.conversationId}
-              searchTarget={props.searchTarget}
+              searchTarget={threadTarget()}
               Assistant={ChatAssistantMessage}
               Composer={
                 props.session.archived || props.session.closed ? HistoryComposer : ChatComposerSlot
@@ -287,7 +294,10 @@ export const ChatScreen: Component<ChatScreenProps> = (props) => {
               onOpenConversation={props.onOpenConversation}
               afterMessages={
                 <>
-                  <ContextTranscript conversation={props.session.conversationId} />
+                  <ContextTranscript
+                    conversation={props.session.conversationId}
+                    onOpenTurn={(turn) => setThreadTarget({ turn, answer: false })}
+                  />
                   {selectedPlanPlanJobId().plan && (
                     <TaskStatus plan={selectedPlanPlanJobId().plan} />
                   )}

@@ -8,6 +8,7 @@ export class ApiError extends Error {
     readonly status: number,
     readonly retryable: boolean,
     readonly detail: string = "",
+    readonly provider?: { status?: number; reason?: Api.ModelListRejection },
   ) {
     super(detail ? `${detail} (${code}, ${status})` : `OCG request: ${code} (${status})`);
     this.name = "ApiError";
@@ -167,12 +168,16 @@ export function createTransport(options: ApiClientOptions) {
     if (!response.ok) {
       let code = "http_error";
       let detail = "";
+      let provider: ApiError["provider"];
       try {
         const decoded = ((await response.json()) as Api.ErrorResponse).error;
         code = decoded.code;
         detail = decoded.message;
+        if (decoded.status_code !== undefined || decoded.provider_reason !== undefined) {
+          provider = { status: decoded.status_code, reason: decoded.provider_reason };
+        }
       } catch {}
-      throw new ApiError(code, response.status, retryable(response.status, code), detail);
+      throw new ApiError(code, response.status, retryable(response.status, code), detail, provider);
     }
     let input: unknown;
     try {
