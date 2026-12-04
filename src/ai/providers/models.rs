@@ -40,8 +40,15 @@ impl ModelListRejection {
                     .or_else(|| value.get("type").and_then(Value::as_str))
             })
             .map(str::to_ascii_lowercase);
+        let expired = || {
+            let message = message.to_ascii_lowercase();
+            message.contains("expired")
+                && ["key", "token", "credential"]
+                    .iter()
+                    .any(|term| message.contains(term))
+        };
         match (status, code.as_deref()) {
-            (_, Some("insufficient_quota" | "quota_exceeded")) => Self::QuotaExceeded,
+            (402, _) | (_, Some("insufficient_quota" | "quota_exceeded")) => Self::QuotaExceeded,
             (
                 _,
                 Some(
@@ -49,24 +56,12 @@ impl ModelListRejection {
                     | "credential_expired",
                 ),
             ) => Self::CredentialExpired,
+            (401 | 403, _) if expired() => Self::CredentialExpired,
             (_, Some("invalid_api_key" | "invalid_token" | "authentication_error")) => {
                 Self::Unauthorized
             }
-            (401 | 403, _) => {
-                let message = message.to_ascii_lowercase();
-                if message.contains("expired")
-                    && ["key", "token", "credential"]
-                        .iter()
-                        .any(|term| message.contains(term))
-                {
-                    Self::CredentialExpired
-                } else if status == 401 {
-                    Self::Unauthorized
-                } else {
-                    Self::Forbidden
-                }
-            }
-            (402, _) => Self::QuotaExceeded,
+            (401, _) => Self::Unauthorized,
+            (403, _) => Self::Forbidden,
             (429, _) => Self::RateLimited,
             (500..=599, _) => Self::Unavailable,
             _ => Self::Other,

@@ -276,7 +276,7 @@ fn reserved_preflight_in(
     if tx
         .open_table(JOB_OBSERVATIONS)
         .map_err(StorageError::from)?
-        .range((id, 1, 0)..=(id, 2, u128::MAX))
+        .range((id, 1, 0, 0)..=(id, 2, 0, u128::MAX))
         .map_err(StorageError::from)?
         .next()
         .is_some()

@@ -40,11 +40,22 @@ static PROXY: OnceLock<Result<Option<Proxy>, String>> = OnceLock::new();
 
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(crate) fn valid_authorization_credential(credential: &str) -> bool {
+    // The Bearer prefix is already a valid field value. ntex also permits HTAB
+    // and opaque bytes above ASCII in the credential.
+    credential
+        .bytes()
+        .all(|byte| matches!(byte, b'\t' | 32..=126 | 128..=255))
+}
+
 pub(crate) fn authorization(credential: &str) -> Result<HeaderValue, HttpError> {
-    let mut value =
-        HeaderValue::try_from(format!("Bearer {credential}")).map_err(|_| HttpError {
-            message: "the resolved credential is not a valid HTTP header value".to_owned(),
-        })?;
+    let invalid = || HttpError {
+        message: "the resolved credential is not a valid HTTP header value".to_owned(),
+    };
+    if !valid_authorization_credential(credential) {
+        return Err(invalid());
+    }
+    let mut value = HeaderValue::try_from(format!("Bearer {credential}")).map_err(|_| invalid())?;
     value.set_sensitive(true);
     Ok(value)
 }

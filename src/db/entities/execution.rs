@@ -155,6 +155,7 @@ pub(crate) struct DevelopmentExecutionContext {
     pub attachments: Vec<AttachmentRecord>,
     pub context_selection: MutableContextSelection,
     pub baseline_unavailable: bool,
+    pub alternatives_scanned: bool,
     pub compaction_candidates: Vec<Self>,
     pub adopted_summary: Option<VerifiedNativeSummary>,
     pub covered_inputs: Vec<DevelopmentRetainedInput>,

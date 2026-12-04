@@ -398,6 +398,7 @@ fn check_records_after_compaction_refs(tx: &ReadTransaction) -> Result<(), Stora
     check_record_payloads(tx)?;
     check_native_invariants(tx)?;
     indexes::verify_job_indexes(tx)?;
+    super::observations::verify_compaction_observations(tx)?;
     check_execution_history(tx)
 }
 

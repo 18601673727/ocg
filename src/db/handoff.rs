@@ -77,6 +77,10 @@ impl PreparedDevelopmentHandoff {
         request: serde_json::Value,
         check: Option<entities::SummaryAdoptionCheck>,
     ) {
+        self.image_ids = context
+            .request_attachments()
+            .map(|attachment| attachment.id)
+            .collect();
         let previous = std::mem::replace(
             &mut self.candidate,
             entities::DevelopmentCandidate::Generative(context),
@@ -86,16 +90,33 @@ impl PreparedDevelopmentHandoff {
         self.compaction_adoption = check;
     }
 
+    pub(crate) fn check_fallback_context(
+        &self,
+        fresh: &entities::DevelopmentExecutionContext,
+    ) -> Result<(), DatabaseError> {
+        if let entities::DevelopmentCandidate::Generative(baseline) = &self.candidate
+            && baseline.allocation == fresh.allocation
+            && baseline.job == fresh.job
+            && baseline.configuration == fresh.configuration
+            && baseline.conversation == fresh.conversation
+            && baseline.project == fresh.project
+            && baseline.plan_step == fresh.plan_step
+            && baseline.compaction == fresh.compaction
+        {
+            return Ok(());
+        }
+        Err(DatabaseError::Rejected(entities::Violation::InvalidValue(
+            "handoff",
+            "execution snapshot changed",
+        )))
+    }
+
     pub(crate) fn loaded_credential(&self, reference: &str) -> Option<&str> {
         self.credentials
             .items
             .iter()
             .find(|item| item.reference == reference)
             .map(|item| item.secret.as_str())
-    }
-
-    pub(crate) fn fits_context_window(&self) -> bool {
-        self.fits_context_window
     }
 
     pub(crate) fn request(&self) -> &serde_json::Value {

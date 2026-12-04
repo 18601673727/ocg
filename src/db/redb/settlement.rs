@@ -1,32 +1,35 @@
 use super::{StorageError, TxRead};
 use crate::db::entities::{
     Actor, AppendedOutput, DependencyCondition, DependencyState, ExecutionEventKind,
-    FrozenConfiguration, FrozenExecutionConfig, JobId, JobSpec, MutableJobContent, MutableJobInput,
-    MutableJobPhase, Origin, OutcomeCause, OutcomeKind, OutcomeRecord, OutputKind, ProjectId,
-    RecordRef, Recurrence, RecurrenceHalt, RecurrencePhase, ToolCallRef, ToolDecision, ToolOutcome,
-    Violation,
+    FrozenConfiguration, FrozenExecutionConfig, JobId, JobSpec, MutableJobInput, MutableJobPhase,
+    Origin, OutcomeCause, OutcomeKind, OutcomeRecord, OutputKind, ProjectId, RecordRef, Recurrence,
+    RecurrenceHalt, RecurrencePhase, ToolCallRef, ToolDecision, ToolOutcome, Violation,
 };
 use crate::db::redb::batch::{
     Batch, BatchError, BatchFailure, BatchOutcome, Commit, Failure, run_batch_declinable,
     run_batch_with,
 };
 use crate::db::redb::codec::Code;
-use crate::db::redb::jobs::{
-    TurnMembership, decode_mutable_job, is_predictive_helper_in, mutable_priority,
-};
-use crate::db::redb::reads::execution_context::{
-    NativeSourceError, summary_child_job, summary_job_state,
-};
+use crate::db::redb::jobs::{TurnMembership, decode_mutable_job, mutable_priority};
+use crate::db::redb::observations::CompactionObservation;
+use crate::db::redb::reads::execution_context::NativeSourceError;
 use crate::db::redb::reservations::mutable_configuration_requirement;
 use crate::db::redb::rows::decode_output;
 use crate::db::redb::schema::{
-    CHILDREN, CONVERSATIONS, DEPENDENCY_WAITERS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, MUTABLE_READY,
+    CHILDREN, DEPENDENCY_WAITERS, JOB_OBSERVATIONS, JOB_OUTPUTS, JOBS, MUTABLE_READY,
     RECURRENCE_DUE, RECURRENCES, TURNS,
 };
 use crate::db::redb::{reads, state};
 use ::redb::{Database, ReadableTable};
 use std::ops::ControlFlow;
 use std::time::Duration;
+
+fn shadow_hourly_limit(policy: &crate::db::entities::PredictiveCompaction) -> u32 {
+    match policy.max_preparations_per_hour {
+        0 => 6,
+        limit => limit,
+    }
+}
 
 fn recurrence_delay(tx: &impl TxRead, now: i64) -> Result<Option<Duration>, StorageError> {
     let due = tx
@@ -199,49 +202,42 @@ impl Batch {
         let cutoff =
             now_micros.saturating_sub(crate::db::entities::PredictiveCompaction::HOUR_MICROS);
         let (summary_blocked, pred_blocked, shadow_count) = self.read_summary_source(|tx| {
-            let children = tx.table(CHILDREN)?;
-            let jobs = tx.table(JOBS)?;
-            let groups = tx.table(CONVERSATIONS)?;
-            let states = tx.table(JOB_RUNTIME)?;
-            let turns = tx.table(TURNS)?;
-            let mut summary_blocked = false;
-            let mut pred_blocked = false;
-            let mut shadow_count = 0u32;
-            for entry in
-                children.range((conversation.get(), 0)..=(conversation.get(), u128::MAX))?
-            {
-                let (entry_key, _) = entry?;
-                let (_, child_id) = entry_key.value();
-                let child = JobId::new(child_id);
-                let Some(child_job) = summary_child_job(&jobs, &groups, conversation, child)?
-                else {
-                    continue;
-                };
-                let outcome = summary_job_state(&states, child)?.outcome;
-                if child_job.summary_source.is_some() {
-                    if outcome.is_none()
-                        || (cooldown_micros > 0
-                            && now_micros.saturating_sub(child_job.created_at.as_unix_micros())
-                                < cooldown_micros)
-                    {
-                        summary_blocked = true;
-                    }
-                } else if is_predictive_helper_in(&children, &turns, &groups, &child_job)? {
-                    if child_job.created_at.as_unix_micros() > cutoff
-                        && matches!(&child_job.input.content, MutableJobContent::Decision { request, .. }
-                            if request.state["mode"].as_str() == Some("shadow"))
-                    {
-                        shadow_count = shadow_count.saturating_add(1);
-                    }
-                    if outcome.is_none()
-                        || (pred_interval_micros > 0
-                            && now_micros.saturating_sub(child_job.created_at.as_unix_micros())
-                                < pred_interval_micros)
-                    {
-                        pred_blocked = true;
-                    }
+            use CompactionObservation::{
+                PredictionActive, PredictionCreated, ShadowCreated, SummaryActive, SummaryCreated,
+            };
+
+            let index = tx.table(JOB_OBSERVATIONS)?;
+            let exists = |kind: CompactionObservation, after| -> Result<bool, StorageError> {
+                Ok(kind
+                    .jobs(&index, conversation.get(), after)?
+                    .next()
+                    .transpose()?
+                    .is_some())
+            };
+            let summary_blocked = exists(SummaryActive, None)?
+                || (cooldown_micros > 0
+                    && exists(
+                        SummaryCreated,
+                        Some(now_micros.saturating_sub(cooldown_micros)),
+                    )?);
+            let pred_blocked = exists(PredictionActive, None)?
+                || (pred_interval_micros > 0
+                    && exists(
+                        PredictionCreated,
+                        Some(now_micros.saturating_sub(pred_interval_micros)),
+                    )?);
+            let shadow_count = match &policy.predictive {
+                Some(pred)
+                    if !pred_blocked
+                        && pred.mode == crate::db::entities::PredictionMode::Shadow =>
+                {
+                    ShadowCreated
+                        .jobs(&index, conversation.get(), Some(cutoff))?
+                        .take(shadow_hourly_limit(pred) as usize)
+                        .try_fold(0u32, |count, id| id.map(|_| count + 1))?
                 }
-            }
+                Some(_) | None => 0,
+            };
             Ok((summary_blocked, pred_blocked, shadow_count))
         })?;
         let rule_triggered = !summary_blocked
@@ -269,14 +265,7 @@ impl Batch {
         {
             use crate::db::entities::PredictionMode;
             let may_schedule = match pred.mode {
-                PredictionMode::Shadow => {
-                    shadow_count
-                        < if pred.max_preparations_per_hour == 0 {
-                            6
-                        } else {
-                            pred.max_preparations_per_hour
-                        }
-                }
+                PredictionMode::Shadow => shadow_count < shadow_hourly_limit(pred),
                 PredictionMode::Prepare => {
                     !summary_blocked
                         && !rule_triggered
@@ -337,6 +326,7 @@ impl Batch {
                     false,
                     true,
                 )?;
+                batch.step(|tx| super::observations::index_compaction_activity(tx, &pred_job))?;
                 if pred.mode == PredictionMode::Shadow {
                     batch.step(|tx| super::observations::index_compaction_job(tx, pred_id))?;
                 }

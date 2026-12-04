@@ -1010,11 +1010,15 @@ pub(in crate::db::redb) fn foreground_context(
     let mut conversation = None;
     for _ in 0..4096 {
         let Some(id) = tip else {
-            break;
+            return Ok(None);
         };
         let job = mutable_job_in(tx, id)?
-            .filter(|job| conversation.is_none_or(|parent| job.parent_id == parent))
             .ok_or_else(|| StorageError::corrupted("context turn missing"))?;
+        if conversation.is_some_and(|parent| job.parent_id != parent)
+            || job.phase == MutableJobPhase::Unsubmitted
+        {
+            return Err(StorageError::corrupted("invalid context turn relationship"));
+        }
         conversation = Some(job.parent_id);
         if let Some(MutableFrozenConfiguration::Generative(configuration)) = job.frozen
             && matches!(job.input.content, MutableJobContent::Generative { .. })
@@ -1023,7 +1027,15 @@ pub(in crate::db::redb) fn foreground_context(
         }
         tip = job.previous;
     }
-    Ok(None)
+    if tip.is_none() {
+        Ok(None)
+    } else {
+        Err(StorageError {
+            kind: crate::db::redb::StorageErrorKind::Other,
+            os_error: None,
+            detail: "context ancestry exceeds the foreground lookup limit".to_owned(),
+        })
+    }
 }
 
 pub(crate) fn read_context_state(

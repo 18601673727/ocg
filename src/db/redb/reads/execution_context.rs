@@ -17,8 +17,8 @@ use crate::db::redb::rows::{
     decode_attachment, decode_output, decode_project, decode_tool_evidence, tool_call_ref,
 };
 use crate::db::redb::schema::{
-    ATTACHMENTS, CHILDREN, CONVERSATIONS, EXECUTORS, JOB_EVENTS, JOB_OUTPUTS, JOB_RUNTIME, JOBS,
-    MESSAGES, META, POOL_ALLOCATIONS, POOLS, PROJECTS, REQUEST_EVENTS, TOOL_CALLS,
+    ATTACHMENTS, EXECUTORS, JOB_EVENTS, JOB_OBSERVATIONS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, MESSAGES,
+    META, POOL_ALLOCATIONS, POOLS, PROJECTS, TOOL_CALLS,
 };
 use crate::db::redb::{StorageError, TxRead, allocations, jobs, state};
 use ::redb::{Database, ReadTransaction, ReadableTable};
@@ -216,32 +216,6 @@ pub(in crate::db::redb) fn summary_history_job(
     let job = NativeSourceError::decoded(job, jobs::decode_mutable_job(job.get(), row.value()))?;
     check_summary_history_job(&job, conversation)?;
     Ok(job)
-}
-
-pub(in crate::db::redb) fn summary_child_job(
-    jobs: &impl ReadableTable<u128, &'static [u8]>,
-    groups: &impl ReadableTable<u128, &'static [u8]>,
-    conversation: JobId,
-    child: JobId,
-) -> Result<Option<MutableJob>, NativeSourceError> {
-    if let Some(row) = jobs.get(child.get())? {
-        let job =
-            NativeSourceError::decoded(child, jobs::decode_mutable_job(child.get(), row.value()))?;
-        check_summary_history_job(&job, conversation)?;
-        return Ok(Some(job));
-    }
-    let group = groups.get(child.get())?.ok_or_else(|| {
-        StorageError::corrupted(format!(
-            "child index of {conversation} references missing {child}"
-        ))
-    })?;
-    if JobSpec::decode_at(child.get(), group.value())?.parent_id != Some(conversation) {
-        return Err(StorageError::corrupted(format!(
-            "child index of {conversation} disagrees with Group {child}"
-        ))
-        .into());
-    }
-    Ok(None)
 }
 
 pub(in crate::db::redb) fn superseded_summary_inputs(
@@ -740,14 +714,9 @@ pub(in crate::db::redb) fn summary_chunk_jobs(
         {
             let chunk = jobs::mutable_job_in(tx, prerequisite)?
                 .ok_or_else(|| StorageError::corrupted("summary chunk is missing"))?;
-            let group = read_conversation_row(tx, chunk.parent_id)?
+            read_conversation_row(tx, chunk.parent_id)?
                 .filter(|group| group.parent_id == Some(conversation) && group.is_chunk_group())
                 .ok_or_else(|| StorageError::corrupted("summary chunk belongs to another group"))?;
-            if chunk.parent_id != group.id {
-                return Err(StorageError::corrupted(
-                    "summary chunk group disagrees with its Job",
-                ));
-            }
             chunks.push(prerequisite);
         }
     }
@@ -927,7 +896,11 @@ fn development_candidate_in(
     };
     let (compaction, _, _) =
         effective_compaction_settings(rx, &conversation, Some(&configuration))?;
-    let baseline = current_context_selection(rx, &record.job)?;
+    let baseline = super::super::observations::previous_sent_context(
+        rx,
+        &record.job,
+        &mut super::super::observations::CompactionHistory::Bounded,
+    )?;
     let proposed = match record.job.context_selection {
         MutableContextSelection::FullHistory => baseline,
         selection @ MutableContextSelection::AdoptedSummary { .. } => selection,
@@ -975,6 +948,7 @@ fn development_candidate_in(
             attachments: sources.attachments,
             context_selection: selection,
             baseline_unavailable: false,
+            alternatives_scanned: false,
             compaction_candidates: Vec::new(),
             adopted_summary,
             covered_inputs: sources.covered_inputs,
@@ -999,38 +973,35 @@ fn development_candidate_in(
             Err(error) => return Err(error),
         }
     }
-    if alternatives || (comparing && baseline_context.is_err() && candidates.is_empty()) {
-        let children = rx.open_table(CHILDREN)?;
+    let alternatives_scanned = alternatives
+        || (record.job.previous.is_some() && baseline_context.is_err() && candidates.is_empty());
+    if alternatives_scanned {
+        use crate::db::redb::observations::CompactionObservation::SummaryCompleted;
+
+        let index = rx.open_table(JOB_OBSERVATIONS)?;
         let jobs = rx.open_table(JOBS)?;
-        let groups = rx.open_table(CONVERSATIONS)?;
-        let outcomes = rx.open_table(JOB_RUNTIME)?;
         let mut inspected = 0;
-        for entry in children
-            .range((conversation.id.get(), 0)..=(conversation.id.get(), u128::MAX))?
+        for id in SummaryCompleted
+            .jobs(&index, conversation.id.get(), None)?
             .rev()
         {
-            let id = JobId::new(entry?.0.value().1);
-            let Some(child) = summary_child_job(&jobs, &groups, conversation.id, id)
-                .map_err(NativeSourceError::into_storage)?
-            else {
-                continue;
-            };
-            let Some(source) = child.summary_source else {
-                continue;
-            };
+            let id = id?;
+            // SummaryCompleted is ordered by producer ID within this conversation.
+            if baseline_context.is_ok()
+                && matches!(baseline, MutableContextSelection::AdoptedSummary { producer, .. } if id <= producer)
+            {
+                break;
+            }
+            let child = summary_history_job(&jobs, id, conversation.id)
+                .map_err(NativeSourceError::into_storage)?;
+            let source = child.summary_source.ok_or_else(|| {
+                StorageError::corrupted("completed summary is missing its source")
+            })?;
             let selection = MutableContextSelection::AdoptedSummary {
                 producer: id,
                 source,
             };
-            if selection == baseline
-                || selection == proposed
-                || (baseline_context.is_ok()
-                    && matches!(baseline, MutableContextSelection::AdoptedSummary { producer, .. } if id < producer))
-                || !summary_job_state(&outcomes, id)
-                    .map_err(NativeSourceError::into_storage)?
-                    .outcome
-                    .is_some_and(|outcome| outcome.kind == OutcomeKind::Completed)
-            {
+            if selection == baseline || selection == proposed {
                 continue;
             }
             inspected += 1;
@@ -1055,38 +1026,9 @@ fn development_candidate_in(
             context
         }
     };
+    selected.alternatives_scanned = alternatives_scanned;
     selected.compaction_candidates = candidates;
     Ok(DevelopmentCandidate::Generative(selected))
-}
-
-fn current_context_selection(
-    rx: &ReadTransaction,
-    job: &MutableJob,
-) -> Result<MutableContextSelection, StorageError> {
-    let jobs = rx.open_table(JOBS)?;
-    let events = rx.open_table(REQUEST_EVENTS)?;
-    let mut previous = job.previous;
-    for _ in 0..4096 {
-        let Some(id) = previous else {
-            return Ok(MutableContextSelection::FullHistory);
-        };
-        let row = jobs
-            .get(id.get())?
-            .ok_or_else(|| StorageError::corrupted("conversation predecessor missing"))?;
-        let prior = jobs::decode_mutable_job(id.get(), row.value())?;
-        if prior.parent_id != job.parent_id {
-            return Err(StorageError::corrupted(
-                "predecessor belongs to another conversation",
-            ));
-        }
-        if super::super::observations::first_request_was_sent(&events, id)? {
-            return Ok(prior.context_selection);
-        }
-        previous = prior.previous;
-    }
-    Err(context_unavailable(
-        "conversation history exceeds context limit",
-    ))
 }
 
 struct GenerativeContextSources {

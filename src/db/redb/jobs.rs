@@ -448,10 +448,14 @@ pub(super) fn decode_mutable_job(
             "invalid Job provenance for child notice",
         ));
     }
-    if previous.is_some_and(|previous| previous >= id)
-        || retry
-            .as_ref()
-            .is_some_and(|retry| retry.original >= id || retry.original.get() == 0)
+    if previous.is_some_and(|previous| previous >= id) {
+        return Err(StorageError::corrupted(
+            "invalid mutable Job predecessor order",
+        ));
+    }
+    if retry
+        .as_ref()
+        .is_some_and(|retry| retry.original >= id || retry.original.get() == 0)
         || revision == 0
         || (phase != MutableJobPhase::Unsubmitted
             && matches!(
@@ -1979,6 +1983,18 @@ impl Batch {
             self.expire_child_progress(job)?;
         }
         self.record_job_state(previous.as_ref().map(|row| &row.state), state)?;
+        if let Some(previous) = &previous
+            && previous.state.outcome != state.outcome
+        {
+            self.step(|tx| {
+                super::observations::update_compaction_outcome(
+                    tx,
+                    job,
+                    previous.state.outcome.as_ref(),
+                    state.outcome.as_ref(),
+                )
+            })?;
+        }
         let mut row = previous.unwrap_or_else(|| JobRuntime::new(job));
         row.state = state.clone();
         self.step(|tx| state::write(tx, &row))

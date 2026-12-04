@@ -12,11 +12,11 @@ use crate::db::redb::codec::{
 };
 use crate::db::redb::execution::TAG_EXECUTION_EVENT;
 use crate::db::redb::schema::{
-    APPROVALS, CONVERSATIONS, DATABASE_FORMAT_KEY, FORMAT_VERSION, JOB_OUTPUTS, JOB_RUNTIME, JOBS,
-    MESSAGES, META, OPEN_APPROVALS, PENDING_CHILD_NOTICES, POOL_ALLOCATIONS, RECURRENCES,
-    REQUEST_EVENTS, SCHEMA_FINGERPRINT, SCHEMA_FINGERPRINT_KEY, SUBMISSIONS, TOOL_CALLS, TURNS,
-    check_migration_source_tables, check_required_tables, record_version_byte,
-    rewrite_record_headers, verify_identical_database, verify_record_headers,
+    APPROVALS, CONVERSATIONS, DATABASE_FORMAT_KEY, FORMAT_VERSION, JOB_OBSERVATIONS, JOB_OUTPUTS,
+    JOB_RUNTIME, JOBS, JobObservationKey, MESSAGES, META, OPEN_APPROVALS, PENDING_CHILD_NOTICES,
+    POOL_ALLOCATIONS, RECURRENCES, REQUEST_EVENTS, SCHEMA_FINGERPRINT, SCHEMA_FINGERPRINT_KEY,
+    SUBMISSIONS, TOOL_CALLS, TURNS, check_migration_source_tables, check_required_tables,
+    record_version_byte, rewrite_record_headers, verify_identical_database, verify_record_headers,
 };
 use crate::db::redb::{
     StorageError, TxRead, allocations, approvals, job_tree, jobs, observations, reads, rows,
@@ -77,6 +77,7 @@ fn source_layout(source: &ReadTransaction) -> Result<Versions, ReservedRefusal> 
         (Some(8), Some(b"ocg-native-format-8")) => 8,
         (Some(9), Some(b"ocg-native-format-9")) => 9,
         (Some(10), Some(b"ocg-native-format-10")) => 10,
+        (Some(11), Some(b"ocg-native-format-11")) => 11,
         (Some(FORMAT_VERSION), Some(SCHEMA_FINGERPRINT)) => {
             return Err(ReservedRefusal::new(
                 "already_migrated",
@@ -93,11 +94,7 @@ fn source_layout(source: &ReadTransaction) -> Result<Versions, ReservedRefusal> 
             ));
         }
     };
-    if from < 6 {
-        check_migration_source_tables(source)?;
-    } else {
-        check_required_tables(source)?;
-    }
+    check_migration_source_tables(source, from >= 6)?;
     Ok(Versions {
         from,
         to: record_version_byte(),
@@ -220,7 +217,8 @@ pub(in crate::db::redb) fn verify_tagged<K: Key + 'static>(
     definition: TableDefinition<'_, K, &'static [u8]>,
     tags: &[u8],
 ) -> Result<(), StorageError> {
-    if versions.changes_body(tags) {
+    // Pending membership is checked against the reconstructed Job and Allocation records below.
+    if tags == [TAG_JOB_RUNTIME] || versions.changes_body(tags) {
         return Ok(());
     }
     verify_transformed(source, result, definition, |_, bytes| {
@@ -1688,6 +1686,78 @@ fn migrate_outputs(
     Ok(())
 }
 
+const LEGACY_JOB_OBSERVATIONS: TableDefinition<(u128, u8, u128), (u32, u32)> =
+    TableDefinition::new("job_observation");
+
+fn promoted_observation_key(
+    versions: Versions,
+    (owner, kind, id): (u128, u8, u128),
+) -> Result<JobObservationKey, StorageError> {
+    if !(1..=if versions.crosses(11) { 2 } else { 7 }).contains(&kind) {
+        return Err(StorageError::corrupted(
+            "unexpected Job observation kind in the migration source",
+        ));
+    }
+    Ok((owner, kind, 0, id))
+}
+
+fn migrate_job_observations(
+    versions: Versions,
+    source: &ReadTransaction,
+    tx: &WriteTransaction,
+) -> Result<(), StorageError> {
+    // The source read transaction retains the old table while the copy is rewritten.
+    let old = source.open_table(LEGACY_JOB_OBSERVATIONS)?;
+    tx.delete_table(LEGACY_JOB_OBSERVATIONS)?;
+    {
+        let mut index = tx.open_table(JOB_OBSERVATIONS)?;
+        for entry in old.iter()? {
+            let (key, value) = entry?;
+            index.insert(
+                promoted_observation_key(versions, key.value())?,
+                value.value(),
+            )?;
+        }
+    }
+    let mut history = observations::CompactionHistory::Cached(BTreeMap::new());
+    for entry in source.open_table(JOBS)?.iter()? {
+        let id = JobId::new(entry?.0.value());
+        let job = jobs::mutable_job_in(tx, id)?
+            .ok_or_else(|| StorageError::corrupted("migration lost a Job"))?;
+        if versions.crosses(11) {
+            observations::index_compaction_keys(tx, &job, &mut history)?;
+        }
+        observations::index_compaction_activity(tx, &job)?;
+    }
+    Ok(())
+}
+
+pub(in crate::db::redb) fn verify_job_observations(
+    versions: Versions,
+    source: &ReadTransaction,
+    result: &ReadTransaction,
+) -> Result<(), StorageError> {
+    let old = source.open_table(LEGACY_JOB_OBSERVATIONS)?;
+    let index = result.open_table(JOB_OBSERVATIONS)?;
+    for entry in old.iter()? {
+        let (key, value) = entry?;
+        let key = promoted_observation_key(versions, key.value())?;
+        if matches!(key.1, 1 | 2) {
+            super::super::observations::verify_request_observation(result, key, value.value())?;
+        }
+        if index
+            .get(key)?
+            .is_none_or(|row| row.value() != value.value())
+        {
+            return Err(StorageError::corrupted(
+                "migration changed an existing Job observation",
+            ));
+        }
+    }
+    // Full record verification also checks the derived compaction observations.
+    Ok(())
+}
+
 fn migrate_chain(
     database: &Database,
     directory: &Path,
@@ -1733,8 +1803,12 @@ fn migrate_chain(
     } else {
         None
     };
-    migrate_turn_bases(versions, &source, &tx, evidence.as_ref())?;
-    promote_runtimes(versions, &source, &tx)?;
+    if versions.changes_body(&[TAG_JOB]) {
+        migrate_turn_bases(versions, &source, &tx, evidence.as_ref())?;
+    }
+    if versions.changes_body(&[TAG_JOB_RUNTIME]) {
+        promote_runtimes(versions, &source, &tx)?;
+    }
     let changes = if versions.crosses(9) {
         migrate_membership(&source, &tx)?
     } else {
@@ -1767,15 +1841,7 @@ fn migrate_chain(
     } else {
         LegacyPrerequisites::default()
     };
-    for entry in source
-        .open_table(JOBS)
-        .map_err(StorageError::from)?
-        .iter()
-        .map_err(StorageError::from)?
-    {
-        let (key, _) = entry.map_err(StorageError::from)?;
-        observations::index_compaction_job(&tx, JobId::new(key.value()))?;
-    }
+    migrate_job_observations(versions, &source, &tx)?;
     tx.commit().map_err(StorageError::from)?;
 
     super::verify_reserved_residual(database)?;
@@ -1790,35 +1856,38 @@ fn migrate_chain(
     }
     let mut authors = BTreeMap::from([("user", 0u64), ("auto", 0), ("agent", 0)]);
     let mut classes = BTreeMap::new();
-    verify_transformed(&source, &result, JOBS, |key, bytes| {
-        let migrated = migrate_job_base(versions, key, bytes, &result, evidence.as_ref(), &source)?;
-        let mut row = migrated.row;
-        if let Some((author, class)) = migrated.author {
-            let name = match author {
-                Actor::User => "user",
-                Actor::Agent { .. } => "agent",
-                Actor::Auto => "auto",
-                Actor::Loop => return Err(StorageError::corrupted("invalid Job author")),
-            };
-            *authors.entry(name).or_default() += 1;
-            *classes.entry(class).or_insert(0u64) += 1;
-        }
-        if let Some(results) = child_turns.reports.get(&key) {
-            let mut job = jobs::decode_mutable_job(key, &row)?;
-            job.child_results = results.clone();
-            row = jobs::encode_mutable_job(&job);
-        } else if let Some(&call) = child_turns.notices.get(&key) {
-            let mut job = jobs::decode_mutable_job(key, &row)?;
-            job.child_notice = Some(call);
-            row = jobs::encode_mutable_job(&job);
-        }
-        if let Some(context) = prerequisites.recovered.get(&JobId::new(key)) {
-            let mut job = jobs::decode_mutable_job(key, &row)?;
-            job.prerequisite_context = Some(context.clone());
-            row = jobs::encode_mutable_job(&job);
-        }
-        Ok(row)
-    })?;
+    if versions.changes_body(&[TAG_JOB]) {
+        verify_transformed(&source, &result, JOBS, |key, bytes| {
+            let migrated =
+                migrate_job_base(versions, key, bytes, &result, evidence.as_ref(), &source)?;
+            let mut row = migrated.row;
+            if let Some((author, class)) = migrated.author {
+                let name = match author {
+                    Actor::User => "user",
+                    Actor::Agent { .. } => "agent",
+                    Actor::Auto => "auto",
+                    Actor::Loop => return Err(StorageError::corrupted("invalid Job author")),
+                };
+                *authors.entry(name).or_default() += 1;
+                *classes.entry(class).or_insert(0u64) += 1;
+            }
+            if let Some(results) = child_turns.reports.get(&key) {
+                let mut job = jobs::decode_mutable_job(key, &row)?;
+                job.child_results = results.clone();
+                row = jobs::encode_mutable_job(&job);
+            } else if let Some(&call) = child_turns.notices.get(&key) {
+                let mut job = jobs::decode_mutable_job(key, &row)?;
+                job.child_notice = Some(call);
+                row = jobs::encode_mutable_job(&job);
+            }
+            if let Some(context) = prerequisites.recovered.get(&JobId::new(key)) {
+                let mut job = jobs::decode_mutable_job(key, &row)?;
+                job.prerequisite_context = Some(context.clone());
+                row = jobs::encode_mutable_job(&job);
+            }
+            Ok(row)
+        })?;
+    }
     let members = execution_membership(&result)?;
     verify_transformed(&source, &result, JOB_RUNTIME, |key, bytes| {
         let prior = migrate_runtime(versions, key, bytes)?;

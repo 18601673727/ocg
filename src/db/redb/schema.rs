@@ -6,9 +6,9 @@ use std::collections::BTreeSet;
 pub(crate) const DATABASE_FILE_NAME: &str = "ocg.redb";
 pub(crate) const CREDENTIAL_KEY_FILE_NAME: &str = "ocg.key";
 pub(super) const DATABASE_FORMAT_KEY: &str = "database_format";
-pub(super) const FORMAT_VERSION: u64 = 11; // Shared by database metadata and record headers.
+pub(super) const FORMAT_VERSION: u64 = 12; // Shared by database metadata and record headers.
 pub(super) const SCHEMA_FINGERPRINT_KEY: &str = "schema_fingerprint";
-pub(super) const SCHEMA_FINGERPRINT: &[u8] = b"ocg-native-format-11";
+pub(super) const SCHEMA_FINGERPRINT: &[u8] = b"ocg-native-format-12";
 
 pub(super) const fn record_version_byte() -> u8 {
     const { assert!(FORMAT_VERSION <= u8::MAX as u64) };
@@ -24,6 +24,7 @@ pub(crate) type ToolStatValue = (u64, u64, u64, u64, u64, u64);
 pub(crate) type UsageTotalKey = (i64, u128, u128, [u8; 32]);
 pub(crate) type UsageTotalValue = (u64, u64, u64, u64, u64, u64, u64);
 pub(super) type RequestTimelineKey = (i64, u128, u32, u32);
+pub(super) type JobObservationKey = (u128, u8, i64, u128);
 
 // A single inventory defines, creates and verifies the tables.
 // Startup verifies the layout. Writes maintain indexes alongside their source rows.
@@ -46,10 +47,13 @@ macro_rules! tables {
         }
 
         #[cfg(unix)]
-        pub(super) fn check_migration_source_tables(tx: &ReadTransaction) -> Result<(), StorageError> {
+        pub(super) fn check_migration_source_tables(
+            tx: &ReadTransaction,
+            has_pending_child_notices: bool,
+        ) -> Result<(), StorageError> {
             use ::redb::TableHandle;
             let expected: Vec<_> = [$($($table,)*)*].into_iter()
-                .filter(|name| *name != PENDING_CHILD_NOTICES.name())
+                .filter(|name| has_pending_child_notices || *name != PENDING_CHILD_NOTICES.name())
                 .collect();
             check_layout(tx, &expected)
         }
@@ -95,7 +99,7 @@ macro_rules! tables {
                     }
                 };
                 (JOB_OBSERVATIONS) => {
-                    super::observations::verify_compaction_observation_index(source, result)?;
+                    recovery::migration::verify_job_observations(versions, source, result)?;
                 };
                 ($definition:ident, $tags:expr) => {
                     recovery::migration::verify_tagged(versions, source, result, $definition, $tags)?
@@ -204,7 +208,7 @@ tables! {
         OPEN_APPROVALS: (u128, u128, u32, u32) => u8 = "open_approval";
 
         // Observation projections and content ownership.
-        JOB_OBSERVATIONS: (u128, u8, u128) => (u32, u32) = "job_observation";
+        JOB_OBSERVATIONS: JobObservationKey => (u32, u32) = "job_observation";
         TOOL_STATS: &str => ToolStatValue = "tool_stat";
         USAGE_TOTALS: UsageTotalKey => UsageTotalValue = "usage_total";
         USAGE_MODEL: (u128, [u8; 32]) => u128 = "usage_model";

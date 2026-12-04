@@ -1,5 +1,5 @@
 import { RefreshCw, Trash2 } from "@lucide/solid";
-import { createEffect, createMemo, createSignal } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -90,6 +90,10 @@ function ImportContent(props: {
   const [rotationSecret, setRotationSecret] = createSignal("");
   const [rotationError, setRotationError] = createSignal<unknown>();
   const [rotating, setRotating] = createSignal(false);
+  let activeRotation: symbol | undefined;
+  onCleanup(() => {
+    activeRotation = undefined;
+  });
   let verifiedConnection: { source: string; credentialRef: string } | undefined;
   const [result, setResult] = createSignal<string | null>(null);
   const endpoint = createMemo(() =>
@@ -204,6 +208,8 @@ function ImportContent(props: {
   }
 
   function closeRotation() {
+    activeRotation = undefined;
+    setRotating(false);
     setRotationSecret("");
     setRotationError(undefined);
     setRotatingSourceId(undefined);
@@ -220,6 +226,9 @@ function ImportContent(props: {
     const source = rotatingSource();
     const credential = rotationSecret().trim();
     if (!source || !credential || rotating()) return;
+    const attempt = Symbol();
+    activeRotation = attempt;
+    const current = () => activeRotation === attempt && rotatingSource()?.id === source.id;
     setRotating(true);
     setRotationError(undefined);
     try {
@@ -228,17 +237,23 @@ function ImportContent(props: {
         source.credential_ref,
         credential,
       );
-      verifiedConnection = { source: source.id, credentialRef: saved.credential_ref };
-      showModels(saved.models);
-      setSelected(new Set<string>());
-      setError(undefined);
-      setLoading(false);
-      setResult(i18n.t("settings.llm.credentialUpdated", { count: saved.updated }));
+      if (!current()) return;
+      if (sourceId() === source.id) {
+        verifiedConnection = { source: source.id, credentialRef: saved.credential_ref };
+        showModels(saved.models);
+        setSelected(new Set<string>());
+        setError(undefined);
+        setLoading(false);
+        setResult(i18n.t("settings.llm.credentialUpdated", { count: saved.updated }));
+      }
       closeRotation();
     } catch (reason) {
-      setRotationError(reason);
+      if (current()) setRotationError(reason);
     } finally {
-      setRotating(false);
+      if (current()) {
+        activeRotation = undefined;
+        setRotating(false);
+      }
     }
   }
 
@@ -623,7 +638,10 @@ function ImportContent(props: {
           size="xs"
           class="h-auto self-start px-0"
           disabled={saving() || loading()}
-          onClick={() => setRotatingSourceId(provider()?.id)}
+          onClick={() => {
+            closeRotation();
+            setRotatingSourceId(provider()?.id);
+          }}
         >
           {i18n.t("settings.llm.rotateCredential")}
         </Button>

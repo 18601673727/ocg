@@ -1063,7 +1063,7 @@ pub(in crate::db::redb) fn unstarted_settlement_in(
     }
     if rx
         .table(JOB_OBSERVATIONS)?
-        .range((id, 1, 0)..=(id, 2, u128::MAX))?
+        .range((id, 1, 0, 0)..=(id, 2, 0, u128::MAX))?
         .next()
         .transpose()?
         .is_some()

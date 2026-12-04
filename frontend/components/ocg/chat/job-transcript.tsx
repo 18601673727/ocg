@@ -16,6 +16,7 @@ import { type I18nKey, type TranslateFn, useI18n } from "../i18n";
 import { MarkdownBody } from "../markdown/markdown-body";
 import type { ApiClient } from "../runtime/api-client";
 import { providerRejectionText } from "../runtime/provider-rejection";
+import { ImageGallery } from "./image-attachments";
 import type { TranscriptTurn } from "./job-transcript-model";
 import { ToolActivityLabel } from "./tool-activity-label";
 import { formatToolJson, jobPlanTitles } from "./tool-activity-summary";
@@ -43,6 +44,15 @@ function TurnRow(props: {
     const rejection = props.turn.rejection;
     return rejection ? providerRejectionText(i18n.t, rejection) : props.turn.detail;
   });
+  const images = createMemo(() =>
+    props.turn.attachments?.map((id) => ({
+      id,
+      url:
+        props.attachmentContentUrl?.(id) ?? `/api/v1/attachments/${encodeURIComponent(id)}/content`,
+      name: id,
+      media_type: "image/*",
+    })),
+  );
   const note = createMemo(() => (isUser() ? undefined : STATUS_NOTE[props.turn.status]));
   const reasoning = createMemo(() =>
     !isUser() && props.turn.reasoning ? (
@@ -120,56 +130,37 @@ function TurnRow(props: {
                   </span>
                 </button>
               </div>
-              <div
-                class={cn(
-                  "text-base leading-7 text-foreground/90",
-                  isUser() && "rounded-md border border-border bg-muted/30 px-3 py-2",
-                  props.turn.status === "failed" && TEXT_TONE.red,
-                  props.turn.status === "cancelled" && "text-muted-foreground italic",
-                )}
-              >
-                {props.turn.attachments && props.turn.attachments.length > 0 ? (
-                  <div class="mb-3 flex flex-wrap gap-2">
-                    {props.turn.attachments.map((id) => {
-                      const url = props.attachmentContentUrl
-                        ? props.attachmentContentUrl(id)
-                        : `/api/v1/attachments/${encodeURIComponent(id)}/content`;
-                      return (
-                        <a
-                          href={url}
-                          target="_blank"
-                          rel="noreferrer"
-                          class="group relative block overflow-hidden rounded-md border border-border bg-background transition-shadow hover:shadow-md"
-                        >
-                          <img
-                            src={url}
-                            alt={id}
-                            class="max-h-48 max-w-xs rounded object-contain"
-                            loading="lazy"
-                          />
-                          <span class="absolute bottom-1 right-1 rounded bg-background/80 px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
-                            {id}
-                          </span>
-                        </a>
-                      );
-                    })}
-                  </div>
-                ) : null}
-                {reasoning()}
-                {props.turn.content && (
-                  <MarkdownBody content={props.turn.content} class="break-words" />
-                )}
-                {failure() ? (
-                  <DismissibleNotice
-                    message={failure()!}
-                    class="mt-2 whitespace-pre-wrap break-words text-xs"
+              <div class={cn(isUser() && "flex min-w-0 flex-col items-end gap-2")}>
+                <ImageGallery images={images()} strip={isUser()} />
+                {(!isUser() || props.turn.content || failure() || note()) && (
+                  <div
+                    class={cn(
+                      "text-base leading-7 text-foreground/90",
+                      isUser() &&
+                        "max-w-full rounded-md border border-border bg-muted/30 px-3 py-2",
+                      props.turn.status === "failed" && TEXT_TONE.red,
+                      props.turn.status === "cancelled" && "text-muted-foreground italic",
+                    )}
                   >
-                    {failure()}
-                  </DismissibleNotice>
-                ) : null}
-                {note() ? (
-                  <span class="mt-1 block text-xs text-muted-foreground">{i18n.t(note()!)}</span>
-                ) : null}
+                    {reasoning()}
+                    {props.turn.content && (
+                      <MarkdownBody content={props.turn.content} class="break-words" />
+                    )}
+                    {failure() ? (
+                      <DismissibleNotice
+                        message={failure()!}
+                        class="mt-2 whitespace-pre-wrap break-words text-xs"
+                      >
+                        {failure()}
+                      </DismissibleNotice>
+                    ) : null}
+                    {note() ? (
+                      <span class="mt-1 block text-xs text-muted-foreground">
+                        {i18n.t(note()!)}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
               </div>
               {toolCalls()}
             </div>

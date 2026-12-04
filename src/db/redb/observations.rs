@@ -10,15 +10,16 @@ use crate::db::entities::{
     TokenAnnotation,
 };
 use crate::db::entities::{
-    AvailabilityStatId, ContentDigest, JobId, JobOutputRecord, LlmTarget, Measurements, MetricsId,
-    MutableContextSelection, MutableJob, MutableJobContent, OutputKind, ProviderResponse,
-    ProviderResponsesPage, RequestNumber, SummaryRejection, Timestamp,
+    AvailabilityStatId, ContentDigest, JobId, JobOutputRecord, JobQueuePriority, LlmTarget,
+    Measurements, MetricsId, MutableContextSelection, MutableJob, MutableJobContent, OutcomeKind,
+    OutcomeRecord, OutputKind, ProviderResponse, ProviderResponsesPage, RequestNumber,
+    SummaryRejection, Timestamp,
 };
 use crate::db::redb::reads::read;
 use crate::db::redb::rows::ConfigRow;
 use crate::db::redb::schema::{
-    CONFIGS, CONVERSATIONS, JOB_OBSERVATIONS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, MAX_PAGE, MESSAGES,
-    REQUEST_EVENTS, REQUEST_TIMELINE, RequestTimelineKey, SUBMISSIONS,
+    CONFIGS, CONVERSATIONS, JOB_OBSERVATIONS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, JobObservationKey,
+    MAX_PAGE, MESSAGES, REQUEST_EVENTS, REQUEST_TIMELINE, RequestTimelineKey, SUBMISSIONS,
 };
 use ::redb::{Database, ReadTransaction, ReadableTable};
 use serde_json::Value;
@@ -245,8 +246,8 @@ fn read_job_observations<T>(
     let mut records = Vec::new();
     for entry in index
         .range((
-            Bound::Excluded((job.get(), kind, after)),
-            Bound::Included((job.get(), kind, u128::MAX)),
+            Bound::Excluded((job.get(), kind, 0, after)),
+            Bound::Included((job.get(), kind, 0, u128::MAX)),
         ))?
         .take(limit.min(MAX_PAGE))
     {
@@ -732,11 +733,48 @@ pub(super) enum CompactionObservation {
     Rejection = 5,
     Shadow = 6,
     Prediction = 7,
+    SummaryCreated = 8,
+    SummaryActive = 9,
+    SummaryCompleted = 10,
+    SummarySource = 11,
+    PredictionCreated = 12,
+    PredictionActive = 13,
+    ShadowCreated = 14,
+    PreparationProducer = 15,
+    PreparationActive = 16,
+    PreparationSettled = 17,
 }
 
 impl CompactionObservation {
-    pub(super) fn key(self, owner: JobId, job: JobId) -> (u128, u8, u128) {
-        (owner.get(), self as u8, job.get())
+    pub(super) fn key(self, owner: JobId, job: JobId) -> JobObservationKey {
+        self.timed_key(owner.get(), 0, job)
+    }
+
+    fn timed_key(self, owner: u128, at: i64, job: JobId) -> JobObservationKey {
+        (owner, self as u8, at, job.get())
+    }
+
+    pub(super) fn jobs<'a>(
+        self,
+        index: &'a impl ReadableTable<JobObservationKey, (u32, u32)>,
+        owner: u128,
+        after: Option<i64>,
+    ) -> Result<impl DoubleEndedIterator<Item = Result<JobId, StorageError>> + 'a, StorageError>
+    {
+        let start = match after {
+            Some(at) => Bound::Excluded((owner, self as u8, at, u128::MAX)),
+            None => Bound::Included((owner, self as u8, i64::MIN, 0)),
+        };
+        Ok(index
+            .range((
+                start,
+                Bound::Included((owner, self as u8, i64::MAX, u128::MAX)),
+            ))?
+            .map(|row| Ok(JobId::new(row?.0.value().3))))
+    }
+
+    pub(super) fn source_owner(source: ContentDigest) -> u128 {
+        u128::from_be_bytes(std::array::from_fn(|index| source.as_bytes()[index]))
     }
 
     pub(super) fn latest(
@@ -744,12 +782,9 @@ impl CompactionObservation {
         tx: &impl TxRead,
         owner: JobId,
     ) -> Result<Option<JobId>, StorageError> {
-        Ok(tx
-            .table(JOB_OBSERVATIONS)?
-            .range((owner.get(), self as u8, 0)..=(owner.get(), self as u8, u128::MAX))?
+        self.jobs(&tx.table(JOB_OBSERVATIONS)?, owner.get(), None)?
             .next_back()
-            .transpose()?
-            .map(|(key, _)| JobId::new(key.value().2)))
+            .transpose()
     }
 }
 
@@ -774,10 +809,79 @@ pub(super) fn summary_rejection(
         .transpose()
 }
 
+const MAX_CONTEXT_PREDECESSORS: usize = 4096;
+
+pub(super) enum CompactionHistory {
+    Bounded,
+    // Full verification and migration share the computed ancestry across Jobs.
+    Cached(std::collections::BTreeMap<JobId, (JobId, MutableContextSelection)>),
+}
+
+pub(super) fn previous_sent_context(
+    tx: &impl TxRead,
+    job: &MutableJob,
+    history: &mut CompactionHistory,
+) -> Result<MutableContextSelection, StorageError> {
+    let events = tx.table(REQUEST_EVENTS)?;
+    let rows = tx.table(JOBS)?;
+    let mut current = job.id;
+    let mut previous = job.previous;
+    let mut hops = 0;
+    let mut path = Vec::new();
+    let selection = loop {
+        let Some(id) = previous else {
+            break MutableContextSelection::FullHistory;
+        };
+        let invalid = || StorageError::corrupted("invalid compaction predecessor");
+        if id >= current {
+            return Err(invalid());
+        }
+        match history {
+            CompactionHistory::Bounded if hops == MAX_CONTEXT_PREDECESSORS => {
+                return Err(StorageError {
+                    kind: super::StorageErrorKind::Other,
+                    os_error: None,
+                    detail: "conversation history exceeds context limit".to_owned(),
+                });
+            }
+            CompactionHistory::Cached(cache) => {
+                if let Some(&(parent, selection)) = cache.get(&id) {
+                    if parent != job.parent_id {
+                        return Err(invalid());
+                    }
+                    break selection;
+                }
+                path.push(id);
+            }
+            CompactionHistory::Bounded => {}
+        }
+        let row = rows.get(id.get())?.ok_or_else(invalid)?;
+        let prior = jobs::decode_mutable_job(id.get(), row.value())?;
+        if prior.parent_id != job.parent_id
+            || prior.phase == crate::db::entities::MutableJobPhase::Unsubmitted
+        {
+            return Err(invalid());
+        }
+        if matches!(prior.input.content, MutableJobContent::Generative { .. })
+            && first_request_was_sent(&events, id)?
+        {
+            break prior.context_selection;
+        }
+        hops += 1;
+        current = id;
+        previous = prior.previous;
+    };
+    if let CompactionHistory::Cached(cache) = history {
+        cache.extend(path.into_iter().map(|id| (id, (job.parent_id, selection))));
+    }
+    Ok(selection)
+}
+
 fn compaction_observation_keys(
     tx: &impl TxRead,
     job: &MutableJob,
-) -> Result<Vec<(u128, u8, u128)>, StorageError> {
+    history: &mut CompactionHistory,
+) -> Result<Vec<JobObservationKey>, StorageError> {
     use crate::db::entities::{DecisionQuestion, JobQueuePriority};
     use CompactionObservation::{Adoption, Prediction, Rejection, Shadow, Transition};
 
@@ -799,32 +903,11 @@ fn compaction_observation_keys(
                 keys.push(Rejection.key(rejection.producer, job.id));
             }
             if let MutableContextSelection::AdoptedSummary { producer, .. } = job.context_selection
+                && first_request_was_sent(&tx.table(REQUEST_EVENTS)?, job.id)?
+                && previous_sent_context(tx, job, history)? != job.context_selection
             {
-                let events = tx.table(REQUEST_EVENTS)?;
-                if first_request_was_sent(&events, job.id)? {
-                    let mut current = job.id;
-                    let mut previous = job.previous;
-                    let mut before = MutableContextSelection::FullHistory;
-                    while let Some(id) = previous {
-                        let earlier = jobs::mutable_job_in(tx, id)?
-                            .filter(|earlier| earlier.parent_id == job.parent_id && id < current)
-                            .ok_or_else(|| {
-                                StorageError::corrupted("compaction turn has no predecessor")
-                            })?;
-                        if matches!(earlier.input.content, MutableJobContent::Generative { .. })
-                            && first_request_was_sent(&events, id)?
-                        {
-                            before = earlier.context_selection;
-                            break;
-                        }
-                        current = id;
-                        previous = earlier.previous;
-                    }
-                    if before != job.context_selection {
-                        keys.push(Transition.key(job.parent_id, job.id));
-                        keys.push(Adoption.key(producer, job.id));
-                    }
-                }
+                keys.push(Transition.key(job.parent_id, job.id));
+                keys.push(Adoption.key(producer, job.id));
             }
         }
         MutableJobContent::Decision { request, .. }
@@ -860,53 +943,246 @@ pub(super) fn index_compaction_job(
     id: JobId,
 ) -> Result<(), StorageError> {
     if let Some(job) = jobs::mutable_job_in(tx, id)? {
-        let keys = compaction_observation_keys(tx, &job)?;
-        if !keys.is_empty() {
-            let mut index = tx.open_table(JOB_OBSERVATIONS)?;
-            for key in keys {
-                index.insert(key, (0, 0))?;
-            }
+        index_compaction_keys(tx, &job, &mut CompactionHistory::Bounded)?;
+    }
+    Ok(())
+}
+
+pub(super) fn index_compaction_keys(
+    tx: &::redb::WriteTransaction,
+    job: &MutableJob,
+    history: &mut CompactionHistory,
+) -> Result<(), StorageError> {
+    let keys = compaction_observation_keys(tx, job, history)?;
+    if !keys.is_empty() {
+        let mut index = tx.open_table(JOB_OBSERVATIONS)?;
+        for key in keys {
+            index.insert(key, (0, 0))?;
         }
     }
     Ok(())
 }
 
-pub(super) fn verify_compaction_observation_index(
-    source: &ReadTransaction,
-    result: &ReadTransaction,
+pub(super) fn verify_request_observation(
+    tx: &ReadTransaction,
+    (job, kind, time, event_id): JobObservationKey,
+    (request, seq): (u32, u32),
 ) -> Result<(), StorageError> {
-    use ::redb::ReadableTableMetadata;
+    let events = tx.open_table(REQUEST_EVENTS)?;
+    let number = RequestNumber::new(request)
+        .ok_or_else(|| StorageError::corrupted("invalid observation request number"))?;
+    if time == 0
+        && let Some(event) = event_at_key(&events, JobId::new(job), number, seq)?
+        && event.id.get() == event_id
+        && observation_kind(&events, &event)? == Some(kind)
+    {
+        return Ok(());
+    }
+    Err(StorageError::corrupted(
+        "Job observation refers to an incorrect request event",
+    ))
+}
 
-    let old = source.open_table(JOB_OBSERVATIONS)?;
-    let index = result.open_table(JOB_OBSERVATIONS)?;
-    for entry in old.iter()? {
+pub(super) fn verify_compaction_observations(tx: &ReadTransaction) -> Result<(), StorageError> {
+    let index = tx.open_table(JOB_OBSERVATIONS)?;
+    let mut history = CompactionHistory::Cached(std::collections::BTreeMap::new());
+    let mut expected_keys = |job: &MutableJob| -> Result<Vec<JobObservationKey>, StorageError> {
+        let mut keys = compaction_observation_keys(tx, job, &mut history)?;
+        keys.extend(compaction_activity_keys(tx, job)?);
+        Ok(keys)
+    };
+    for entry in tx.open_table(JOBS)?.iter()? {
+        let (key, bytes) = entry?;
+        let job = jobs::decode_mutable_job(key.value(), bytes.value())?;
+        for key in expected_keys(&job)? {
+            if index.get(key)?.is_none_or(|row| row.value() != (0, 0)) {
+                return Err(StorageError::corrupted(
+                    "missing or incorrect compaction observation",
+                ));
+            }
+        }
+    }
+    for entry in index.iter()? {
         let (key, value) = entry?;
-        if index
-            .get(key.value())?
-            .is_none_or(|row| row.value() != value.value())
-        {
-            return Err(StorageError::corrupted(
-                "migration changed an existing Job observation",
+        let key = key.value();
+        match key.1 {
+            1 | 2 => continue,
+            kind if kind == CompactionObservation::PreparationActive as u8
+                || kind == CompactionObservation::PreparationSettled as u8 =>
+            {
+                let mut found = false;
+                for producer in
+                    CompactionObservation::PreparationProducer.jobs(&index, key.3, None)?
+                {
+                    if let Some(job) = jobs::mutable_job_in(tx, producer?)?
+                        && expected_keys(&job)?.contains(&key)
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    continue;
+                }
+            }
+            _ => {
+                if let Some(job) = jobs::mutable_job_in(tx, JobId::new(key.3))?
+                    && expected_keys(&job)?.contains(&key)
+                {
+                    continue;
+                }
+            }
+        }
+        return Err(StorageError::corrupted(format!(
+            "unexpected compaction observation (kind {}, value {:?})",
+            key.1,
+            value.value()
+        )));
+    }
+    Ok(())
+}
+
+fn preparation_activity_key(
+    conversation: JobId,
+    part: JobId,
+    outcome: Option<&OutcomeRecord>,
+) -> JobObservationKey {
+    use CompactionObservation::{PreparationActive, PreparationSettled};
+    match outcome {
+        Some(outcome) => {
+            PreparationSettled.timed_key(conversation.get(), outcome.at.as_unix_micros(), part)
+        }
+        None => PreparationActive.key(conversation, part),
+    }
+}
+
+fn compaction_status_keys(
+    job: &MutableJob,
+    predictive: bool,
+    preparation: Option<JobId>,
+    outcome: Option<&OutcomeRecord>,
+) -> Vec<JobObservationKey> {
+    use CompactionObservation::{PredictionActive, SummaryActive, SummaryCompleted, SummarySource};
+    let mut keys = Vec::new();
+    if let Some(source) = job.summary_source {
+        let index = match outcome.map(|outcome| outcome.kind) {
+            None => Some(SummaryActive),
+            Some(OutcomeKind::Completed) => Some(SummaryCompleted),
+            Some(OutcomeKind::Failed | OutcomeKind::Cancelled | OutcomeKind::Unknown) => None,
+        };
+        if let Some(index) = index {
+            keys.push(index.key(job.parent_id, job.id));
+            keys.push(SummarySource.timed_key(
+                CompactionObservation::source_owner(source),
+                0,
+                job.id,
             ));
         }
     }
-    let mut count = old.len()?;
-    for entry in result.open_table(JOBS)?.iter()? {
-        let (key, value) = entry?;
-        let job = jobs::decode_mutable_job(key.value(), value.value())?;
-        for key in compaction_observation_keys(result, &job)? {
-            if index.get(key)?.is_none_or(|row| row.value() != (0, 0)) {
-                return Err(StorageError::corrupted(
-                    "migration lost a compaction observation",
+    if predictive && outcome.is_none() {
+        keys.push(PredictionActive.key(job.parent_id, job.id));
+    }
+    if let Some(conversation) = preparation {
+        keys.push(preparation_activity_key(conversation, job.id, outcome));
+    }
+    keys
+}
+
+pub(super) fn compaction_activity_keys(
+    tx: &impl TxRead,
+    job: &MutableJob,
+) -> Result<Vec<JobObservationKey>, StorageError> {
+    use super::reads::execution_context::summary_chunk_jobs;
+    use CompactionObservation::{
+        PredictionCreated, PreparationProducer, ShadowCreated, SummaryCreated,
+    };
+
+    let predictive = jobs::is_predictive_helper(tx, job)?;
+    if job.summary_source.is_none() && !predictive {
+        return Ok(Vec::new());
+    }
+    let outcome = state::require(tx, job.id)?.state.outcome;
+    let mut keys = compaction_status_keys(job, predictive, None, outcome.as_ref());
+    let created = job.created_at.as_unix_micros();
+    if job.summary_source.is_some() {
+        keys.push(SummaryCreated.timed_key(job.parent_id.get(), created, job.id));
+        if job.input.priority == JobQueuePriority::Speculative {
+            let mut parts = if job.input.text().starts_with("Merge ") {
+                summary_chunk_jobs(tx, job.parent_id, job.id)?
+            } else {
+                Vec::new()
+            };
+            parts.push(job.id);
+            for part in parts {
+                keys.push(PreparationProducer.key(part, job.id));
+                let part_outcome = state::require(tx, part)?.state.outcome;
+                keys.push(preparation_activity_key(
+                    job.parent_id,
+                    part,
+                    part_outcome.as_ref(),
                 ));
             }
-            count += 1;
         }
     }
-    if index.len()? != count {
-        return Err(StorageError::corrupted(
-            "migration added an unexpected compaction observation",
-        ));
+    if predictive {
+        keys.push(PredictionCreated.timed_key(job.parent_id.get(), created, job.id));
+        if matches!(&job.input.content, MutableJobContent::Decision { request, .. }
+            if request.state["mode"].as_str() == Some("shadow"))
+        {
+            keys.push(ShadowCreated.timed_key(job.parent_id.get(), created, job.id));
+        }
+    }
+    Ok(keys)
+}
+
+pub(super) fn index_compaction_activity(
+    tx: &::redb::WriteTransaction,
+    job: &MutableJob,
+) -> Result<(), StorageError> {
+    let keys = compaction_activity_keys(tx, job)?;
+    let mut index = tx.open_table(JOB_OBSERVATIONS)?;
+    for key in keys {
+        index.insert(key, (0, 0))?;
+    }
+    Ok(())
+}
+
+pub(super) fn update_compaction_outcome(
+    tx: &::redb::WriteTransaction,
+    id: JobId,
+    previous: Option<&OutcomeRecord>,
+    next: Option<&OutcomeRecord>,
+) -> Result<(), StorageError> {
+    let Some(job) = jobs::mutable_job_in(tx, id)? else {
+        return Ok(());
+    };
+    let predictive = jobs::is_predictive_helper(tx, &job)?;
+    let preparation = if job.input.priority == JobQueuePriority::Speculative {
+        CompactionObservation::PreparationProducer
+            .latest(tx, id)?
+            .map(|producer| {
+                jobs::mutable_job_in(tx, producer)?
+                    .filter(|producer| {
+                        producer.summary_source.is_some()
+                            && producer.input.priority == JobQueuePriority::Speculative
+                    })
+                    .map(|producer| producer.parent_id)
+                    .ok_or_else(|| StorageError::corrupted("preparation has no summary producer"))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let old = compaction_status_keys(&job, predictive, preparation, previous);
+    let new = compaction_status_keys(&job, predictive, preparation, next);
+    if old != new {
+        let mut index = tx.open_table(JOB_OBSERVATIONS)?;
+        for key in old {
+            index.remove(key)?;
+        }
+        for key in new {
+            index.insert(key, (0, 0))?;
+        }
     }
     Ok(())
 }

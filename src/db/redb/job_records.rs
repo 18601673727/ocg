@@ -1,6 +1,6 @@
 use super::reads::execution_context::{
-    NativeSourceError, summary_child_job, summary_chunk_jobs, summary_history_job,
-    summary_job_state, summary_turn_head, superseded_summary_inputs,
+    NativeSourceError, summary_history_job, summary_job_state, summary_turn_head,
+    superseded_summary_inputs,
 };
 use super::{StorageError, TxRead, jobs};
 use crate::db::entities::ToolCallRef;
@@ -20,13 +20,14 @@ use crate::db::redb::rows::{
     decode_tool_evidence, encode_attachment, encode_project, encode_tool_evidence, tool_call_key,
 };
 use crate::db::redb::schema::{
-    ATTACHMENTS, CHILDREN, CONVERSATIONS, DEPENDENCY_WAITERS, EXECUTORS, JOB_OUTPUTS, JOB_RUNTIME,
-    JOBS, LIVE_CHILDREN, MESSAGES, MUTABLE_READY, P_MAX, PENDING, POOL_ALLOCATIONS, POOLS,
-    PROJECTS, REQUEST_EVENTS, SUBMISSIONS, TOOL_CALLS,
+    ATTACHMENTS, CHILDREN, CONVERSATIONS, DEPENDENCY_WAITERS, EXECUTORS, JOB_OBSERVATIONS,
+    JOB_OUTPUTS, JOB_RUNTIME, JOBS, LIVE_CHILDREN, MESSAGES, MUTABLE_READY, P_MAX, PENDING,
+    POOL_ALLOCATIONS, POOLS, PROJECTS, REQUEST_EVENTS, SUBMISSIONS, TOOL_CALLS,
 };
 use crate::db::redb::{allocations, indexes, reads, reservations, rows, state};
 use ::redb::ReadableTable;
 use ::redb::ReadableTableMetadata;
+use std::collections::BTreeSet;
 
 pub(super) fn prediction_preparation_submission(
     conversation: JobId,
@@ -131,115 +132,107 @@ impl Batch {
         conversation: JobId,
         policy: &PredictiveCompaction,
     ) -> Result<PreparationCapacity, BatchError> {
-        use crate::db::entities::{JobQueuePriority, MutableFrozenConfiguration};
+        use super::observations::CompactionObservation::{
+            PreparationActive, PreparationProducer, PreparationSettled,
+        };
+        use crate::db::entities::MutableFrozenConfiguration;
 
         let cutoff = self
             .now
             .as_unix_micros()
             .saturating_sub(PredictiveCompaction::HOUR_MICROS);
         self.read_summary_source(|tx| {
+            let index = tx.table(JOB_OBSERVATIONS)?;
             let jobs = tx.table(JOBS)?;
             let states = tx.table(JOB_RUNTIME)?;
             let events = tx.table(REQUEST_EVENTS)?;
-            let producers = {
-                let children = tx.table(CHILDREN)?;
-                let groups = tx.table(CONVERSATIONS)?;
-                let mut producers = Vec::new();
-                for entry in
-                    children.range((conversation.get(), 0)..=(conversation.get(), u128::MAX))?
-                {
-                    let id = JobId::new(entry?.0.value().1);
-                    let Some(job) = summary_child_job(&jobs, &groups, conversation, id)? else {
-                        continue;
-                    };
-                    if job.summary_source.is_some()
-                        && job.input.priority == JobQueuePriority::Speculative
-                    {
-                        producers.push(id);
-                    }
-                }
-
-                producers
-            };
-            let mut active = 0u32;
-            let mut plans = 0u32;
+            let active = PreparationActive
+                .jobs(&index, conversation.get(), None)?
+                .map(|id| id.map(|id| (id, true)));
+            let settled = PreparationSettled
+                .jobs(&index, conversation.get(), Some(cutoff))?
+                .map(|id| id.map(|id| (id, false)));
+            let mut active_plans = BTreeSet::new();
+            let mut plans = BTreeSet::new();
             let mut requests = 0u32;
             let mut tokens = 0u32;
-            for producer in producers {
-                let mut plan_active = false;
-                let mut plan_recent = false;
-                let job = summary_history_job(&jobs, producer, conversation)?;
-                let mut chunks = if job.input.text().starts_with("Merge ") {
-                    summary_chunk_jobs(tx, conversation, producer)?
-                } else {
-                    Vec::new()
-                };
-                chunks.push(producer);
-                for id in chunks {
-                    let outcome = summary_job_state(&states, id)?.outcome;
-                    plan_active |= outcome.is_none();
-                    let recent = outcome
-                        .as_ref()
-                        .is_none_or(|outcome| outcome.at.as_unix_micros() > cutoff);
-                    plan_recent |= recent;
-                    if !recent
-                        || (outcome.is_some()
-                            && !super::observations::first_request_was_sent(&events, id)?)
-                    {
-                        continue;
-                    }
-                    requests = requests.saturating_add(1);
-                    let reserved = jobs
-                        .get(id.get())?
-                        .map(|bytes| jobs::decode_mutable_job(id.get(), bytes.value()))
-                        .transpose()?
-                        .and_then(|job| match job.frozen {
-                            Some(MutableFrozenConfiguration::Generative(config)) => {
-                                config.llm.config.context_window
-                            }
-                            Some(MutableFrozenConfiguration::Decision(_)) | None => None,
-                        })
-                        .unwrap_or(policy.max_preparation_tokens);
-                    let final_usage = if outcome.is_some() {
-                        super::observations::request_token_sample(
-                            &events,
-                            id,
-                            RequestNumber::FIRST,
-                        )?
-                    } else {
-                        None
-                    };
-                    let used = match final_usage.map(|sample| (sample.input, sample.output)) {
-                        Some((TokenCount::Final(input), TokenCount::Final(output))) => {
-                            input.saturating_add(output)
-                        }
-                        Some((
-                            TokenCount::Missing
-                            | TokenCount::Provisional(_)
-                            | TokenCount::Conflicted,
-                            _,
-                        ))
-                        | Some((
-                            TokenCount::Final(_),
-                            TokenCount::Missing
-                            | TokenCount::Provisional(_)
-                            | TokenCount::Conflicted,
-                        ))
-                        | None => reserved,
-                    };
-                    tokens = tokens.saturating_add(used);
+            for part in active.chain(settled) {
+                let (id, is_active) = part?;
+                let producer = PreparationProducer
+                    .jobs(&index, id.get(), None)?
+                    .next()
+                    .transpose()?
+                    .ok_or_else(|| StorageError::corrupted("preparation part has no producer"))?;
+                if is_active {
+                    active_plans.insert(producer);
                 }
-                active = active.saturating_add(u32::from(plan_active));
-                plans = plans.saturating_add(u32::from(plan_recent));
-            }
-            let requests =
-                if active >= policy.max_preparations || plans >= policy.max_preparations_per_hour {
-                    0
+                plans.insert(producer);
+                if active_plans.len() >= policy.max_preparations as usize
+                    || plans.len() >= policy.max_preparations_per_hour as usize
+                {
+                    return Ok(PreparationCapacity {
+                        requests: 0,
+                        tokens: 0,
+                    });
+                }
+                let outcome = summary_job_state(&states, id)?.outcome;
+                if is_active != outcome.is_none()
+                    || outcome
+                        .as_ref()
+                        .is_some_and(|outcome| outcome.at.as_unix_micros() <= cutoff)
+                {
+                    return Err(StorageError::corrupted(
+                        "preparation activity disagrees with its Job",
+                    )
+                    .into());
+                }
+                if outcome.is_some() && !super::observations::first_request_was_sent(&events, id)? {
+                    continue;
+                }
+                requests = requests.saturating_add(1);
+                if requests >= policy.max_requests_per_hour {
+                    return Ok(PreparationCapacity {
+                        requests: 0,
+                        tokens: 0,
+                    });
+                }
+                let row = jobs
+                    .get(id.get())?
+                    .ok_or_else(|| StorageError::corrupted("preparation activity has no Job"))?;
+                let job = NativeSourceError::decoded(
+                    id,
+                    jobs::decode_mutable_job(id.get(), row.value()),
+                )?;
+                let reserved = match job.frozen {
+                    Some(MutableFrozenConfiguration::Generative(config)) => {
+                        config.llm.config.context_window
+                    }
+                    Some(MutableFrozenConfiguration::Decision(_)) | None => None,
+                }
+                .unwrap_or(policy.max_preparation_tokens);
+                let final_usage = if outcome.is_some() {
+                    super::observations::request_token_sample(&events, id, RequestNumber::FIRST)?
                 } else {
-                    policy.max_requests_per_hour.saturating_sub(requests)
+                    None
                 };
+                let used = match final_usage.map(|sample| (sample.input, sample.output)) {
+                    Some((TokenCount::Final(input), TokenCount::Final(output))) => {
+                        input.saturating_add(output)
+                    }
+                    Some((
+                        TokenCount::Missing | TokenCount::Provisional(_) | TokenCount::Conflicted,
+                        _,
+                    ))
+                    | Some((
+                        TokenCount::Final(_),
+                        TokenCount::Missing | TokenCount::Provisional(_) | TokenCount::Conflicted,
+                    ))
+                    | None => reserved,
+                };
+                tokens = tokens.saturating_add(used);
+            }
             Ok(PreparationCapacity {
-                requests,
+                requests: policy.max_requests_per_hour.saturating_sub(requests),
                 tokens: policy.max_tokens_per_hour.saturating_sub(tokens),
             })
         })
@@ -565,20 +558,29 @@ impl Batch {
             .map_err(|e| BatchError(Failure::Storage(StorageError::corrupted(e.to_string()))))?;
         let source_digest = manifest_body.digest();
         let existing = self.read_summary_source(|tx| {
-            let children = tx.table(CHILDREN)?;
+            use super::observations::CompactionObservation::SummarySource;
+
+            let index = tx.table(JOB_OBSERVATIONS)?;
             let jobs = tx.table(JOBS)?;
-            let groups = tx.table(CONVERSATIONS)?;
             let states = tx.table(JOB_RUNTIME)?;
             let allocations = tx.table(POOL_ALLOCATIONS)?;
-            for entry in children
-                .range((conversation.get(), 0)..=(conversation.get(), u128::MAX))?
+            for id in SummarySource
+                .jobs(
+                    &index,
+                    super::observations::CompactionObservation::source_owner(source_digest),
+                    None,
+                )?
                 .rev()
             {
-                let child_id = JobId::new(entry?.0.value().1);
-                let Some(job) = summary_child_job(&jobs, &groups, conversation, child_id)? else {
-                    continue;
-                };
-                if job.summary_source != Some(source_digest) {
+                let child_id = id?;
+                let row = jobs.get(child_id.get())?.ok_or_else(|| {
+                    StorageError::corrupted("summary source index has no producer")
+                })?;
+                let job = NativeSourceError::decoded(
+                    child_id,
+                    jobs::decode_mutable_job(child_id.get(), row.value()),
+                )?;
+                if job.summary_source != Some(source_digest) || job.parent_id != conversation {
                     continue;
                 }
                 let state = summary_job_state(&states, child_id)?;
@@ -879,6 +881,7 @@ impl Batch {
                     },
                 )?;
             }
+            batch.step(|tx| super::observations::index_compaction_activity(tx, &producer_job))?;
             batch.record_mutable_submission(&SubmissionRecord {
                 key: submission.key,
                 fingerprint: submission.fingerprint,

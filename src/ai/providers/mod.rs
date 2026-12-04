@@ -149,6 +149,13 @@ pub(super) fn input_token_count_endpoint(
     endpoint(provider.effective_endpoint(), resource).ok()
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum InputTokenCount {
+    Counted(u64),
+    RequestUnavailable,
+    EndpointUnavailable,
+}
+
 pub(super) async fn count_input_tokens(
     endpoint: Url,
     provider: &crate::db::entities::ProviderSnapshot,
@@ -156,9 +163,13 @@ pub(super) async fn count_input_tokens(
     request: &Value,
     cancellation: &CancellationToken,
     deadline: Instant,
-) -> Option<u64> {
+) -> InputTokenCount {
     use crate::db::entities::LlmTransport;
-    let timeout = deadline.checked_duration_since(Instant::now())?;
+    use InputTokenCount::{EndpointUnavailable, RequestUnavailable};
+
+    let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
+        return EndpointUnavailable;
+    };
     let fields: &[&str] = match provider.transport {
         LlmTransport::OpenAiResponses => &[
             "model",
@@ -180,7 +191,7 @@ pub(super) async fn count_input_tokens(
             "tool_choice",
             "thinking",
         ],
-        LlmTransport::OpenAiChatCompletions => return None,
+        LlmTransport::OpenAiChatCompletions => return EndpointUnavailable,
     };
     let input = Value::Object(
         fields
@@ -208,15 +219,63 @@ pub(super) async fn count_input_tokens(
             Some(provider.transport),
         )
         .await
-        .map_err(|_| "request failed before a count was received".to_owned())?;
+        .map_err(|error| {
+            let outcome = if matches!(error, ProviderExecutionError::Build { .. }) {
+                EndpointUnavailable
+            } else {
+                RequestUnavailable
+            };
+            (
+                outcome,
+                "request failed before a count was received".to_owned(),
+            )
+        })?;
         if !response.status().is_success() {
-            return Err(format!("HTTP {}", response.status().as_u16()));
+            let status = response.status().as_u16();
+            let outcome = match status {
+                401 | 405 | 501 => EndpointUnavailable,
+                // A 404 can also refer to an earlier provider-side resource in the request.
+                404 if input["previous_response_id"].is_null()
+                    && input["conversation"].is_null() =>
+                {
+                    EndpointUnavailable
+                }
+                403 => {
+                    let denied = observe::bounded_bytes(response, 4096)
+                        .await
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .is_some_and(|body| {
+                            ["/error/code", "/error/type"].into_iter().any(|field| {
+                                matches!(
+                                    body.pointer(field).and_then(Value::as_str),
+                                    Some(
+                                        "permission_error"
+                                            | "permission_denied"
+                                            | "insufficient_permissions"
+                                    )
+                                )
+                            })
+                        });
+                    if denied {
+                        EndpointUnavailable
+                    } else {
+                        RequestUnavailable
+                    }
+                }
+                _ => RequestUnavailable,
+            };
+            return Err((outcome, format!("HTTP {status}")));
         }
         let tokens = observe::bounded_bytes(response, 4096)
             .await
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .and_then(|body| body["input_tokens"].as_u64());
-        tokens.ok_or_else(|| "response did not contain a valid token count".to_owned())
+        tokens.ok_or_else(|| {
+            (
+                RequestUnavailable,
+                "response did not contain a valid token count".to_owned(),
+            )
+        })
     };
     let result = match select(
         cancellation.cancelled(),
@@ -224,18 +283,18 @@ pub(super) async fn count_input_tokens(
     )
     .await
     {
-        Either::Left(()) => return None,
+        Either::Left(()) => return EndpointUnavailable,
         Either::Right(Ok(result)) => result,
-        Either::Right(Err(_)) => Err("request timed out".to_owned()),
+        Either::Right(Err(_)) => Err((EndpointUnavailable, "request timed out".to_owned())),
     };
     match result {
-        Ok(tokens) => Some(tokens),
-        Err(reason) => {
+        Ok(tokens) => InputTokenCount::Counted(tokens),
+        Err((outcome, reason)) => {
             log::info!(
                 "{} input token count unavailable: {reason}",
                 provider.transport.as_str(),
             );
-            None
+            outcome
         }
     }
 }

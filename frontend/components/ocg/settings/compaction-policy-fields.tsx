@@ -71,7 +71,7 @@ export function CompactionPolicyFields(props: {
                 mode: { kind: "off" },
                 predictive:
                   prediction()?.mode === "prepare"
-                    ? { ...prediction()!, mode: "shadow" }
+                    ? { ...prediction()!, mode: "shadow", acceptance: null }
                     : prediction(),
               });
             else if (mode === "custom")
@@ -224,6 +224,7 @@ export function CompactionPolicyFields(props: {
                       "context.hourlyPreparations",
                       prediction()!.max_preparations_per_hour,
                       (n) => updatePrediction({ max_preparations_per_hour: n }),
+                      0,
                     )}
                 </div>
                 {prediction()!.mode === "prepare" && prediction()!.acceptance && (

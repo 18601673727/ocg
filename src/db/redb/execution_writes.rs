@@ -10,11 +10,11 @@ use crate::db::entities::{
 use crate::db::handoff::DevelopmentUsageCheckpoint;
 use crate::db::redb::batch::{Batch, BatchError, Failure, Probe};
 use crate::db::redb::jobs::encode_mutable_job;
-use crate::db::redb::reads::execution_context::summary_child_job;
+use crate::db::redb::reads::execution_context::summary_history_job;
 use crate::db::redb::rows::encode_output;
 use crate::db::redb::schema::{
-    CHILDREN, CONVERSATIONS, JOB_OBSERVATIONS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, REQUEST_EVENTS,
-    REQUEST_TIMELINE, TOOL_CALLS, USAGE_TOTALS,
+    JOB_OBSERVATIONS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, REQUEST_EVENTS, REQUEST_TIMELINE, TOOL_CALLS,
+    USAGE_TOTALS,
 };
 use crate::db::redb::{indexes, reads, rows, state};
 use ::redb::ReadableTable;
@@ -430,7 +430,7 @@ impl Batch {
             }
             if let Some(kind) = observations::observation_kind(&events, &event)? {
                 tx.open_table(JOB_OBSERVATIONS)?
-                    .insert((job.get(), kind, id), (request.get(), seq))?;
+                    .insert((job.get(), kind, 0, id), (request.get(), seq))?;
             }
             if let Some(key) = timeline {
                 tx.open_table(REQUEST_TIMELINE)?.insert(key, ())?;
@@ -1382,24 +1382,22 @@ impl Batch {
         consumer: JobId,
     ) -> Result<Option<(JobId, ContentDigest)>, BatchError> {
         let candidates = self.read_summary_source(|tx| {
-            let children = tx.open_table(CHILDREN)?;
+            use observations::CompactionObservation::SummaryCompleted;
+
+            let index = tx.open_table(JOB_OBSERVATIONS)?;
             let jobs = tx.open_table(JOBS)?;
-            let groups = tx.open_table(CONVERSATIONS)?;
             let mut found = Vec::new();
-            for entry in children
-                .range((conversation.get(), 0)..=(conversation.get(), u128::MAX))?
+            for id in SummaryCompleted
+                .jobs(&index, conversation.get(), None)?
                 .rev()
+                .take(8)
             {
-                let child_id = JobId::new(entry?.0.value().1);
-                let Some(child) = summary_child_job(&jobs, &groups, conversation, child_id)? else {
-                    continue;
-                };
-                if let Some(source) = child.summary_source {
-                    found.push((child_id, source));
-                    if found.len() >= 8 {
-                        break;
-                    }
-                }
+                let id = id?;
+                let job = summary_history_job(&jobs, id, conversation)?;
+                let source = job.summary_source.ok_or_else(|| {
+                    StorageError::corrupted("completed summary is missing its source")
+                })?;
+                found.push((id, source));
             }
             Ok(found)
         })?;

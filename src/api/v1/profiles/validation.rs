@@ -317,10 +317,7 @@ pub(super) fn resolve_credential_input(
         return Err(INVALID_CREDENTIAL_REF);
     }
     let secret = credential.map(str::trim).filter(|value| !value.is_empty());
-    if let Some(secret_value) = secret
-        && (secret_value.len() > 4096
-            || ntex::http::header::HeaderValue::try_from(format!("Bearer {secret_value}")).is_err())
-    {
+    if secret.is_some_and(|value| !valid_secret_header(value)) {
         return Err(INVALID_CREDENTIAL);
     }
     if clear_credential {
@@ -370,7 +367,7 @@ pub(super) fn parse_capability_set<T: Ord>(
 pub(super) fn valid_secret_header(secret: &str) -> bool {
     !secret.is_empty()
         && secret.len() <= 4096
-        && ntex::http::header::HeaderValue::try_from(format!("Bearer {secret}")).is_ok()
+        && crate::network::http::valid_authorization_credential(secret)
 }
 
 pub(super) async fn parse_profile_refs(
