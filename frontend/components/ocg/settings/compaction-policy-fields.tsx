@@ -189,11 +189,11 @@ export function CompactionPolicyFields(props: {
                         max_preparations_per_hour: 6,
                         max_requests_per_hour: 24,
                         max_tokens_per_hour: 98304,
-                        acceptance: null,
                       },
                       ...prediction(),
                       decision_agent: id,
                       mode: "shadow",
+                      acceptance: null,
                     },
                   });
                 }}
@@ -222,7 +222,7 @@ export function CompactionPolicyFields(props: {
                   {prediction()!.mode === "shadow" &&
                     number(
                       "context.hourlyPreparations",
-                      prediction()!.max_preparations_per_hour || 6,
+                      prediction()!.max_preparations_per_hour,
                       (n) => updatePrediction({ max_preparations_per_hour: n }),
                     )}
                 </div>

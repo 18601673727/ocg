@@ -553,7 +553,12 @@ pub(crate) fn constrain_compaction_prediction(
             if output == 0 {
                 return Ok(None);
             }
-            limits.max_input_tokens_per_request = Some(input);
+            let available_input = total.saturating_sub(output);
+            limits.max_input_tokens_per_request = Some(
+                limits
+                    .max_input_tokens_per_request
+                    .map_or(available_input, |existing| existing.min(available_input)),
+            );
             limits.max_output_tokens_per_request = Some(output);
         }
     }

@@ -626,6 +626,7 @@ pub(crate) async fn supervise_development_decision(
             )))?;
     let conversation = execution.conversation.as_ref();
     let job = handoff.job();
+    let first_output = handoff.first_output_sequence();
     let local_rejection = match frozen.endpoint() {
         None => Some("explicit endpoint required"),
         Some(endpoint) if !policy.permits(endpoint, config) => Some(policy.refusal()),
@@ -636,7 +637,7 @@ pub(crate) async fn supervise_development_decision(
             database,
             handoff,
             RequestNumber::FIRST,
-            1,
+            first_output,
             None,
             NOT_SENT,
             message,
@@ -651,7 +652,7 @@ pub(crate) async fn supervise_development_decision(
         conversation,
         cancellation: &config.cancellation,
         destination: &config.destination,
-        output_seq: 1,
+        output_seq: first_output,
         sent: false,
         evidence_incomplete: false,
         persisted_usage: false,

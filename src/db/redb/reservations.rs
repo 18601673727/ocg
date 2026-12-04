@@ -760,7 +760,10 @@ impl Batch {
                     let Some(current) = current else {
                         return Err(stale());
                     };
-                    if current.manifest != summary.manifest || current.summary != summary.summary {
+                    if current.manifest != summary.manifest
+                        || current.summary != summary.summary
+                        || current.priority != summary.priority
+                    {
                         return Err(stale());
                     }
                 } else if !matches!(
@@ -789,12 +792,13 @@ impl Batch {
                     }
                     if previous != Some(turn.record.job.id)
                         || self.read_mutable_job(turn.record.job.id)?.as_ref() != Some(&turn.record)
-                        || turn.record.job.input.attachments()
-                            != turn
-                                .attachments
-                                .iter()
-                                .map(|attachment| attachment.id)
-                                .collect::<Vec<_>>()
+                        || (context.includes_turn_input(turn.record.job.id)
+                            && turn.record.job.input.attachments()
+                                != turn
+                                    .attachments
+                                    .iter()
+                                    .map(|attachment| attachment.id)
+                                    .collect::<Vec<_>>())
                     {
                         return Err(stale());
                     }
@@ -858,12 +862,13 @@ impl Batch {
                                 .map(std::borrow::Cow::into_owned)
                         })?;
                         if text != input.text
-                            || row.job.input.attachments()
-                                != input
-                                    .attachments
-                                    .iter()
-                                    .map(|attachment| attachment.id)
-                                    .collect::<Vec<_>>()
+                            || (context.includes_turn_input(input.job)
+                                && row.job.input.attachments()
+                                    != input
+                                        .attachments
+                                        .iter()
+                                        .map(|attachment| attachment.id)
+                                        .collect::<Vec<_>>())
                         {
                             return Err(stale());
                         }
@@ -882,13 +887,7 @@ impl Batch {
                 {
                     return Err(stale());
                 }
-                for attachment in context
-                    .covered_inputs
-                    .iter()
-                    .flat_map(|input| &input.attachments)
-                    .chain(context.history.iter().flat_map(|turn| &turn.attachments))
-                    .chain(&context.attachments)
-                {
+                for attachment in context.request_attachments() {
                     let current = self.get(ATTACHMENTS, attachment.id.get(), |bytes| {
                         decode_attachment(attachment.id.get(), bytes)
                     })?;
@@ -905,6 +904,7 @@ impl Batch {
     pub(crate) fn start_mutable_job(
         &mut self,
         prepared: &crate::db::handoff::PreparedDevelopmentHandoff,
+        recovery_rejected: Option<&mut bool>,
     ) -> Result<Option<(MutableJob, u32)>, BatchError> {
         self.require_allocation_durability()?;
         if !prepared.has_bounded_inputs() {
@@ -998,6 +998,7 @@ impl Batch {
                 "the Job has no frozen configuration",
             ));
         }
+        self.now = self.now.max(allocation.claimed_at);
         use crate::db::entities::{
             FinalResult, OutputKind, SummaryAdoptionCheck, SummaryRejection, UnstartedCause,
         };
@@ -1027,15 +1028,23 @@ impl Batch {
                         .map(|rejection| serde_json::json!({ "compaction_rejection": rejection })),
                 },
             )?;
-            if let DevelopmentCandidate::Generative(context) = candidate {
-                self.automatic_compaction(|batch| batch.recover_context_overflow(context))?;
+            if let DevelopmentCandidate::Generative(context) = candidate
+                && let Some(recovery_rejected) = recovery_rejected
+            {
+                let recovery =
+                    self.automatic_compaction(|batch| batch.recover_context_overflow(context));
+                if let Err(BatchError(Failure::Rejected(reason))) = &recovery {
+                    log::debug!("overflow recovery declined: {reason}");
+                    *recovery_rejected = true;
+                }
+                recovery?;
             }
             return Ok(None);
         }
         let mut allocation = allocation.clone();
         job.phase = MutableJobPhase::Executing;
         allocation.phase = AllocationPhase::Running;
-        allocation.started_at = Some(self.now.max(allocation.claimed_at));
+        allocation.started_at = Some(self.now);
         self.store_mutable_job(&job)?;
         if let Some(rejection) = rejection {
             self.write_output(

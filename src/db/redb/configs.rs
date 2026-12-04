@@ -1,11 +1,12 @@
 use crate::ai::providers::anthropic;
 use crate::db::entities::{
     AgentConfig, CompactionPolicy, ConfigBody, ConfigId, ConfigKind, ConfigRecord, ConfigRef,
-    ConnectionConfig, DecisionCapability, DecisionModelConfig, ExecutionConfiguration,
-    ExecutionOperation, FrozenConfiguration, FrozenDecisionConfig, FrozenExecutionConfig,
-    FrozenHeaders, FrozenLlmConfig, GlobalHeaders, HeaderScope, JobId, LlmConfig, LlmTransport,
-    ModelConfig, NativeDecisionConfig, OutboundHeader, ProjectDecisionConfig, ProviderSnapshot,
-    RecordRef, Violation, merge, valid_credential_ref, validate_fields,
+    ConnectionConfig, DecisionCapability, DecisionModelConfig, DiscoveredModel,
+    ExecutionConfiguration, ExecutionOperation, FrozenConfiguration, FrozenDecisionConfig,
+    FrozenExecutionConfig, FrozenHeaders, FrozenLlmConfig, GlobalHeaders, HeaderScope, JobId,
+    LlmConfig, LlmTransport, ModelConfig, NativeDecisionConfig, OutboundHeader,
+    ProjectDecisionConfig, ProviderSnapshot, RecordRef, Violation, merge, valid_credential_ref,
+    validate_fields,
 };
 use crate::db::redb::batch::{Batch, BatchError, Failure};
 use crate::db::redb::codec::{Enc, TAG_GLOBAL_COMPACTION, TAG_GLOBAL_HEADERS};
@@ -23,6 +24,41 @@ struct ArchivePolicyRefs {
     summaries: BTreeSet<ConfigId>,
     predictions: BTreeSet<ConfigId>,
     rebind: BTreeSet<ConfigId>,
+}
+
+pub(super) fn provider_models_in(
+    tx: &impl TxRead,
+    provider: ConfigId,
+) -> Result<Vec<ConfigRow>, StorageError> {
+    let mut models = Vec::new();
+    for entry in tx.table(CONFIGS)?.iter()? {
+        let (key, value) = entry?;
+        let row = ConfigRow::decode_at(key.value(), value.value())?;
+        let connection = match &row.body {
+            ConfigBody::Model(model) => Some(model.connection_id),
+            ConfigBody::DecisionModel(model) => Some(model.connection_id),
+            ConfigBody::Agent(_) | ConfigBody::Connection(_) | ConfigBody::DecisionAgent(_) => None,
+        };
+        if row.archived_at.is_none() && connection == Some(provider) {
+            models.push(row);
+        }
+    }
+    Ok(models)
+}
+
+fn apply_discovered_metadata(body: &mut ModelConfig, model: Option<&DiscoveredModel>) -> bool {
+    let efforts = model.and_then(|model| model.reasoning_efforts.clone());
+    let window = body.context_window.or_else(|| {
+        model
+            .and_then(|model| model.context_window)
+            .filter(|value| *value > 0)
+    });
+    if body.reasoning_efforts == efforts && body.context_window == window {
+        return false;
+    }
+    body.reasoning_efforts = efforts;
+    body.context_window = window;
+    true
 }
 
 impl ArchivePolicyRefs {
@@ -872,18 +908,8 @@ impl Batch {
             let ConfigBody::Model(mut body) = row.body else {
                 continue;
             };
-            let efforts = models
-                .get(&body.model)
-                .and_then(|model| model.reasoning_efforts.clone());
-            let context_window = body.context_window.or_else(|| {
-                models
-                    .get(&body.model)
-                    .and_then(|model| model.context_window)
-                    .filter(|value| *value > 0)
-            });
-            if body.reasoning_efforts != efforts || body.context_window != context_window {
-                body.reasoning_efforts = efforts;
-                body.context_window = context_window;
+            let discovered = models.get(&body.model);
+            if apply_discovered_metadata(&mut body, discovered) {
                 self.update_config(row.id, row.name, ConfigBody::Model(body))?;
             }
         }
@@ -1178,9 +1204,6 @@ impl Batch {
             if !model
                 .declared_capabilities
                 .contains(&DecisionCapability::Choice)
-                || !model
-                    .declared_capabilities
-                    .contains(&DecisionCapability::BinaryProbability)
             {
                 continue;
             }
@@ -1200,7 +1223,7 @@ impl Batch {
         }
         self.reject(Violation::InvalidValue(
             "archive",
-            "prediction still depends on this Decision Agent; no remaining model supports Choice and BinaryProbability",
+            "prediction still depends on this Decision Agent; no remaining model supports Choice",
         ))
     }
 
@@ -1210,6 +1233,7 @@ impl Batch {
         expected_edit_seq: u32,
         headers_revision: u32,
         credential: &crate::db::mutations::CredentialPayload,
+        discovered: &[DiscoveredModel],
     ) -> Result<(String, usize), BatchError> {
         let row = self.require_config_kind(provider, ConfigKind::Connection)?;
         if row.archived_at.is_some() || !row.discovery_visible {
@@ -1222,20 +1246,7 @@ impl Batch {
         let ConfigBody::Connection(mut connection) = row.body else {
             return self.corrupted("provider is not a Connection".into());
         };
-        let models = self.step(|tx| {
-            let configs = tx.open_table(CONFIGS)?;
-            let mut models = Vec::new();
-            for entry in configs.iter()? {
-                let (key, value) = entry?;
-                let row = ConfigRow::decode_at(key.value(), value.value())?;
-                if row.archived_at.is_none()
-                    && matches!(row.body, ConfigBody::Model(model) if model.connection_id == provider)
-                {
-                    models.push(row.id);
-                }
-            }
-            Ok(models)
-        })?;
+        let models = self.step(|tx| provider_models_in(tx, provider))?;
         if models.is_empty() {
             return self.reject(Violation::NotFound(RecordRef::Profile(provider.into())));
         }
@@ -1255,12 +1266,21 @@ impl Batch {
                 Some(expected_edit_seq),
             )?;
             // Model edit forms opened before the rotation may still carry the old reference.
-            for &id in &models {
-                let model = batch.require_config_kind(id, ConfigKind::Model)?;
-                batch.update_config(id, model.name, model.body)?;
+            let count = models.len();
+            let discovered = discovered
+                .iter()
+                .map(|model| (model.id.as_str(), model))
+                .collect::<BTreeMap<_, _>>();
+            for mut model in models {
+                if let ConfigBody::Model(body) = &mut model.body
+                    && let Some(entry) = discovered.get(body.model.as_str())
+                {
+                    apply_discovered_metadata(body, Some(entry));
+                }
+                batch.update_config(model.id, model.name, model.body)?;
             }
             batch.purge_unused_credentials()?;
-            Ok((reference, models.len()))
+            Ok((reference, count))
         })
     }
 

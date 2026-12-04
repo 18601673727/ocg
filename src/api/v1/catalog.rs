@@ -1209,7 +1209,11 @@ pub(super) async fn conversation_context(
         {
             "prepare"
         }
-        _ => "disabled",
+        Some(
+            crate::db::entities::PredictionMode::Shadow
+            | crate::db::entities::PredictionMode::Prepare,
+        )
+        | None => "disabled",
     };
     let predictive_preparation_enabled = prediction_mode == "prepare";
     let boundary = |source: crate::db::entities::SourceBoundary| ContextBoundaryView {

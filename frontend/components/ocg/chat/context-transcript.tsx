@@ -45,7 +45,6 @@ export function ContextTranscript(props: {
     more: boolean;
     error: string | null;
   } | null>(null);
-  const workByJob = createMemo(() => new Map(result()?.work.map((work) => [work.job, work])));
 
   createEffect(
     () => [api, props.conversation, pages()],
@@ -110,7 +109,7 @@ export function ContextTranscript(props: {
   );
 
   const visible = createMemo(() =>
-    Boolean(props.conversation && api && (workByJob().size > 0 || result()?.error)),
+    Boolean(props.conversation && api && (result()?.work.length || result()?.error)),
   );
   return (
     <Show when={visible()}>
@@ -124,8 +123,8 @@ export function ContextTranscript(props: {
           )}
         </Show>
         <ol class="space-y-4">
-          <For each={[...workByJob().keys()]}>
-            {(job) => <ContextWork work={workByJob().get(job)!} onOpenTurn={props.onOpenTurn} />}
+          <For each={result()?.work} keyed={(work) => work.job}>
+            {(work) => <ContextWork work={work()} onOpenTurn={props.onOpenTurn} />}
           </For>
         </ol>
         <Show when={result()?.more}>
@@ -181,19 +180,19 @@ export function ContextWorkProgress(props: { work: SummaryWork }) {
             })}
           </summary>
           <ol class="mt-1 space-y-0.5 pl-4">
-            <For each={props.work.chunks}>
+            <For each={props.work.chunks} keyed={(chunk) => chunk.job}>
               {(chunk, index) => {
-                const key = states[chunk.state as keyof typeof states];
+                const key = () => states[chunk().state as keyof typeof states];
                 return (
                   <li>
                     {t("chat.contextChunkState", {
                       number: index() + 1,
                       state:
-                        chunk.state === "completed"
+                        chunk().state === "completed"
                           ? t("chat.contextChunkCompleted")
-                          : key
-                            ? t(key)
-                            : chunk.state,
+                          : key()
+                            ? t(key()!)
+                            : chunk().state,
                     })}
                   </li>
                 );

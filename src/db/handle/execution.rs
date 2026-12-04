@@ -16,7 +16,7 @@ use crate::db::handoff::{
     classify_unstarted, development_contains_secret,
 };
 use crate::db::redb::StorageErrorKind;
-use crate::db::worker::{DatabaseHandle, run};
+use crate::db::worker::{DatabaseHandle, run, settle};
 use crate::db::{entities, mutations, redb};
 use crate::support::cancellation::CancellationToken;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,7 +96,11 @@ impl DatabaseHandle {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        if !prepared.credentials.items.is_empty() {
+        if prepared.credentials.items.len() == references.len()
+            && prepared
+                .credential_evidence()
+                .all(|(loaded, _)| references.iter().any(|reference| reference == loaded))
+        {
             return Ok(());
         }
         let mut credentials = crate::db::handoff::DevelopmentHandoffCredentials::default();
@@ -142,37 +146,82 @@ impl DatabaseHandle {
         cancellation: &CancellationToken,
     ) -> Result<Option<DevelopmentHandoff>, DevelopmentHandoffError> {
         let owner = self.shared.clone();
+        let stops = self.native_stops();
+        let cancellation = cancellation.clone();
         let result = self
-            .write_sized(
-                (prepared, owner, cancellation.clone()),
-                |(prepared, _, _)| {
-                    byte_count(crate::db::serialized_len(&prepared.request).unwrap_or(usize::MAX))
+            .submit(|reply| {
+                Command::custom(
+                    prepared,
+                    reply,
+                    |prepared| {
+                        byte_count(
+                            crate::db::serialized_len(&prepared.request).unwrap_or(usize::MAX),
+                        )
                         .saturating_add(64 * 1024)
-                },
-                OperationKind::ClaimExecution,
-                |batch, (prepared, owner, cancellation)| {
-                    if cancellation.is_cancelled() {
-                        return batch
-                            .reject(Violation::InvalidValue("handoff", CANCELLED_BEFORE_CLAIM));
-                    }
-                    let Some((started, first_output_sequence)) =
-                        batch.start_mutable_job(&prepared)?
-                    else {
-                        return Ok(None);
-                    };
-                    Ok(Some(DevelopmentHandoff {
-                        prepared,
-                        started,
-                        first_output_sequence,
-                        owner,
-                        output_busy: AtomicBool::new(false),
-                        output_uncertain: AtomicBool::new(false),
-                        usage_checkpoint: std::sync::Mutex::new(
-                            DevelopmentUsageCheckpoint::default(),
-                        ),
-                    }))
-                },
-            )
+                    },
+                    move |prepared, reply, db, operation, commit| {
+                        let mut prepared = Some(prepared);
+                        let mut start =
+                            |batch: &mut redb::Batch, recovery_rejected: Option<&mut bool>| {
+                                batch.native_stops = Some(stops.clone());
+                                if cancellation.is_cancelled() {
+                                    return batch.reject(Violation::InvalidValue(
+                                        "handoff",
+                                        CANCELLED_BEFORE_CLAIM,
+                                    ));
+                                }
+                                let Some(evidence) = prepared.as_ref() else {
+                                    return batch
+                                        .corrupted("handoff evidence was already consumed".into());
+                                };
+                                let Some((started, first_output_sequence)) =
+                                    batch.start_mutable_job(evidence, recovery_rejected)?
+                                else {
+                                    return Ok(None);
+                                };
+                                let Some(prepared) = prepared.take() else {
+                                    return batch.corrupted("handoff evidence is missing".into());
+                                };
+                                Ok(Some(DevelopmentHandoff {
+                                    prepared,
+                                    started,
+                                    first_output_sequence,
+                                    owner: owner.clone(),
+                                    output_busy: AtomicBool::new(false),
+                                    output_uncertain: AtomicBool::new(false),
+                                    usage_checkpoint: std::sync::Mutex::new(
+                                        DevelopmentUsageCheckpoint::default(),
+                                    ),
+                                }))
+                            };
+                        let mut recovery_rejected = false;
+                        let mut outcome =
+                            redb::run_batch_with(db, operation.epoch, commit, |batch| {
+                                start(batch, Some(&mut recovery_rejected))
+                            });
+                        if recovery_rejected
+                            && matches!(outcome.result, Err(redb::BatchFailure::Rejected(_)))
+                            && outcome.storage_failure.is_none()
+                        {
+                            // The rejected batch published nothing. Commit the original overflow
+                            // result with the same reservation and without the optional retry.
+                            let needs_full_verification = outcome.needs_full_verification;
+                            outcome = redb::run_batch_with(db, operation.epoch, commit, |batch| {
+                                start(batch, None)
+                            });
+                            outcome.needs_full_verification |= needs_full_verification;
+                        }
+                        settle(
+                            operation,
+                            commit,
+                            OperationKind::ClaimExecution,
+                            reply,
+                            outcome,
+                            false,
+                        )
+                    },
+                )
+            })
             .await;
         match result {
             Ok(handoff) => Ok(handoff),

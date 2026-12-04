@@ -75,7 +75,7 @@ impl PreparedDevelopmentHandoff {
         &mut self,
         context: entities::DevelopmentExecutionContext,
         request: serde_json::Value,
-        check: entities::SummaryAdoptionCheck,
+        check: Option<entities::SummaryAdoptionCheck>,
     ) {
         let previous = std::mem::replace(
             &mut self.candidate,
@@ -83,7 +83,7 @@ impl PreparedDevelopmentHandoff {
         );
         self.compared_contexts.push(previous);
         self.request = request;
-        self.compaction_adoption = Some(check);
+        self.compaction_adoption = check;
     }
 
     pub(crate) fn loaded_credential(&self, reference: &str) -> Option<&str> {
@@ -398,6 +398,10 @@ pub(crate) enum DevelopmentHandoffError {
 
 pub(crate) fn classify_unstarted(error: DatabaseError) -> DevelopmentHandoffError {
     let cause = match &error {
+        DatabaseError::Rejected(Violation::InvalidValue(
+            "context",
+            entities::UnstartedCause::CONTEXT_BUDGET_DETAIL,
+        )) => Some(entities::UnstartedCause::InputContextTooLarge),
         DatabaseError::Rejected(Violation::InvalidValue(field, reason))
             if *field == "credential" || reason.contains("credential") =>
         {

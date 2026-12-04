@@ -75,6 +75,8 @@ fn source_layout(source: &ReadTransaction) -> Result<Versions, ReservedRefusal> 
         (Some(6), Some(b"ocg-native-format-6")) => 6,
         (Some(7), Some(b"ocg-native-format-7")) => 7,
         (Some(8), Some(b"ocg-native-format-8")) => 8,
+        (Some(9), Some(b"ocg-native-format-9")) => 9,
+        (Some(10), Some(b"ocg-native-format-10")) => 10,
         (Some(FORMAT_VERSION), Some(SCHEMA_FINGERPRINT)) => {
             return Err(ReservedRefusal::new(
                 "already_migrated",
@@ -84,7 +86,10 @@ fn source_layout(source: &ReadTransaction) -> Result<Versions, ReservedRefusal> 
         _ => {
             return Err(ReservedRefusal::new(
                 "unsupported_source",
-                "migration requires Format 1 through 8 with its matching schema fingerprint",
+                format!(
+                    "migration requires Format 1 through {} with its matching schema fingerprint",
+                    FORMAT_VERSION - 1
+                ),
             ));
         }
     };
@@ -1730,7 +1735,11 @@ fn migrate_chain(
     };
     migrate_turn_bases(versions, &source, &tx, evidence.as_ref())?;
     promote_runtimes(versions, &source, &tx)?;
-    let changes = migrate_membership(&source, &tx)?;
+    let changes = if versions.crosses(9) {
+        migrate_membership(&source, &tx)?
+    } else {
+        MembershipChanges::default()
+    };
     // Format 1 output conversion reads the final Job and runtime layouts.
     if versions.crosses(2) {
         migrate_outputs(versions, &source, &tx)?;
@@ -1749,8 +1758,24 @@ fn migrate_chain(
     } else {
         LegacyChildTurns::default()
     };
-    let prerequisites = LegacyPrerequisites::read(&tx)?;
-    prerequisites.apply(&tx)?;
+    // Format 10 adopts the stored compaction evaluations and results as-is.
+    // Format 9 rows need header promotion, without legacy body reconstruction.
+    let prerequisites = if versions.crosses(9) {
+        let prerequisites = LegacyPrerequisites::read(&tx)?;
+        prerequisites.apply(&tx)?;
+        prerequisites
+    } else {
+        LegacyPrerequisites::default()
+    };
+    for entry in source
+        .open_table(JOBS)
+        .map_err(StorageError::from)?
+        .iter()
+        .map_err(StorageError::from)?
+    {
+        let (key, _) = entry.map_err(StorageError::from)?;
+        observations::index_compaction_job(&tx, JobId::new(key.value()))?;
+    }
     tx.commit().map_err(StorageError::from)?;
 
     super::verify_reserved_residual(database)?;

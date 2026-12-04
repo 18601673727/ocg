@@ -83,7 +83,10 @@ function ImportContent(props: {
   const [removing, setRemoving] = createSignal<ProfilesSnapshot["providers"][number] | null>(null);
   const [error, setError] = createSignal<{ cause: unknown; source?: string }>();
   const [removeError, setRemoveError] = createSignal<unknown>();
-  const [rotatingSource, setRotatingSource] = createSignal<ProfilesSnapshot["providers"][number]>();
+  const [rotatingSourceId, setRotatingSourceId] = createSignal<string>();
+  const rotatingSource = createMemo(() =>
+    providers().find((entry) => entry.id === rotatingSourceId()),
+  );
   const [rotationSecret, setRotationSecret] = createSignal("");
   const [rotationError, setRotationError] = createSignal<unknown>();
   const [rotating, setRotating] = createSignal(false);
@@ -203,8 +206,15 @@ function ImportContent(props: {
   function closeRotation() {
     setRotationSecret("");
     setRotationError(undefined);
-    setRotatingSource(undefined);
+    setRotatingSourceId(undefined);
   }
+
+  createEffect(
+    () => rotatingSourceId() !== undefined && rotatingSource() === undefined,
+    (missing) => {
+      if (missing) closeRotation();
+    },
+  );
 
   async function rotateCredential() {
     const source = rotatingSource();
@@ -602,23 +612,21 @@ function ImportContent(props: {
         </div>
       </div>
       {error() && (
-        <div class="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
-          <p role="alert" class="break-words text-destructive">
-            {describeProviderError(error()!.cause, i18n.t)}
-          </p>
-          {provider() && error()!.source === provider()!.id && (
-            <Button
-              type="button"
-              variant="link"
-              size="xs"
-              class="h-auto px-0"
-              disabled={saving() || loading()}
-              onClick={() => setRotatingSource(provider())}
-            >
-              {i18n.t("settings.llm.rotateCredential")}
-            </Button>
-          )}
-        </div>
+        <p role="alert" class="break-words text-sm text-destructive">
+          {describeProviderError(error()!.cause, i18n.t)}
+        </p>
+      )}
+      {provider() && (
+        <Button
+          type="button"
+          variant="link"
+          size="xs"
+          class="h-auto self-start px-0"
+          disabled={saving() || loading()}
+          onClick={() => setRotatingSourceId(provider()?.id)}
+        >
+          {i18n.t("settings.llm.rotateCredential")}
+        </Button>
       )}
       {result() && (
         <p role="status" class="text-sm text-emerald-700 dark:text-emerald-400">

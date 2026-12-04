@@ -21,6 +21,45 @@ pub(crate) struct PreparedDevelopmentExecution {
     pub(crate) conversation: Option<ChatConversation>,
 }
 
+#[derive(Default)]
+pub(crate) struct ContextTokenProbeCounts {
+    counts: std::collections::BTreeMap<entities::ContentDigest, Option<u64>>,
+}
+
+impl ContextTokenProbeCounts {
+    async fn count(
+        &self,
+        probe: &(ntex::url::Url, &CancellationToken, Instant),
+        provider: &entities::ProviderSnapshot,
+        evidence: &PreparedDevelopmentHandoff,
+        request: &serde_json::Value,
+    ) -> Result<(entities::ContentDigest, Option<u64>), DatabaseError> {
+        let bytes = serde_json::to_vec(request).map_err(|_| unavailable())?;
+        let digest = entities::ContentDigest::of(&bytes);
+        let (endpoint, cancellation, deadline) = probe;
+        let count = match self.counts.get(&digest) {
+            Some(count) => *count,
+            None => {
+                count_input_tokens(
+                    endpoint.clone(),
+                    provider,
+                    evidence,
+                    request,
+                    cancellation,
+                    *deadline,
+                )
+                .await
+            }
+        };
+        Ok((digest, count))
+    }
+
+    fn remember(&mut self, (digest, count): (entities::ContentDigest, Option<u64>)) -> Option<u64> {
+        self.counts.insert(digest, count);
+        count
+    }
+}
+
 impl PreparedDevelopmentExecution {
     fn new(
         candidate: DevelopmentCandidate,
@@ -222,6 +261,7 @@ pub(crate) async fn prepare_development_handoff(
     resolved: DevelopmentResolvedCandidate,
     offer: Option<&DevelopmentToolOffer>,
     token_probe: Option<(&DatabaseHandle, &CancellationToken)>,
+    token_counts: &mut ContextTokenProbeCounts,
 ) -> Result<PreparedDevelopmentExecution, DatabaseError> {
     use crate::ai::compact::ContextLimits;
     match resolved {
@@ -257,11 +297,10 @@ pub(crate) async fn prepare_development_handoff(
                     &combined,
                     snapshot.job.input.text(),
                 );
-                if snapshot.job.input.priority == entities::JobQueuePriority::Speculative {
-                    let limits = ContextLimits::for_profile(&frozen.llm);
-                    let tokens = super::compact::small_request_input_estimate(&conversation)
-                        .saturating_add(limits.max_tokens);
-                    if limits.context_window.is_none_or(|window| tokens > window) {
+                let limits = ContextLimits::for_profile(&frozen.llm);
+                if let Some(window) = limits.context_window {
+                    let tokens = super::compact::small_request_input_estimate(&conversation);
+                    if tokens.saturating_add(limits.max_tokens) > window {
                         return Err(DatabaseError::Rejected(Violation::InvalidValue(
                             "context",
                             entities::UnstartedCause::CONTEXT_BUDGET_DETAIL,
@@ -283,7 +322,13 @@ pub(crate) async fn prepare_development_handoff(
                 ));
             }
             // Keep the provider count requests out of the scheduler task's inline future.
-            Box::pin(prepare_context_selection(context, offer, token_probe)).await
+            Box::pin(prepare_context_selection(
+                context,
+                offer,
+                token_probe,
+                token_counts,
+            ))
+            .await
         }
     }
 }
@@ -299,8 +344,9 @@ async fn prepare_context_selection(
     context: DevelopmentResolvedContext,
     offer: Option<&DevelopmentToolOffer>,
     token_probe: Option<(&DatabaseHandle, &CancellationToken)>,
+    token_counts: &mut ContextTokenProbeCounts,
 ) -> Result<PreparedDevelopmentExecution, DatabaseError> {
-    use crate::ai::compact::{ContextLimits, estimate_request_tokens};
+    use crate::ai::compact::ContextLimits;
     use entities::MutableContextSelection;
 
     let DevelopmentResolvedContext {
@@ -311,12 +357,9 @@ async fn prepare_context_selection(
     let limits = ContextLimits::for_profile(&snapshot.configuration.llm);
     let provider = snapshot.configuration.llm.provider.clone();
     let has_predecessor = snapshot.job.previous.is_some();
+    let baseline_unavailable = snapshot.baseline_unavailable;
     let candidates = std::mem::take(&mut snapshot.compaction_candidates);
-    let estimated_before = if candidates.is_empty() {
-        estimate_request_tokens(&conversation, 0)
-    } else {
-        estimated_input_tokens(&snapshot, &request, &conversation)?
-    };
+    let estimated_before = estimated_input_tokens(&snapshot, &request, &conversation)?;
     let fits = |input: u64| {
         limits.context_window.is_some_and(|window| {
             input.saturating_add(u64::from(limits.max_tokens)) <= u64::from(window)
@@ -330,7 +373,7 @@ async fn prepare_context_selection(
         offer.is_some(),
     );
     let probe = match token_probe {
-        Some((database, cancellation)) if !candidates.is_empty() => {
+        Some((database, cancellation)) if !candidates.is_empty() || baseline_unavailable => {
             if let Some(endpoint) = input_token_count_endpoint(&provider)
                 && database
                     .load_handoff_credentials(&mut prepared.evidence)
@@ -349,47 +392,63 @@ async fn prepare_context_selection(
         _ => None,
     };
     let mut selected_tokens = estimated_before;
+    if baseline_unavailable && let Some(probe) = &probe {
+        let count = token_counts
+            .count(
+                probe,
+                &provider,
+                &prepared.evidence,
+                prepared.evidence.request(),
+            )
+            .await?;
+        selected_tokens = token_counts.remember(count).unwrap_or(estimated_before);
+    }
     let mut counted_before = None;
     for (index, candidate) in candidates.into_iter().enumerate() {
+        if baseline_unavailable && fits(selected_tokens) {
+            break;
+        }
         let (request, conversation) = assemble_development_request(&candidate, &images, offer)?;
         let counted_after = match &probe {
-            Some((endpoint, cancellation, deadline)) if index == 0 => {
+            Some(probe) if index == 0 && !baseline_unavailable => {
                 let (before, after) = ntex::util::join(
-                    count_input_tokens(
-                        endpoint.clone(),
+                    token_counts.count(
+                        probe,
                         &provider,
                         &prepared.evidence,
                         prepared.evidence.request(),
-                        cancellation,
-                        *deadline,
                     ),
-                    count_input_tokens(
-                        endpoint.clone(),
-                        &provider,
-                        &prepared.evidence,
-                        &request,
-                        cancellation,
-                        *deadline,
-                    ),
+                    token_counts.count(probe, &provider, &prepared.evidence, &request),
                 )
                 .await;
-                counted_before = before;
-                selected_tokens = before.unwrap_or(estimated_before);
-                after
+                counted_before = token_counts.remember(before?);
+                selected_tokens = counted_before.unwrap_or(estimated_before);
+                token_counts.remember(after?)
             }
-            Some((endpoint, cancellation, deadline)) if counted_before.is_some() => {
-                count_input_tokens(
-                    endpoint.clone(),
-                    &provider,
-                    &prepared.evidence,
-                    &request,
-                    cancellation,
-                    *deadline,
-                )
-                .await
+            Some(probe) if baseline_unavailable || counted_before.is_some() => {
+                let count = token_counts
+                    .count(probe, &provider, &prepared.evidence, &request)
+                    .await?;
+                token_counts.remember(count)
             }
             _ => None,
         };
+        if baseline_unavailable {
+            let after = match counted_after {
+                Some(tokens) => tokens,
+                None => estimated_input_tokens(&candidate, &request, &conversation)?,
+            };
+            if fits(after) {
+                selected_tokens = after;
+                // The baseline could not be assembled, so there is no before count to record.
+                prepared
+                    .evidence
+                    .replace_generative_context(candidate, request, None);
+                prepared.conversation = Some(conversation);
+                break;
+            }
+            continue;
+        }
         let (before, after, method) = match counted_before.zip(counted_after) {
             Some((before, after)) => (
                 before,
@@ -426,7 +485,7 @@ async fn prepare_context_selection(
         selected_tokens = after;
         prepared
             .evidence
-            .replace_generative_context(candidate, request, check);
+            .replace_generative_context(candidate, request, Some(check));
         prepared.conversation = Some(conversation);
         break;
     }
@@ -450,20 +509,28 @@ fn check_summary_adoption(
     method: entities::CompactionTokenMethod,
 ) -> Result<entities::SummaryAdoptionCheck, entities::SummaryRejection> {
     use entities::{
-        CompactionMode, SummaryAdoptionCheck, SummaryRejection, SummaryRejectionReason,
+        CompactionMode, JobQueuePriority, SummaryAdoptionCheck, SummaryRejection,
+        SummaryRejectionReason,
     };
 
     let policy = &candidate.compaction.policy;
-    let bounds = if policy.mode == CompactionMode::Off {
-        limits
-            .context_window
-            .and_then(|window| window.checked_sub(limits.max_tokens))
-            .map(|target| (target, 1))
-    } else {
-        crate::ai::compact::resolve_compaction_recipe(policy, limits)
-            .ok()
-            .map(|recipe| (recipe.target, recipe.minimum_savings))
-    };
+    let bounds = limits
+        .context_window
+        .and_then(|window| window.checked_sub(limits.max_tokens))
+        .map(|input_limit| {
+            let manual = candidate
+                .adopted_summary
+                .as_ref()
+                .is_some_and(|summary| summary.priority == JobQueuePriority::Foreground);
+            let overflow = before_tokens > u64::from(input_limit);
+            if manual || overflow || policy.mode == CompactionMode::Off {
+                return (input_limit, 1);
+            }
+            crate::ai::compact::resolve_compaction_recipe(policy, limits)
+                .map_or((input_limit, 1), |recipe| {
+                    (recipe.target.min(input_limit), recipe.minimum_savings)
+                })
+        });
     let reason = match bounds {
         None => SummaryRejectionReason::PolicyUnavailable,
         Some((target, _)) if after_tokens > u64::from(target) => {
@@ -660,16 +727,6 @@ fn assemble_development_request(
         ContextNotices::default(),
     )
     .ok_or_else(unavailable)?;
-    if frozen.llm.provider.transport == entities::LlmTransport::OpenAiChatCompletions
-        && offer.is_none_or(|offer| offer.grant.is_none())
-        && let Some(project) = &snapshot.project
-    {
-        let first = conversation.messages.first_mut().ok_or_else(unavailable)?;
-        *first = crate::ai::providers::openai_compatible::ChatMessage::system(format!(
-            "You work in the Project {:?}. Its workspace root is {}. No workspace access or tools are available for this execution; do not claim to read or change project files.",
-            project.name, project.root
-        ));
-    }
     let request = crate::ai::generative_model::request_body(&frozen.llm, &conversation)
         .map_err(|_| unavailable())?;
     let mut verified = images.iter();

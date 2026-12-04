@@ -17,9 +17,8 @@ use crate::db::redb::rows::{
     decode_attachment, decode_output, decode_project, decode_tool_evidence, tool_call_ref,
 };
 use crate::db::redb::schema::{
-    ATTACHMENTS, CHILD_GROUPS, CHILDREN, CONVERSATIONS, DEPENDENCY_WAITERS, EXECUTORS, JOB_OUTPUTS,
-    JOB_RUNTIME, JOBS, MESSAGES, META, POOL_ALLOCATIONS, POOLS, PROJECTS, REQUEST_EVENTS,
-    TOOL_CALLS,
+    ATTACHMENTS, CHILDREN, CONVERSATIONS, EXECUTORS, JOB_EVENTS, JOB_OUTPUTS, JOB_RUNTIME, JOBS,
+    MESSAGES, META, POOL_ALLOCATIONS, POOLS, PROJECTS, REQUEST_EVENTS, TOOL_CALLS,
 };
 use crate::db::redb::{StorageError, TxRead, allocations, jobs, state};
 use ::redb::{Database, ReadTransaction, ReadableTable};
@@ -245,6 +244,23 @@ pub(in crate::db::redb) fn summary_child_job(
     Ok(None)
 }
 
+pub(in crate::db::redb) fn superseded_summary_inputs(
+    jobs: &impl ReadableTable<u128, &'static [u8]>,
+    conversation: JobId,
+    sources: &[crate::db::entities::NativeSummaryBoundary],
+) -> Result<BTreeSet<JobId>, NativeSourceError> {
+    let mut retry_sources = BTreeSet::new();
+    let mut superseded = BTreeSet::new();
+    for source in sources.iter().rev() {
+        let job = summary_history_job(jobs, source.job, conversation)?;
+        if job.phase == MutableJobPhase::Queued && retry_sources.remove(&job.id) {
+            superseded.insert(job.id);
+        }
+        retry_sources.extend(job.automatic_retry_source());
+    }
+    Ok(superseded)
+}
+
 pub(in crate::db::redb) fn summary_job_state(
     states: &impl ReadableTable<u128, &'static [u8]>,
     job: JobId,
@@ -411,15 +427,18 @@ where
             .outcome
             .as_ref()
             .is_some_and(|outcome| outcome.kind == OutcomeKind::Failed)
-        && outputs
-            .get((id.get(), 1))?
-            .map(|row| decode_output((id.get(), 1), row.value()))
-            .transpose()?
-            .is_some_and(|row| {
-                row.kind == OutputKind::Result
-                    && row.code.as_deref()
-                        == Some(crate::db::entities::UnstartedCause::InputContextTooLarge.code())
-            })
+        && NativeSourceError::decoded(
+            id,
+            outputs
+                .get((id.get(), 1))?
+                .map(|row| decode_output((id.get(), 1), row.value()))
+                .transpose(),
+        )?
+        .is_some_and(|row| {
+            row.kind == OutputKind::Result
+                && row.code.as_deref()
+                    == Some(crate::db::entities::UnstartedCause::InputContextTooLarge.code())
+        })
         && tables
             .request_events
             .range((id.get(), 0, 0)..=(id.get(), u32::MAX, u32::MAX))?
@@ -684,7 +703,11 @@ pub(crate) fn verify_native_summary_in(
         return Err(StorageError::corrupted("summary result names another source").into());
     }
     let summary = crate::db::redb::observations::linked_summary(tx, producer, link)?;
-    Ok(Some(VerifiedNativeSummary { manifest, summary }))
+    Ok(Some(VerifiedNativeSummary {
+        manifest,
+        summary,
+        priority: producer_job.input.priority,
+    }))
 }
 
 pub(in crate::db::redb) fn summary_chunk_jobs(
@@ -692,27 +715,43 @@ pub(in crate::db::redb) fn summary_chunk_jobs(
     conversation: JobId,
     producer: JobId,
 ) -> Result<Vec<JobId>, StorageError> {
-    let groups = tx.table(CHILD_GROUPS)?;
-    let conversations = tx.table(crate::db::redb::schema::CONVERSATIONS)?;
-    let children = tx.table(CHILDREN)?;
-    let waiters = tx.table(DEPENDENCY_WAITERS)?;
-    let mut jobs = Vec::new();
-    for entry in groups.range((conversation.get(), 0)..=(conversation.get(), u128::MAX))? {
-        let group = entry?.0.value().1;
-        let bytes = conversations
-            .get(group)?
-            .ok_or_else(|| StorageError::corrupted("summary child Group is missing"))?;
-        if !crate::db::entities::JobSpec::decode_at(group, bytes.value())?.is_chunk_group() {
-            continue;
+    use crate::db::entities::{DependencyCondition, ExecutionEventKind};
+    use crate::db::redb::execution::decode_event;
+
+    let events = tx.table(JOB_EVENTS)?;
+    let mut events = events.range((producer.get(), 0)..=(producer.get(), u64::MAX))?;
+    let Some((key, bytes)) = events.next().transpose()? else {
+        return Err(StorageError::corrupted(
+            "summary producer has no creation event",
+        ));
+    };
+    let creation = decode_event(key.value(), bytes.value())?;
+    let mut chunks = Vec::new();
+    for entry in events {
+        let (key, bytes) = entry?;
+        let event = decode_event(key.value(), bytes.value())?;
+        if event.transaction != creation.transaction {
+            break;
         }
-        for entry in children.range((group, 0)..=(group, u128::MAX))? {
-            let chunk = entry?.0.value().1;
-            if waiters.get((chunk, producer.get()))?.is_some() {
-                jobs.push(JobId::new(chunk));
+        if let ExecutionEventKind::DependencyAdded {
+            prerequisite,
+            condition: DependencyCondition::Success,
+        } = event.kind
+        {
+            let chunk = jobs::mutable_job_in(tx, prerequisite)?
+                .ok_or_else(|| StorageError::corrupted("summary chunk is missing"))?;
+            let group = read_conversation_row(tx, chunk.parent_id)?
+                .filter(|group| group.parent_id == Some(conversation) && group.is_chunk_group())
+                .ok_or_else(|| StorageError::corrupted("summary chunk belongs to another group"))?;
+            if chunk.parent_id != group.id {
+                return Err(StorageError::corrupted(
+                    "summary chunk group disagrees with its Job",
+                ));
             }
+            chunks.push(prerequisite);
         }
     }
-    Ok(jobs)
+    Ok(chunks)
 }
 
 pub(crate) fn read_trial_job(
@@ -900,7 +939,7 @@ fn development_candidate_in(
                 compaction.policy.mode,
                 crate::db::entities::CompactionMode::Off
             ));
-    let build = |selection, compaction_candidates| {
+    let build = |selection| {
         let adopted_summary = match selection {
             MutableContextSelection::FullHistory => None,
             MutableContextSelection::AdoptedSummary { producer, source } => Some(
@@ -935,7 +974,8 @@ fn development_candidate_in(
             compaction: compaction.clone(),
             attachments: sources.attachments,
             context_selection: selection,
-            compaction_candidates,
+            baseline_unavailable: false,
+            compaction_candidates: Vec::new(),
             adopted_summary,
             covered_inputs: sources.covered_inputs,
             superseded_inputs: sources.superseded_inputs,
@@ -943,14 +983,27 @@ fn development_candidate_in(
             input_text: sources.input_text,
         })
     };
+    let tolerable = |error: &StorageError| {
+        error.kind == super::StorageErrorKind::Other && error.os_error.is_none()
+    };
+    let baseline_context = match build(baseline) {
+        Ok(context) => Ok(context),
+        Err(error) if tolerable(&error) => Err(error),
+        Err(error) => return Err(error),
+    };
     let mut candidates = Vec::new();
     if proposed != baseline {
-        candidates.push(build(proposed, Vec::new())?);
+        match build(proposed) {
+            Ok(context) => candidates.push(context),
+            Err(error) if tolerable(&error) => {}
+            Err(error) => return Err(error),
+        }
     }
-    if alternatives {
+    if alternatives || (comparing && baseline_context.is_err() && candidates.is_empty()) {
         let children = rx.open_table(CHILDREN)?;
         let jobs = rx.open_table(JOBS)?;
         let groups = rx.open_table(CONVERSATIONS)?;
+        let outcomes = rx.open_table(JOB_RUNTIME)?;
         let mut inspected = 0;
         for entry in children
             .range((conversation.id.get(), 0)..=(conversation.id.get(), u128::MAX))?
@@ -965,28 +1018,45 @@ fn development_candidate_in(
             let Some(source) = child.summary_source else {
                 continue;
             };
-            inspected += 1;
             let selection = MutableContextSelection::AdoptedSummary {
                 producer: id,
                 source,
             };
-            if selection != baseline && selection != proposed {
-                match build(selection, Vec::new()) {
-                    Ok(context) => candidates.push(context),
-                    Err(error)
-                        if error.kind == super::StorageErrorKind::Other
-                            && error.os_error.is_none() => {}
-                    Err(error) => return Err(error),
-                }
+            if selection == baseline
+                || selection == proposed
+                || (baseline_context.is_ok()
+                    && matches!(baseline, MutableContextSelection::AdoptedSummary { producer, .. } if id < producer))
+                || !summary_job_state(&outcomes, id)
+                    .map_err(NativeSourceError::into_storage)?
+                    .outcome
+                    .is_some_and(|outcome| outcome.kind == OutcomeKind::Completed)
+            {
+                continue;
+            }
+            inspected += 1;
+            match build(selection) {
+                Ok(context) => candidates.push(context),
+                Err(error) if tolerable(&error) => {}
+                Err(error) => return Err(error),
             }
             if inspected == 8 || candidates.len() >= 3 {
                 break;
             }
         }
     }
-    Ok(DevelopmentCandidate::Generative(build(
-        baseline, candidates,
-    )?))
+    let mut selected = match baseline_context {
+        Ok(context) => context,
+        Err(error) => {
+            if candidates.is_empty() {
+                return Err(error);
+            }
+            let mut context = candidates.remove(0);
+            context.baseline_unavailable = true;
+            context
+        }
+    };
+    selected.compaction_candidates = candidates;
+    Ok(DevelopmentCandidate::Generative(selected))
 }
 
 fn current_context_selection(
@@ -1073,7 +1143,14 @@ fn generative_context_sources(
         let jobs_table = rx.table(JOBS)?;
         let outputs_table = rx.table(JOB_OUTPUTS)?;
         if !is_merge {
-            for boundary in &manifest.sources {
+            let superseded =
+                superseded_summary_inputs(&jobs_table, conversation.id, &manifest.sources)
+                    .map_err(NativeSourceError::into_storage)?;
+            for boundary in manifest
+                .sources
+                .iter()
+                .filter(|boundary| !superseded.contains(&boundary.job))
+            {
                 let job_bytes = jobs_table
                     .get(boundary.job.get())?
                     .ok_or_else(|| StorageError::corrupted("summary source Job missing"))?;
@@ -1115,9 +1192,12 @@ fn generative_context_sources(
                     let (key, val) = entry?;
                     let out = decode_output(key.value(), val.value())?;
                     if out.kind == OutputKind::Result
-                        && let Some(text) = out.display_text()
+                        && let Some(text) =
+                            super::super::observations::answer_text(rx, chunk, &out)?
+                                .or_else(|| out.display_text())
                     {
                         chunk_text.push_str(&text);
+                        chunk_text.push('\n');
                     }
                 }
                 if !chunk_text.is_empty() {
@@ -1139,11 +1219,15 @@ fn generative_context_sources(
     // retry carries it with its own input, so skip it on the stopped original.
     let mut replayed_assignment = job.retry.as_ref().map(|retry| retry.original);
     let mut output_bytes = 0usize;
-    let mut selected_bytes = input_text.len().saturating_add(
-        requirements
-            .prompt_bytes(configuration, project, adopted_summary)
-            .map_err(|_| StorageError::corrupted("invalid project context"))?,
-    );
+    let is_summary = job.summary_source.is_some() || conversation.is_chunk_group();
+    let mut selected_bytes = input_text.len();
+    if !is_summary {
+        selected_bytes = selected_bytes.saturating_add(
+            requirements
+                .prompt_bytes(configuration, project, adopted_summary)
+                .map_err(|_| StorageError::corrupted("invalid project context"))?,
+        );
+    }
     let mut recovery_sources: BTreeSet<_> = job.automatic_retry_source().into_iter().collect();
     let mut superseded_inputs = BTreeSet::new();
     let mut image_count = attachments.len();
@@ -1227,7 +1311,11 @@ fn generative_context_sources(
                 ));
             }
         }
-        let prior_attachments = context_attachments(rx, prior.job.input.attachments())?;
+        let prior_attachments = if superseded_inputs.contains(&id) {
+            Vec::new()
+        } else {
+            context_attachments(rx, prior.job.input.attachments())?
+        };
         if is_covered {
             previous = prior.job.previous;
             covered_inputs.push(DevelopmentRetainedInput {
@@ -1352,10 +1440,8 @@ fn generative_context_sources(
             "selected Model does not support images",
         ));
     }
-    let budgeted_summary = job.input.priority == crate::db::entities::JobQueuePriority::Speculative
-        && (job.summary_source.is_some() || conversation.is_chunk_group());
     // Summaries use a dedicated prompt. Verify their budget against that prompt when preparing it.
-    if !budgeted_summary
+    if !is_summary
         && !comparing
         && !requirements.admits_tokens(&configuration.llm, selected_bytes, image_count)
     {

@@ -452,6 +452,9 @@ impl Batch {
         if self.pool_allocation(job)?.is_none() {
             return self.corrupted("request evidence has no Job allocation".into());
         }
+        if request == RequestNumber::FIRST && seq == 1 {
+            self.step(|tx| observations::index_compaction_job(tx, job))?;
+        }
         self.record_execution_event(job, ExecutionEventKind::RequestRecorded { request, seq })?;
         Ok(())
     }
@@ -910,6 +913,9 @@ impl Batch {
             }
             Ok(())
         })?;
+        if seq == 1 && observations::summary_rejection(&record)?.is_some() {
+            self.step(|tx| observations::index_compaction_job(tx, job))?;
+        }
         self.record_execution_event(job, ExecutionEventKind::OutputRecorded { seq })?;
         Ok((seq, id))
     }
@@ -1188,6 +1194,7 @@ impl Batch {
                     Some(&policy),
                     None,
                 )?;
+                batch.step(|tx| observations::index_compaction_job(tx, job_id))?;
                 Ok(())
             })?;
         }

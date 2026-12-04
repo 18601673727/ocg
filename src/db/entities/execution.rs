@@ -154,6 +154,7 @@ pub(crate) struct DevelopmentExecutionContext {
     pub compaction: GlobalCompactionSettings,
     pub attachments: Vec<AttachmentRecord>,
     pub context_selection: MutableContextSelection,
+    pub baseline_unavailable: bool,
     pub compaction_candidates: Vec<Self>,
     pub adopted_summary: Option<VerifiedNativeSummary>,
     pub covered_inputs: Vec<DevelopmentRetainedInput>,
@@ -234,4 +235,5 @@ pub(crate) const AWAITING_TOOL_DECISION: &str = "awaiting_tool_decision";
 pub(crate) struct VerifiedNativeSummary {
     pub manifest: NativeSummaryManifest,
     pub summary: SummarizationResult,
+    pub priority: super::JobQueuePriority,
 }

@@ -348,9 +348,6 @@ pub(crate) async fn rotate_provider_credential(
 ) -> Result<Reply, Refusal> {
     let input: ProviderCredentialInput =
         serde_json::from_slice(body).map_err(|_| INVALID_PROFILE_BODY)?;
-    if !valid_secret_header(&input.credential) {
-        return Err(INVALID_CREDENTIAL);
-    }
     let credential = CredentialSecret::new(input.credential).map_err(|_| INVALID_CREDENTIAL)?;
     let provider = database
         .config(provider.into())
@@ -365,6 +362,10 @@ pub(crate) async fn rotate_provider_credential(
             crate::db::entities::Violation::ProfileChanged,
         )));
     }
+    let model_kind = database
+        .provider_model_kind(provider.id)
+        .await?
+        .ok_or(PROFILE_NOT_FOUND)?;
     let endpoint = connection
         .protocol
         .effective_endpoint(connection.endpoint.as_deref());
@@ -372,7 +373,7 @@ pub(crate) async fn rotate_provider_credential(
     let models = match crate::ai::providers::list_models(
         endpoint,
         Some(credential.as_str()),
-        Some(connection.protocol),
+        (model_kind == crate::db::entities::ConfigKind::Model).then_some(connection.protocol),
         &plan.probe,
     )
     .await
@@ -387,6 +388,7 @@ pub(crate) async fn rotate_provider_credential(
             provider.edit_seq,
             plan.global_revision,
             credential,
+            models.clone(),
         )
         .await
         .map_err(map_mutation_error)?;

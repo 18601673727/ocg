@@ -386,7 +386,7 @@ async fn start_and_exchange(
         }
         let preparation = prepare_or_cancel(cancellation, async {
             use crate::ai::development::{
-                DevelopmentResolvedCandidate, prepare_development_handoff,
+                ContextTokenProbeCounts, DevelopmentResolvedCandidate, prepare_development_handoff,
                 resolve_development_candidate,
             };
             use crate::db::classify_unstarted;
@@ -449,9 +449,15 @@ async fn start_and_exchange(
             authorize_development_candidate(&resolved, offer.as_ref())
                 .map_err(classify_unstarted)?;
             let token_probe = grant.is_none().then_some((database, cancellation));
-            let mut prepared = prepare_development_handoff(resolved, offer.as_ref(), token_probe)
-                .await
-                .map_err(classify_unstarted)?;
+            let mut token_counts = ContextTokenProbeCounts::default();
+            let mut prepared = prepare_development_handoff(
+                resolved,
+                offer.as_ref(),
+                token_probe,
+                &mut token_counts,
+            )
+            .await
+            .map_err(classify_unstarted)?;
             if !prepared.evidence.fits_context_window() {
                 drop(prepared);
                 check_cancelled()?;
@@ -466,9 +472,14 @@ async fn start_and_exchange(
                 let resolved = resolve_development_candidate(database, snapshot).await?;
                 authorize_development_candidate(&resolved, offer.as_ref())
                     .map_err(classify_unstarted)?;
-                prepared = prepare_development_handoff(resolved, offer.as_ref(), token_probe)
-                    .await
-                    .map_err(classify_unstarted)?;
+                prepared = prepare_development_handoff(
+                    resolved,
+                    offer.as_ref(),
+                    token_probe,
+                    &mut token_counts,
+                )
+                .await
+                .map_err(classify_unstarted)?;
             }
             check_cancelled()?;
             database

@@ -30,37 +30,43 @@ pub(crate) enum ModelListRejection {
 
 impl ModelListRejection {
     fn from_response(status: u16, value: Option<&Value>, message: &str) -> Self {
-        let code = value.and_then(|value| {
-            value
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .or_else(|| value.pointer("/error/type").and_then(Value::as_str))
-                .or_else(|| value.get("code").and_then(Value::as_str))
-                .or_else(|| value.get("type").and_then(Value::as_str))
-        });
-        let message = message.to_ascii_lowercase();
-        let expired = matches!(
-            code,
-            Some(
-                "api_key_expired"
-                    | "expired_api_key"
-                    | "token_expired"
-                    | "expired_token"
-                    | "credential_expired"
-            )
-        ) || (message.contains("expired")
-            && ["key", "token", "credential"]
-                .iter()
-                .any(|term| message.contains(term)));
-        if expired {
-            return Self::CredentialExpired;
-        }
-        match (status, code) {
-            (_, Some("insufficient_quota" | "quota_exceeded")) | (402, _) => Self::QuotaExceeded,
-            (401, _) | (_, Some("invalid_api_key" | "invalid_token" | "authentication_error")) => {
+        let code = value
+            .and_then(|value| {
+                value
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .or_else(|| value.pointer("/error/type").and_then(Value::as_str))
+                    .or_else(|| value.get("code").and_then(Value::as_str))
+                    .or_else(|| value.get("type").and_then(Value::as_str))
+            })
+            .map(str::to_ascii_lowercase);
+        match (status, code.as_deref()) {
+            (_, Some("insufficient_quota" | "quota_exceeded")) => Self::QuotaExceeded,
+            (
+                _,
+                Some(
+                    "api_key_expired" | "expired_api_key" | "token_expired" | "expired_token"
+                    | "credential_expired",
+                ),
+            ) => Self::CredentialExpired,
+            (_, Some("invalid_api_key" | "invalid_token" | "authentication_error")) => {
                 Self::Unauthorized
             }
-            (403, _) => Self::Forbidden,
+            (401 | 403, _) => {
+                let message = message.to_ascii_lowercase();
+                if message.contains("expired")
+                    && ["key", "token", "credential"]
+                        .iter()
+                        .any(|term| message.contains(term))
+                {
+                    Self::CredentialExpired
+                } else if status == 401 {
+                    Self::Unauthorized
+                } else {
+                    Self::Forbidden
+                }
+            }
+            (402, _) => Self::QuotaExceeded,
             (429, _) => Self::RateLimited,
             (500..=599, _) => Self::Unavailable,
             _ => Self::Other,
@@ -194,10 +200,10 @@ fn parse_models(
             .or_else(|| value.as_ref()?.get("message")?.as_str())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("provider returned HTTP {status}"));
-        let reason = ModelListRejection::from_response(status, value.as_ref(), &message);
         let message = super::observe::Redactor::new(credential)
             .with_secrets(headers.secrets())
             .text(&message);
+        let reason = ModelListRejection::from_response(status, value.as_ref(), &message);
         return Err(ModelListError::Rejected {
             status_code: status,
             message,

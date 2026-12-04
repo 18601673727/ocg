@@ -254,6 +254,19 @@ pub(crate) enum StoredCredential {
     Undecryptable,
 }
 
+pub(crate) fn read_provider_model_kind(
+    database: &Database,
+    provider: ConfigId,
+) -> Result<Option<ConfigKind>, StorageError> {
+    let rx = read(database)?;
+    let models = crate::db::redb::configs::provider_models_in(&rx, provider)?;
+    Ok(if models.iter().any(|row| row.kind == ConfigKind::Model) {
+        Some(ConfigKind::Model)
+    } else {
+        models.first().map(|row| row.kind)
+    })
+}
+
 pub(crate) fn read_handoff_credential(
     database: &Database,
     reference: &str,
@@ -714,7 +727,8 @@ fn resolve_context_prediction(
             "no enabled Executor offers the project decision model".to_owned()
         ));
     }
-    policy.predictive = configured;
-    policy.bind_prediction(&frozen);
+    if configured.is_none() {
+        policy.bind_prediction(&frozen);
+    }
     Ok(Ok(frozen))
 }

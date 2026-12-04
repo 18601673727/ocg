@@ -138,7 +138,13 @@ pub(super) fn input_token_count_endpoint(
         (LlmTransport::AnthropicMessages, "api.anthropic.com", "/v1" | "/v1/messages") => {
             "messages/count_tokens"
         }
-        _ => return None,
+        (
+            LlmTransport::OpenAiResponses
+            | LlmTransport::AnthropicMessages
+            | LlmTransport::OpenAiChatCompletions,
+            _,
+            _,
+        ) => return None,
     };
     endpoint(provider.effective_endpoint(), resource).ok()
 }

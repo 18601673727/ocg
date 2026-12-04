@@ -199,21 +199,49 @@ impl DatabaseHandle {
         .await
     }
 
+    pub(crate) async fn provider_model_kind(
+        &self,
+        provider: ConfigId,
+    ) -> Result<Option<entities::ConfigKind>, DatabaseError> {
+        self.read(move |database| redb::read_provider_model_kind(database, provider))
+            .await
+    }
+
     pub(crate) async fn rotate_provider_credential(
         &self,
         provider: ConfigId,
         expected_edit_seq: u32,
         headers_revision: u32,
         secret: entities::CredentialSecret,
+        models: Vec<entities::DiscoveredModel>,
     ) -> Result<(String, usize), DatabaseError> {
         let bytes = byte_count(secret.as_str().len()).saturating_add(4096);
         let credential = self.credential_payload(secret).await?;
-        self.write(
-            bytes,
+        self.write_sized(
+            (
+                provider,
+                expected_edit_seq,
+                headers_revision,
+                credential,
+                models,
+            ),
+            |(_, _, _, _, models)| {
+                bytes.saturating_add(
+                    models
+                        .iter()
+                        .map(|model| byte_count(model.id.len()).saturating_add(512))
+                        .sum::<u64>(),
+                )
+            },
             OperationKind::UpdateProfile,
-            (provider, expected_edit_seq, headers_revision, credential),
-            |batch, (provider, edit_seq, headers_revision, credential)| {
-                batch.rotate_provider_credential(provider, edit_seq, headers_revision, &credential)
+            |batch, (provider, edit_seq, headers_revision, credential, models)| {
+                batch.rotate_provider_credential(
+                    provider,
+                    edit_seq,
+                    headers_revision,
+                    &credential,
+                    &models,
+                )
             },
         )
         .await

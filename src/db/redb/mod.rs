@@ -39,6 +39,7 @@ pub(crate) use batch::{
     NativeResourceDelta, Probe, allocated_bytes, compact, persist_staged, probe_committed,
     run_batch_declinable, run_batch_with,
 };
+pub(crate) use reads::catalog::read_provider_model_kind;
 pub(crate) use reads::catalog::{
     StoredCredential, credential_count, read_agent_model_configs, read_attachment, read_config,
     read_configs, read_credential, read_credential_ref_origin_matches,

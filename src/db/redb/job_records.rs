@@ -1,6 +1,6 @@
 use super::reads::execution_context::{
     NativeSourceError, summary_child_job, summary_chunk_jobs, summary_history_job,
-    summary_job_state, summary_turn_head,
+    summary_job_state, summary_turn_head, superseded_summary_inputs,
 };
 use super::{StorageError, TxRead, jobs};
 use crate::db::entities::ToolCallRef;
@@ -8,7 +8,7 @@ use crate::db::entities::{
     AttachmentId, AttachmentRecord, ConfigId, ContentDigest, DependencyCondition,
     FrozenExecutionConfig, JobId, JobLifecycle, JobSpec, JobState, MessageBody, Origin,
     PredictiveCompaction, ProjectId, ProjectRecord, RecordRef, RequestNumber, SubmissionKey,
-    SubmissionRecord, ToolEvidenceRecord,
+    SubmissionRecord, TokenCount, ToolEvidenceRecord,
 };
 use crate::db::entities::{
     ConfigBody, ConfigKind, ExecutionConfiguration, OutcomeKind, Submission, Violation,
@@ -22,7 +22,7 @@ use crate::db::redb::rows::{
 use crate::db::redb::schema::{
     ATTACHMENTS, CHILDREN, CONVERSATIONS, DEPENDENCY_WAITERS, EXECUTORS, JOB_OUTPUTS, JOB_RUNTIME,
     JOBS, LIVE_CHILDREN, MESSAGES, MUTABLE_READY, P_MAX, PENDING, POOL_ALLOCATIONS, POOLS,
-    PROJECTS, REQUEST_EVENTS, SUBMISSIONS, TOOL_CALLS, TURNS,
+    PROJECTS, REQUEST_EVENTS, SUBMISSIONS, TOOL_CALLS,
 };
 use crate::db::redb::{allocations, indexes, reads, reservations, rows, state};
 use ::redb::ReadableTable;
@@ -100,18 +100,27 @@ impl PreparationPlan {
             .iter()
             .try_fold(0u32, |total, &input| total.checked_add(input))?;
         let chunk_count = u32::try_from(chunks.len()).ok()?;
+        // Replaying provider output as UTF-8 can cost more under the local estimator
+        // than the provider's output token count.
+        let replay_multiplier = chunk_count.checked_mul(2)?;
         let output = target
-            .min(budget.checked_sub(base)? / (1 + 2 * chunk_count))
-            .min(window.checked_sub(producer_input)? / (1 + chunk_count))
+            .min(
+                budget.checked_sub(base)?
+                    / (1u32
+                        .checked_add(chunk_count)?
+                        .checked_add(replay_multiplier)?),
+            )
+            .min(window.checked_sub(producer_input)? / (1u32.checked_add(replay_multiplier)?))
             .min(window.checked_sub(*inputs.iter().max()?)?);
         if output == 0 {
             return None;
         }
         let mut windows = inputs
             .into_iter()
-            .map(|input| input + output)
-            .collect::<Vec<_>>();
-        *windows.last_mut()? += chunk_count * output;
+            .map(|input| input.checked_add(output))
+            .collect::<Option<Vec<_>>>()?;
+        let last = windows.last_mut()?;
+        *last = last.checked_add(replay_multiplier.checked_mul(output)?)?;
         Some(Self { output, windows })
     }
 }
@@ -122,9 +131,7 @@ impl Batch {
         conversation: JobId,
         policy: &PredictiveCompaction,
     ) -> Result<PreparationCapacity, BatchError> {
-        use crate::db::entities::{
-            DecisionQuestion, JobQueuePriority, MutableFrozenConfiguration, MutableJobContent,
-        };
+        use crate::db::entities::{JobQueuePriority, MutableFrozenConfiguration};
 
         let cutoff = self
             .now
@@ -136,10 +143,8 @@ impl Batch {
             let events = tx.table(REQUEST_EVENTS)?;
             let producers = {
                 let children = tx.table(CHILDREN)?;
-                let turns = tx.table(TURNS)?;
                 let groups = tx.table(CONVERSATIONS)?;
-                let submissions = tx.table(SUBMISSIONS)?;
-                let mut producers = std::collections::BTreeSet::new();
+                let mut producers = Vec::new();
                 for entry in
                     children.range((conversation.get(), 0)..=(conversation.get(), u128::MAX))?
                 {
@@ -150,25 +155,7 @@ impl Batch {
                     if job.summary_source.is_some()
                         && job.input.priority == JobQueuePriority::Speculative
                     {
-                        producers.insert(id);
-                    } else if matches!(
-                        job.input.content,
-                        MutableJobContent::Decision {
-                            request: crate::db::entities::DecisionRequest {
-                                question: DecisionQuestion::BinaryProbability { .. },
-                                ..
-                            },
-                            ..
-                        }
-                    ) && jobs::is_predictive_helper_in(&children, &turns, &groups, &job)?
-                    {
-                        // Earlier predictive producers were tagged Automatic. Their existing
-                        // submission key still identifies the work they admitted.
-                        if let Some(producer) =
-                            preparation_for_prediction(&submissions, conversation, id)?
-                        {
-                            producers.insert(producer);
-                        }
+                        producers.push(id);
                     }
                 }
 
@@ -223,11 +210,22 @@ impl Batch {
                         None
                     };
                     let used = match final_usage.map(|sample| (sample.input, sample.output)) {
+                        Some((TokenCount::Final(input), TokenCount::Final(output))) => {
+                            input.saturating_add(output)
+                        }
                         Some((
-                            crate::db::entities::TokenCount::Final(input),
-                            crate::db::entities::TokenCount::Final(output),
-                        )) => input.saturating_add(output),
-                        _ => reserved,
+                            TokenCount::Missing
+                            | TokenCount::Provisional(_)
+                            | TokenCount::Conflicted,
+                            _,
+                        ))
+                        | Some((
+                            TokenCount::Final(_),
+                            TokenCount::Missing
+                            | TokenCount::Provisional(_)
+                            | TokenCount::Conflicted,
+                        ))
+                        | None => reserved,
                     };
                     tokens = tokens.saturating_add(used);
                 }
@@ -499,7 +497,11 @@ impl Batch {
             boundaries.reverse();
             let mut text = String::new();
             let mut context_tokens = 0usize;
-            for boundary in &boundaries {
+            let superseded = superseded_summary_inputs(&tables.jobs, conversation, &boundaries)?;
+            for boundary in boundaries
+                .iter()
+                .filter(|boundary| !superseded.contains(&boundary.job))
+            {
                 let job = summary_history_job(&tables.jobs, boundary.job, conversation)?;
                 let input_text = jobs::execution_input_text(&tables.jobs, &job)?;
                 let mut turn_text = format!("User: {input_text}\n");

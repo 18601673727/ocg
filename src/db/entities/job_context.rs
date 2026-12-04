@@ -150,10 +150,10 @@ impl PredictionAcceptance {
                 || result.reported_model.as_deref() == Some(self.reported_model.as_str()))
             && selected == "prepare"
             && distribution.get("prepare").is_some_and(|probability| {
-                *probability * 1_000_000.0 >= f64::from(self.minimum_probability_millionths)
+                *probability >= f64::from(self.minimum_probability_millionths) / 1_000_000.0
             })
             && confidence.semantics == self.confidence_semantics
-            && confidence.value * 1_000_000.0 >= f64::from(self.minimum_confidence_millionths)
+            && confidence.value >= f64::from(self.minimum_confidence_millionths) / 1_000_000.0
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -362,6 +362,11 @@ impl CompactionPolicy {
                 });
             }
         };
+        // Leave at least one headroom's worth of input at the preset target.
+        let headroom = headroom.min(budget / (target_gap + 1));
+        if headroom == 0 {
+            return Err("preset target does not fit the known window");
+        }
         let trigger = budget
             .checked_sub(headroom.saturating_mul(trigger_gap))
             .ok_or("preset trigger does not fit the known window")?;
@@ -848,10 +853,9 @@ pub(crate) enum SummaryRejectionReason {
     PolicyUnavailable,
 }
 
-#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize, ts_rs::TS)]
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CompactionTokenMethod {
-    #[default]
     LocalEstimate,
     ProviderCount,
 }
@@ -860,7 +864,6 @@ pub(crate) enum CompactionTokenMethod {
 pub(crate) struct SummaryRejection {
     pub producer: JobId,
     pub reason: SummaryRejectionReason,
-    #[serde(default)]
     pub method: CompactionTokenMethod,
     pub before_tokens: u64,
     pub after_tokens: u64,

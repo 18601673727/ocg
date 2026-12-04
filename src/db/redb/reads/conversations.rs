@@ -14,9 +14,11 @@ use crate::db::entities::{
     ConfigId, FrozenExecutionConfig, JobQueuePriority, MutableContextSelection,
     MutableFrozenConfiguration, MutableJob, MutableJobContent, MutableJobPhase, OutcomeKind,
 };
-use crate::db::redb::job_records::preparation_for_prediction;
-use crate::db::redb::jobs::{decode_mutable_job, is_predictive_helper_in, mutable_job_in};
-use crate::db::redb::observations::{SentContextUsage, first_request_sent_at, sent_context_usage};
+use crate::db::redb::jobs::{decode_mutable_job, mutable_job_in};
+use crate::db::redb::observations::{
+    CompactionObservation, SentContextUsage, first_request_sent_at, sent_context_usage,
+    summary_rejection,
+};
 use crate::db::redb::reads::execution_context::{
     SummarySourceError, summary_chunk_jobs, verify_native_summary_in,
 };
@@ -29,14 +31,14 @@ use crate::db::redb::reads::read;
 use crate::db::redb::rows::decode_output;
 use crate::db::redb::schema::MAX_PAGE;
 use crate::db::redb::schema::{
-    ATTACHMENTS, CHILD_GROUPS, CHILDREN, CONVERSATION_SEARCH, CONVERSATIONS, JOB_OUTPUTS,
-    JOB_RUNTIME, JOBS, MESSAGES, OPEN_APPROVALS, RECURRENCES, REQUEST_EVENTS, SUBMISSIONS,
+    ATTACHMENTS, CHILD_GROUPS, CHILDREN, CONVERSATION_SEARCH, CONVERSATIONS, JOB_OBSERVATIONS,
+    JOB_OUTPUTS, JOB_RUNTIME, JOBS, MESSAGES, OPEN_APPROVALS, RECURRENCES, REQUEST_EVENTS,
     TOOL_CALLS, TURNS,
 };
 use crate::db::redb::{StorageError, TxRead};
 use crate::db::redb::{indexes, rows, state};
 use ::redb::{Database, ReadOnlyTable, ReadTransaction, ReadableTable};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub(crate) fn read_mutable_conversation_turn_page(
     database: &Database,
@@ -152,60 +154,6 @@ pub(crate) fn read_mutable_conversation_turn_page(
     }))
 }
 
-fn confirmed_adoption(
-    events: &impl ReadableTable<(u128, u32, u32), &'static [u8]>,
-    job: &MutableJob,
-) -> Result<Option<SummaryAdoption>, StorageError> {
-    let MutableContextSelection::AdoptedSummary { producer, .. } = job.context_selection else {
-        return Ok(None);
-    };
-    Ok(
-        first_request_sent_at(events, job.id)?.map(|sent_at| SummaryAdoption {
-            turn: job.id,
-            producer,
-            sent_at,
-            check: None,
-        }),
-    )
-}
-
-fn summary_predictions(
-    rx: &ReadTransaction,
-    conversation: JobId,
-    mut producers: BTreeSet<JobId>,
-) -> Result<BTreeMap<JobId, JobId>, StorageError> {
-    let mut result = BTreeMap::new();
-    let Some(newest) = producers.last().copied() else {
-        return Ok(result);
-    };
-    let children = rx.open_table(CHILDREN)?;
-    let jobs = rx.open_table(JOBS)?;
-    let groups = rx.open_table(CONVERSATIONS)?;
-    let turns = rx.open_table(TURNS)?;
-    let submissions = rx.open_table(SUBMISSIONS)?;
-    // Only a Decision created before the producer could own its preparation receipt.
-    for entry in children
-        .range((conversation.get(), 0)..(conversation.get(), newest.get()))?
-        .rev()
-    {
-        let id = JobId::new(entry?.0.value().1);
-        let Some(row) = jobs.get(id.get())? else {
-            continue;
-        };
-        let decision = decode_mutable_job(id.get(), row.value())?;
-        if is_predictive_helper_in(&children, &turns, &groups, &decision)?
-            && let Some(producer) = preparation_for_prediction(&submissions, conversation, id)?
-            && producers.remove(&producer)
-        {
-            result.insert(producer, id);
-            if producers.is_empty() {
-                break;
-            }
-        }
-    }
-    Ok(result)
-}
-
 fn last_shadow_prediction(
     rx: &ReadTransaction,
     conversation: JobId,
@@ -213,78 +161,59 @@ fn last_shadow_prediction(
     use crate::db::entities::{
         ContextShadowPrediction, DecisionAnswer, DecisionOutcome, DecisionResult,
     };
-    let children = rx.open_table(CHILDREN)?;
-    let jobs = rx.open_table(JOBS)?;
-    let groups = rx.open_table(CONVERSATIONS)?;
-    let turns = rx.open_table(TURNS)?;
+    let Some(id) = CompactionObservation::Shadow.latest(rx, conversation)? else {
+        return Ok(None);
+    };
+    let job = mutable_job_in(rx, id)?
+        .filter(|job| job.parent_id == conversation)
+        .ok_or_else(|| StorageError::corrupted("shadow observation has no prediction Job"))?;
     let outputs = rx.open_table(JOB_OUTPUTS)?;
-    for entry in children
-        .range((conversation.get(), 0)..=(conversation.get(), u128::MAX))?
-        .rev()
+    let outcome = read_state(rx, id)?.outcome.map(|outcome| outcome.kind);
+    let mut projection = ContextShadowPrediction {
+        job: id,
+        state: summary_job_state_label(&job, outcome),
+        selected: None,
+        probability: None,
+        confidence: None,
+    };
+    if outcome == Some(OutcomeKind::Completed)
+        && let Some((key, row)) = outputs
+            .range((id.get(), 0)..=(id.get(), u32::MAX))?
+            .next_back()
+            .transpose()?
     {
-        let id = JobId::new(entry?.0.value().1);
-        let Some(row) = jobs.get(id.get())? else {
-            continue;
-        };
-        let job = decode_mutable_job(id.get(), row.value())?;
-        let MutableJobContent::Decision { request, .. } = &job.input.content else {
-            continue;
-        };
-        if request.state["mode"].as_str() != Some("shadow")
-            || !is_predictive_helper_in(&children, &turns, &groups, &job)?
+        let output = decode_output(key.value(), row.value())?;
+        if let Some(result) = output
+            .value
+            .and_then(|mut value| value.get_mut("decision").map(std::mem::take))
         {
-            continue;
-        }
-        let outcome = read_state(rx, id)?.outcome.map(|outcome| outcome.kind);
-        let mut projection = ContextShadowPrediction {
-            job: id,
-            state: summary_job_state_label(&job, outcome),
-            selected: None,
-            probability: None,
-            confidence: None,
-        };
-        if outcome == Some(OutcomeKind::Completed)
-            && let Some((key, row)) = outputs
-                .range((id.get(), 0)..=(id.get(), u32::MAX))?
-                .next_back()
-                .transpose()?
-        {
-            let output = decode_output(key.value(), row.value())?;
-            if let Some(result) = output
-                .value
-                .and_then(|mut value| value.get_mut("decision").map(std::mem::take))
+            let result = serde_json::from_value::<DecisionResult>(result).map_err(|error| {
+                StorageError::corrupted(format!("invalid shadow prediction: {error}"))
+            })?;
+            if let DecisionOutcome::Answer {
+                answer:
+                    DecisionAnswer::Choice {
+                        selected,
+                        distribution,
+                        confidence,
+                    },
+            } = result.outcome
             {
-                let result = serde_json::from_value::<DecisionResult>(result).map_err(|error| {
-                    StorageError::corrupted(format!("invalid shadow prediction: {error}"))
-                })?;
-                if let DecisionOutcome::Answer {
-                    answer:
-                        DecisionAnswer::Choice {
-                            selected,
-                            distribution,
-                            confidence,
-                        },
-                } = result.outcome
-                {
-                    projection.selected = Some(selected);
-                    projection.probability =
-                        distribution.and_then(|values| values.get("prepare").copied());
-                    projection.confidence = confidence.map(|value| value.value);
-                }
+                projection.selected = Some(selected);
+                projection.probability =
+                    distribution.and_then(|values| values.get("prepare").copied());
+                projection.confidence = confidence.map(|value| value.value);
             }
         }
-        return Ok(Some(projection));
     }
-    Ok(None)
+    Ok(Some(projection))
 }
 
-fn summary_trigger(priority: JobQueuePriority, prediction: Option<JobId>) -> CompactionTrigger {
+fn summary_trigger(priority: JobQueuePriority) -> CompactionTrigger {
     match priority {
         JobQueuePriority::Foreground => CompactionTrigger::Manual,
-        JobQueuePriority::Automatic if prediction.is_none() => CompactionTrigger::RuleBased,
-        JobQueuePriority::Automatic | JobQueuePriority::Speculative => {
-            CompactionTrigger::Predictive
-        }
+        JobQueuePriority::Automatic => CompactionTrigger::RuleBased,
+        JobQueuePriority::Speculative => CompactionTrigger::Predictive,
     }
 }
 
@@ -294,150 +223,93 @@ fn project_turn_compactions(
     turns: &mut [MutableConversationTurn],
 ) -> Result<(), StorageError> {
     let events = rx.open_table(REQUEST_EVENTS)?;
-    let adoptions = turns
-        .iter()
-        .map(|turn| confirmed_adoption(&events, &turn.details.record.job))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut priorities = BTreeMap::new();
-    for adoption in adoptions.iter().flatten() {
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            priorities.entry(adoption.producer)
+    let index = rx.open_table(JOB_OBSERVATIONS)?;
+    for turn in turns {
+        let job = &turn.details.record.job;
+        if index
+            .get(CompactionObservation::Transition.key(conversation, job.id))?
+            .is_none()
         {
-            let producer = mutable_job_in(rx, adoption.producer)?
-                .filter(|job| job.parent_id == conversation && job.summary_source.is_some())
-                .ok_or_else(|| {
-                    StorageError::corrupted("adopted summary has no producer in the conversation")
-                })?;
-            entry.insert(producer.input.priority);
+            continue;
         }
-    }
-    let predictions = summary_predictions(
-        rx,
-        conversation,
-        priorities
-            .iter()
-            .filter_map(|(&job, &priority)| {
-                (priority == JobQueuePriority::Automatic).then_some(job)
-            })
-            .collect(),
-    )?;
-    for (turn, adoption) in turns.iter_mut().zip(adoptions) {
-        if let Some(adoption) = adoption
-            && let Some(&priority) = priorities.get(&adoption.producer)
-        {
-            let trigger = summary_trigger(priority, predictions.get(&adoption.producer).copied());
-            turn.compaction = Some((adoption, trigger));
-        }
+        let adoption = confirmed_adoption(&events, job)?;
+        let summary = mutable_job_in(rx, adoption.producer)?
+            .filter(|job| job.parent_id == conversation && job.summary_source.is_some())
+            .ok_or_else(|| {
+                StorageError::corrupted("adopted summary has no producer in the conversation")
+            })?;
+        turn.compaction = Some((adoption, summary_trigger(summary.input.priority)));
     }
     Ok(())
 }
 
-#[derive(Default)]
-struct SummaryUseHistory {
-    latest: Option<SummaryAdoption>,
-    adoptions: BTreeMap<JobId, SummaryAdoption>,
-    rejections: BTreeMap<JobId, (JobId, crate::db::entities::SummaryRejection)>,
+fn confirmed_adoption(
+    events: &impl ReadableTable<(u128, u32, u32), &'static [u8]>,
+    job: &MutableJob,
+) -> Result<SummaryAdoption, StorageError> {
+    let invalid = || StorageError::corrupted("compaction observation has no confirmed adoption");
+    let MutableContextSelection::AdoptedSummary { producer, .. } = job.context_selection else {
+        return Err(invalid());
+    };
+    let sent_at = first_request_sent_at(events, job.id)?.ok_or_else(invalid)?;
+    Ok(SummaryAdoption {
+        turn: job.id,
+        producer,
+        sent_at,
+        check: None,
+    })
 }
 
-fn summary_use_history(
+fn indexed_adoption(
     rx: &ReadTransaction,
-    conversation: JobId,
-    producers: &BTreeSet<JobId>,
-) -> Result<SummaryUseHistory, StorageError> {
-    use crate::db::entities::{SummaryRejection, UnstartedCause};
-
-    let turns = rx.open_table(TURNS)?;
-    let events = rx.open_table(REQUEST_EVENTS)?;
-    let jobs = rx.open_table(JOBS)?;
+    kind: CompactionObservation,
+    owner: JobId,
+) -> Result<Option<SummaryAdoption>, StorageError> {
+    let Some(turn) = kind.latest(rx, owner)? else {
+        return Ok(None);
+    };
+    let job = mutable_job_in(rx, turn)?
+        .ok_or_else(|| StorageError::corrupted("compaction observation has no Turn"))?;
+    let mut adoption = confirmed_adoption(&rx.open_table(REQUEST_EVENTS)?, &job)?;
     let outputs = rx.open_table(JOB_OUTPUTS)?;
-    let mut history = SummaryUseHistory::default();
-    for entry in turns
-        .range((conversation.get(), 0)..=(conversation.get(), u128::MAX))?
-        .rev()
-    {
-        let id = entry?.0.value().1;
-        let row = jobs
-            .get(id)?
-            .ok_or_else(|| StorageError::corrupted("summary use has no turn"))?;
-        let job = decode_mutable_job(id, row.value())?;
-        if history.rejections.len() < producers.len()
-            && let Some(first) = outputs.get((id, 1))?
-        {
-            let kind = rows::output_kind(first.value())?;
-            if kind == OutputKind::Evaluation
-                || (kind == OutputKind::Result && job.phase == MutableJobPhase::Queued)
-            {
-                let first = decode_output((id, 1), first.value())?;
-                let rejection = match (first.kind, first.code.as_deref(), first.value) {
-                    (OutputKind::Evaluation, Some(SummaryRejection::CODE), Some(value)) => {
-                        Some(value)
-                    }
-                    (
-                        OutputKind::Result,
-                        Some(code),
-                        Some(serde_json::Value::Object(mut value)),
-                    ) if code == UnstartedCause::InputContextTooLarge.code() => {
-                        value.remove("compaction_rejection")
-                    }
-                    _ => None,
-                };
-                if let Some(rejection) = rejection {
-                    let rejection: SummaryRejection =
-                        serde_json::from_value(rejection).map_err(|error| {
-                            StorageError::corrupted(format!(
-                                "invalid compaction rejection: {error}"
-                            ))
-                        })?;
-                    if producers.contains(&rejection.producer) {
-                        history
-                            .rejections
-                            .entry(rejection.producer)
-                            .or_insert((job.id, rejection));
-                    }
-                }
-            }
+    // Adoption evidence precedes request output, and a rejection may precede it.
+    for seq in 1..=2 {
+        let key = (turn.get(), seq);
+        let Some(row) = outputs.get(key)? else {
+            break;
+        };
+        if rows::output_kind(row.value())? != OutputKind::Evaluation {
+            break;
         }
-        if let MutableContextSelection::AdoptedSummary { producer, .. } = job.context_selection {
-            let wanted =
-                producers.contains(&producer) && !history.adoptions.contains_key(&producer);
-            if (history.latest.is_none() || wanted)
-                && let Some(mut adoption) = confirmed_adoption(&events, &job)?
-            {
-                // Startup writes the adoption check before request output, after any rejection.
-                for seq in 1..=2 {
-                    let Some(row) = outputs.get((id, seq))? else {
-                        break;
-                    };
-                    if rows::output_kind(row.value())? != OutputKind::Evaluation {
-                        break;
-                    }
-                    let output = decode_output((id, seq), row.value())?;
-                    if output.code.as_deref() == Some(SummaryAdoptionCheck::CODE) {
-                        let value = output.value.ok_or_else(|| {
-                            StorageError::corrupted("missing summary adoption check")
-                        })?;
-                        adoption.check = Some(serde_json::from_value(value).map_err(|error| {
-                            StorageError::corrupted(format!(
-                                "invalid summary adoption check: {error}"
-                            ))
-                        })?);
-                        break;
-                    }
-                }
-                history.latest.get_or_insert(adoption);
-                if wanted {
-                    history.adoptions.insert(producer, adoption);
-                }
-            }
-        }
-        if history.latest.is_some()
-            && history.adoptions.len() == producers.len()
-            && history.rejections.len() == producers.len()
-        {
+        let output = decode_output(key, row.value())?;
+        if output.code.as_deref() == Some(SummaryAdoptionCheck::CODE) {
+            let value = output
+                .value
+                .ok_or_else(|| StorageError::corrupted("missing summary adoption check"))?;
+            adoption.check = Some(serde_json::from_value(value).map_err(|error| {
+                StorageError::corrupted(format!("invalid summary adoption check: {error}"))
+            })?);
             break;
         }
     }
-    Ok(history)
+    Ok(Some(adoption))
+}
+
+fn indexed_rejection(
+    rx: &ReadTransaction,
+    producer: JobId,
+) -> Result<Option<(JobId, crate::db::entities::SummaryRejection)>, StorageError> {
+    let Some(turn) = CompactionObservation::Rejection.latest(rx, producer)? else {
+        return Ok(None);
+    };
+    let outputs = rx.open_table(JOB_OUTPUTS)?;
+    let key = (turn.get(), 1);
+    let invalid = || StorageError::corrupted("compaction observation has no rejection output");
+    let row = outputs.get(key)?.ok_or_else(invalid)?;
+    let rejection = summary_rejection(&decode_output(key, row.value())?)?
+        .filter(|rejection| rejection.producer == producer)
+        .ok_or_else(invalid)?;
+    Ok(Some((turn, rejection)))
 }
 
 fn summary_job_state_label(job: &MutableJob, outcome: Option<OutcomeKind>) -> &'static str {
@@ -1133,25 +1005,25 @@ fn mutable_context_usage(
 
 pub(in crate::db::redb) fn foreground_context(
     tx: &impl TxRead,
-    tip: Option<JobId>,
+    mut tip: Option<JobId>,
 ) -> Result<Option<FrozenExecutionConfig>, StorageError> {
-    let Some(tip) = tip else {
-        return Ok(None);
-    };
-    let Some(job) = crate::db::redb::jobs::mutable_job_in(tx, tip)? else {
-        return Err(StorageError::corrupted("context turn missing"));
-    };
-    Ok(match job.frozen {
-        Some(MutableFrozenConfiguration::Generative(configuration))
-            if matches!(job.input.content, MutableJobContent::Generative { .. }) =>
+    let mut conversation = None;
+    for _ in 0..4096 {
+        let Some(id) = tip else {
+            break;
+        };
+        let job = mutable_job_in(tx, id)?
+            .filter(|job| conversation.is_none_or(|parent| job.parent_id == parent))
+            .ok_or_else(|| StorageError::corrupted("context turn missing"))?;
+        conversation = Some(job.parent_id);
+        if let Some(MutableFrozenConfiguration::Generative(configuration)) = job.frozen
+            && matches!(job.input.content, MutableJobContent::Generative { .. })
         {
-            Some(configuration)
+            return Ok(Some(configuration));
         }
-        Some(
-            MutableFrozenConfiguration::Generative(_) | MutableFrozenConfiguration::Decision(_),
-        )
-        | None => None,
-    })
+        tip = job.previous;
+    }
+    Ok(None)
 }
 
 pub(crate) fn read_context_state(
@@ -1210,25 +1082,6 @@ pub(crate) fn read_context_state(
             summaries.push((job, source));
         }
     };
-    let producers = summaries
-        .iter()
-        .map(|(job, _)| job.id)
-        .collect::<BTreeSet<_>>();
-    let mut use_history = if summaries.is_empty() && before.is_none() && next_before.is_none() {
-        SummaryUseHistory::default()
-    } else {
-        summary_use_history(&rx, conversation, &producers)?
-    };
-    let predictions = summary_predictions(
-        &rx,
-        conversation,
-        summaries
-            .iter()
-            .filter_map(|(job, _)| {
-                (job.input.priority != JobQueuePriority::Foreground).then_some(job.id)
-            })
-            .collect(),
-    )?;
     let mut work = Vec::with_capacity(summaries.len());
     for (job, source) in summaries {
         let child_id = job.id;
@@ -1248,9 +1101,9 @@ pub(crate) fn read_context_state(
         else {
             continue;
         };
-        let prediction = predictions.get(&child_id).copied();
-        let trigger = summary_trigger(job.input.priority, prediction);
-        let last_adoption = use_history.adoptions.remove(&child_id);
+        let prediction = CompactionObservation::Prediction.latest(&rx, child_id)?;
+        let trigger = summary_trigger(job.input.priority);
+        let last_adoption = indexed_adoption(&rx, CompactionObservation::Adoption, child_id)?;
         let mut chain = None;
         let mut chunks = Vec::new();
         let mut reserved_tokens = summary_request_window(&job);
@@ -1288,11 +1141,7 @@ pub(crate) fn read_context_state(
                     "stale"
                 }
             }
-            None if matches!(stage, ContextPreparationStage::Chunk)
-                && chunks.iter().any(|chunk| chunk.state != "queued") =>
-            {
-                "preparing"
-            }
+            None if chunks.iter().any(|chunk| chunk.state != "queued") => "preparing",
             _ => summary_job_state_label(&job, outcome),
         };
         let failure = if matches!(label, "failed" | "cancelled" | "unknown") {
@@ -1337,7 +1186,7 @@ pub(crate) fn read_context_state(
                 chain,
                 chunks,
                 last_adoption,
-                last_rejection: use_history.rejections.remove(&child_id),
+                last_rejection: indexed_rejection(&rx, child_id)?,
                 prediction,
                 reserved_tokens,
                 reserved_requests,
@@ -1362,7 +1211,7 @@ pub(crate) fn read_context_state(
         predictor_model,
         prediction_unavailable,
         last_shadow_prediction: last_shadow_prediction(&rx, conversation)?,
-        last_use: use_history.latest,
+        last_use: indexed_adoption(&rx, CompactionObservation::Transition, conversation)?,
         work,
         next_before,
     }))

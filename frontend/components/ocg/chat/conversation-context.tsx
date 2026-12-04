@@ -139,7 +139,6 @@ export function ConversationContext(props: { conversation: string; agentProfile?
     ...(status()?.work ?? []),
     ...older().filter((work) => !status()?.work.some((current) => current.job === work.job)),
   ]);
-  const workByJob = createMemo(() => new Map(work().map((item) => [item.job, item])));
   const running = createMemo(() => busy() || Boolean(status()?.steer_blocked_by));
   const agent = createMemo(() =>
     props.agentProfile && profiles()
@@ -252,7 +251,7 @@ export function ConversationContext(props: { conversation: string; agentProfile?
                     const percent = (value: number | null) =>
                       value === null
                         ? "—"
-                        : new Intl.NumberFormat(undefined, { style: "percent" }).format(value);
+                        : new Intl.NumberFormat(i18n.locale, { style: "percent" }).format(value);
                     return (
                       <p>
                         {i18n.t("context.shadowResult", {
@@ -282,7 +281,20 @@ export function ConversationContext(props: { conversation: string; agentProfile?
                 <WorkspaceLink href="/settings/system" class="text-sm underline">
                   {i18n.t("context.globalTitle")}
                 </WorkspaceLink>
-                <div class="space-y-2">
+                <form
+                  class="space-y-2"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const draft = overrideDraft();
+                    if (draft === undefined || busy()) return;
+                    void act(async () => {
+                      if (!api) return;
+                      await api.editConversation(props.conversation, { compaction_policy: draft });
+                      setOverrideDraft(undefined);
+                      setNotice(i18n.t("context.saved"));
+                    });
+                  }}
+                >
                   <label class="flex items-center gap-2 text-sm">
                     <input
                       type="checkbox"
@@ -320,25 +332,11 @@ export function ConversationContext(props: { conversation: string; agentProfile?
                     />
                   )}
                   {overrideDraft() !== undefined && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={busy()}
-                      onClick={() =>
-                        void act(async () => {
-                          if (!api) return;
-                          await api.editConversation(props.conversation, {
-                            compaction_policy: overrideDraft() ?? null,
-                          });
-                          setOverrideDraft(undefined);
-                          setNotice(i18n.t("context.saved"));
-                        })
-                      }
-                    >
+                    <Button type="submit" size="sm" disabled={busy()}>
                       {i18n.t("common.save")}
                     </Button>
                   )}
-                </div>
+                </form>
                 <div class="space-y-2 border-t border-border pt-3">
                   <label class="grid gap-1 text-xs">
                     {i18n.t("context.summarizer")}
@@ -387,9 +385,8 @@ export function ConversationContext(props: { conversation: string; agentProfile?
             )}
             {work().length > 0 && (
               <ol class="space-y-2 border-t border-border pt-3">
-                <For each={[...workByJob().keys()]}>
-                  {(job) => {
-                    const item = createMemo(() => workByJob().get(job)!);
+                <For each={work()} keyed={(item) => item.job}>
+                  {(item) => {
                     return (
                       <li class="space-y-1 rounded-md bg-muted p-2 text-xs [overflow-wrap:anywhere]">
                         <ContextWorkProgress work={item()} />

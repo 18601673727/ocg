@@ -222,13 +222,7 @@ function ChatAssistantMessage() {
 }
 
 export const ChatScreen: Component<ChatScreenProps> = (props) => {
-  const [threadTarget, setThreadTarget] = createSignal(props.searchTarget);
-  createEffect(
-    () => props.searchTarget,
-    (target) => {
-      setThreadTarget(target);
-    },
-  );
+  const [threadTarget, setThreadTarget] = createSignal(() => props.searchTarget);
   const [selection, setSelection] = createSignal<ChatModelSelection | undefined>(
     (() => {
       if (props.session.llmProfile) {

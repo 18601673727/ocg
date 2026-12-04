@@ -1,9 +1,10 @@
 use super::{StorageError, TxRead};
 use crate::db::entities::{
     Actor, AppendedOutput, DependencyCondition, DependencyState, ExecutionEventKind,
-    FrozenConfiguration, FrozenExecutionConfig, JobId, JobSpec, MutableJobInput, MutableJobPhase,
-    Origin, OutcomeCause, OutcomeKind, OutcomeRecord, OutputKind, ProjectId, RecordRef, Recurrence,
-    RecurrenceHalt, RecurrencePhase, ToolCallRef, ToolDecision, ToolOutcome, Violation,
+    FrozenConfiguration, FrozenExecutionConfig, JobId, JobSpec, MutableJobContent, MutableJobInput,
+    MutableJobPhase, Origin, OutcomeCause, OutcomeKind, OutcomeRecord, OutputKind, ProjectId,
+    RecordRef, Recurrence, RecurrenceHalt, RecurrencePhase, ToolCallRef, ToolDecision, ToolOutcome,
+    Violation,
 };
 use crate::db::redb::batch::{
     Batch, BatchError, BatchFailure, BatchOutcome, Commit, Failure, run_batch_declinable,
@@ -186,7 +187,9 @@ impl Batch {
         else {
             return Ok(());
         };
-        let total_tokens = usage.tokens;
+        let reply_tokens =
+            self.step(|tx| super::observations::completed_reply_tokens(tx, job.id))?;
+        let total_tokens = usage.tokens.saturating_add(reply_tokens);
         let policy = resolved.policy;
         let cooldown_micros = i64::from(recipe.cooldown_seconds).saturating_mul(1_000_000);
         let pred_interval_micros = policy.predictive.as_ref().map_or(0, |p| {
@@ -195,7 +198,7 @@ impl Batch {
         let now_micros = self.now.as_unix_micros();
         let cutoff =
             now_micros.saturating_sub(crate::db::entities::PredictiveCompaction::HOUR_MICROS);
-        let (summary_blocked, pred_blocked, pred_count) = self.read_summary_source(|tx| {
+        let (summary_blocked, pred_blocked, shadow_count) = self.read_summary_source(|tx| {
             let children = tx.table(CHILDREN)?;
             let jobs = tx.table(JOBS)?;
             let groups = tx.table(CONVERSATIONS)?;
@@ -203,7 +206,7 @@ impl Batch {
             let turns = tx.table(TURNS)?;
             let mut summary_blocked = false;
             let mut pred_blocked = false;
-            let mut pred_count = 0u32;
+            let mut shadow_count = 0u32;
             for entry in
                 children.range((conversation.get(), 0)..=(conversation.get(), u128::MAX))?
             {
@@ -224,8 +227,11 @@ impl Batch {
                         summary_blocked = true;
                     }
                 } else if is_predictive_helper_in(&children, &turns, &groups, &child_job)? {
-                    if child_job.created_at.as_unix_micros() > cutoff {
-                        pred_count = pred_count.saturating_add(1);
+                    if child_job.created_at.as_unix_micros() > cutoff
+                        && matches!(&child_job.input.content, MutableJobContent::Decision { request, .. }
+                            if request.state["mode"].as_str() == Some("shadow"))
+                    {
+                        shadow_count = shadow_count.saturating_add(1);
                     }
                     if outcome.is_none()
                         || (pred_interval_micros > 0
@@ -236,7 +242,7 @@ impl Batch {
                     }
                 }
             }
-            Ok((summary_blocked, pred_blocked, pred_count))
+            Ok((summary_blocked, pred_blocked, shadow_count))
         })?;
         let rule_triggered = !summary_blocked
             && recipe
@@ -259,17 +265,18 @@ impl Batch {
             resolved.prediction,
             resolved.prediction_trigger,
         ) && !pred_blocked
-            && pred_count
-                < if pred.max_preparations_per_hour == 0 {
-                    6
-                } else {
-                    pred.max_preparations_per_hour
-                }
             && total_tokens >= u64::from(trigger) * 3 / 4
         {
             use crate::db::entities::PredictionMode;
             let may_schedule = match pred.mode {
-                PredictionMode::Shadow => true,
+                PredictionMode::Shadow => {
+                    shadow_count
+                        < if pred.max_preparations_per_hour == 0 {
+                            6
+                        } else {
+                            pred.max_preparations_per_hour
+                        }
+                }
                 PredictionMode::Prepare => {
                     !summary_blocked
                         && !rule_triggered
@@ -323,7 +330,17 @@ impl Batch {
                     prerequisite_context: None,
                 };
                 let req_tag = mutable_configuration_requirement(&wrapped);
-                batch.enqueue_mutable_job(&pred_job, req_tag, TurnMembership::NonTurn, false, true)
+                batch.enqueue_mutable_job(
+                    &pred_job,
+                    req_tag,
+                    TurnMembership::NonTurn,
+                    false,
+                    true,
+                )?;
+                if pred.mode == PredictionMode::Shadow {
+                    batch.step(|tx| super::observations::index_compaction_job(tx, pred_id))?;
+                }
+                Ok(())
             })?;
         }
         Ok(())

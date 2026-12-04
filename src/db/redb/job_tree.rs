@@ -841,13 +841,14 @@ impl Batch {
         );
         let cause = OutcomeCause::Text("compaction stopped by user".to_owned());
         let (running, ended) = self.stop_jobs(jobs, &cause)?;
-        let settled = running.is_empty() && ended.is_empty();
+        let settled = running.is_empty();
+        let already = settled && ended.is_empty();
         Ok(JobAction {
             conversation,
             record_seq: None,
             running,
             ended,
-            already: settled,
+            already,
             settled,
         })
     }
