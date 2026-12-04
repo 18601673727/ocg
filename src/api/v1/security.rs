@@ -2,8 +2,8 @@ use super::config::UiAuthMode;
 use super::{
     ApiRequest, BODY_NOT_ACCEPTED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN, HEADERS_TOO_LARGE, HeaderMap,
     HttpRequest, MAX_HEADER_BYTES, MAX_HEADERS, MAX_PATH_BYTES, MAX_QUERY_BYTES,
-    METHOD_NOT_ALLOWED, Method, Refusal, Token, UNAUTHENTICATED, URI_TOO_LONG, browser, header,
-    route, single, submission_body,
+    METHOD_NOT_ALLOWED, Method, NOT_FOUND, Refusal, Token, UNAUTHENTICATED, URI_TOO_LONG, browser,
+    header, route, single, submission_body,
 };
 
 #[derive(Clone)]
@@ -39,7 +39,7 @@ pub(super) fn admit(
         names_listener(headers, port).ok_or(FORBIDDEN_HOST)?;
         return Ok(None);
     }
-    route(request, |session_route, post_limit| {
+    route(request, |session_route, post_limit, programmatic| {
         let host = names_listener(headers, port).ok_or(FORBIDDEN_HOST)?;
         if !same_origin(headers, &host) {
             return Err(FORBIDDEN_ORIGIN);
@@ -51,6 +51,7 @@ pub(super) fn admit(
             has_assets,
             session_route,
             post_limit,
+            programmatic,
         )
     })
     .map(Some)
@@ -63,6 +64,7 @@ fn admit_caller(
     has_assets: bool,
     session_route: bool,
     post_limit: Option<usize>,
+    programmatic: bool,
 ) -> Result<Caller, Refusal> {
     let method = request.method();
     let headers = request.headers();
@@ -83,6 +85,9 @@ fn admit_caller(
     } else {
         authenticate(headers, token, browser)?
     };
+    if programmatic && !matches!(caller, Caller::Programmatic) {
+        return Err(NOT_FOUND);
+    }
     if let Caller::Operator(session) = &caller
         && method != Method::GET
         && !browser.csrf_matches(session, headers)

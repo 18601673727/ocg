@@ -1798,6 +1798,52 @@ impl Batch {
     }
 }
 
+pub(super) fn standalone_chat_model(
+    tx: &impl TxRead,
+    profile: crate::db::entities::ProfileId,
+) -> Result<FrozenExecutionConfig, BatchError> {
+    let frozen = standalone_chat_configuration(tx, profile)?;
+    if !chat_executor_available(tx, frozen.llm.provider.transport)? {
+        return Err(Violation::InvalidValue(
+            "model",
+            "no active Pool Executor supports the Model transport",
+        )
+        .into());
+    }
+    Ok(frozen)
+}
+
+pub(super) fn chat_executor_available(
+    tx: &impl TxRead,
+    transport: LlmTransport,
+) -> Result<bool, StorageError> {
+    Ok(!super::allocations::pools_offering_capability(
+        tx,
+        ExecutionOperation::LlmRequest,
+        Some(transport),
+    )?
+    .is_empty())
+}
+
+pub(super) fn standalone_chat_configuration(
+    tx: &impl TxRead,
+    profile: crate::db::entities::ProfileId,
+) -> Result<FrozenExecutionConfig, BatchError> {
+    let configuration = ExecutionConfiguration {
+        llm_profile: profile,
+        agent_profile: None,
+        reasoning_effort: None,
+    };
+    let frozen = ConfigurationResolver::for_execution(tx)?.freeze_configuration(configuration)?;
+    let FrozenConfiguration::Generative(frozen) = frozen else {
+        return Err(Violation::InvalidValue("model", "select a generative chat Model").into());
+    };
+    if let Some(reason) = frozen.native_execution_refusal() {
+        return Err(Violation::InvalidValue("model", reason).into());
+    }
+    Ok(frozen)
+}
+
 pub(super) fn freeze_configuration(
     tx: &impl TxRead,
     configuration: ExecutionConfiguration,

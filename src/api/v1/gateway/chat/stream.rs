@@ -1,0 +1,318 @@
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use super::{Result, Tool};
+use crate::ai::providers::openai_compatible::ToolCallAssembler;
+use crate::db::entities::{ChatFinishReason, Timestamp};
+
+const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartKind {
+    Text,
+    Reasoning,
+    Refusal,
+}
+
+struct Part {
+    kind: PartKind,
+    id: String,
+    text: String,
+}
+
+impl Part {
+    fn content(&self) -> Value {
+        match self.kind {
+            PartKind::Text => json!({"type":"output_text","text":self.text,"annotations":[]}),
+            PartKind::Reasoning => json!({"type":"reasoning_text","text":self.text}),
+            PartKind::Refusal => json!({"type":"refusal","refusal":self.text}),
+        }
+    }
+
+    fn item(&self, status: &str, content: Vec<Value>) -> Value {
+        match self.kind {
+            PartKind::Text | PartKind::Refusal => {
+                json!({"type":"message","id":self.id,"role":"assistant","status":status,"content":content})
+            }
+            PartKind::Reasoning => {
+                json!({"type":"reasoning","id":self.id,"status":status,"summary":[],"content":content})
+            }
+        }
+    }
+
+    fn event_prefix(&self) -> &'static str {
+        match self.kind {
+            PartKind::Text => "response.output_text",
+            PartKind::Reasoning => "response.reasoning_text",
+            PartKind::Refusal => "response.refusal",
+        }
+    }
+}
+
+fn id(prefix: &str) -> String {
+    format!("{prefix}_{}", uuid::Uuid::now_v7().simple())
+}
+
+pub(in super::super) struct ResponseStream {
+    response_id: String,
+    created: i64,
+    model: String,
+    names: BTreeMap<String, Tool>,
+    calls: ToolCallAssembler,
+    output: Vec<Value>,
+    part: Option<Part>,
+    text_bytes: usize,
+    sequence: u64,
+    finish_reason: Option<ChatFinishReason>,
+    usage: Value,
+}
+
+impl ResponseStream {
+    pub(super) fn new(model: &str, names: BTreeMap<String, Tool>) -> Self {
+        Self {
+            response_id: id("resp"),
+            created: Timestamp::now().as_unix_micros() / 1_000_000,
+            model: model.to_owned(),
+            names,
+            calls: ToolCallAssembler::default(),
+            output: Vec::new(),
+            part: None,
+            text_bytes: 0,
+            sequence: 0,
+            finish_reason: None,
+            usage: Value::Null,
+        }
+    }
+
+    fn response(&self, status: &str, output: &[Value]) -> Value {
+        json!({"id":self.response_id,"object":"response","created_at":self.created,"status":status,"model":self.model,
+            "output":output,"usage":self.usage,"error":null,"incomplete_details":null})
+    }
+
+    fn number(&mut self, mut events: Vec<Value>) -> Vec<Value> {
+        for event in &mut events {
+            event["sequence_number"] = json!(self.sequence);
+            self.sequence += 1;
+        }
+        events
+    }
+
+    pub(in super::super) fn start(&mut self) -> Vec<Value> {
+        let response = self.response("in_progress", &[]);
+        self.number(vec![
+            json!({"type":"response.created","response":response}),
+            json!({"type":"response.in_progress","response":response}),
+        ])
+    }
+
+    fn close_part(&mut self, events: &mut Vec<Value>, status: &str) {
+        let Some(part) = self.part.take() else {
+            return;
+        };
+        let index = self.output.len();
+        let mut done = json!({"type":format!("{}.done",part.event_prefix()),"output_index":index,"item_id":part.id,"content_index":0});
+        let field = if part.kind == PartKind::Refusal {
+            "refusal"
+        } else {
+            "text"
+        };
+        done[field] = json!(part.text);
+        events.push(done);
+        let content = part.content();
+        if part.kind != PartKind::Reasoning {
+            events.push(json!({"type":"response.content_part.done","output_index":index,"item_id":part.id,"content_index":0,"part":content}));
+        }
+        let item = part.item(status, vec![content]);
+        events.push(json!({"type":"response.output_item.done","output_index":index,"item":item}));
+        self.output.push(item);
+    }
+
+    fn append(&mut self, kind: PartKind, delta: &Value, events: &mut Vec<Value>) -> Result<()> {
+        if delta.is_null() {
+            return Ok(());
+        }
+        let text = delta.as_str().ok_or("provider returned a non-text delta")?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.text_bytes = self.text_bytes.saturating_add(text.len());
+        if self.text_bytes > MAX_TEXT_BYTES {
+            return Err("provider response exceeded the gateway output limit");
+        }
+        if self.part.as_ref().is_none_or(|part| part.kind != kind) {
+            self.close_part(events, "completed");
+            if self.output.len() >= 256 {
+                return Err("provider emitted too many response items");
+            }
+            let part = Part {
+                kind,
+                id: id(if kind == PartKind::Reasoning {
+                    "rs"
+                } else {
+                    "msg"
+                }),
+                text: String::new(),
+            };
+            events.push(json!({"type":"response.output_item.added","output_index":self.output.len(),"item":part.item("in_progress",vec![])}));
+            if kind != PartKind::Reasoning {
+                events.push(json!({"type":"response.content_part.added","output_index":self.output.len(),"item_id":part.id,"content_index":0,"part":part.content()}));
+            }
+            self.part = Some(part);
+        }
+        let part = self.part.as_mut().ok_or("response item is unavailable")?;
+        part.text.push_str(text);
+        events.push(json!({"type":format!("{}.delta",part.event_prefix()),"output_index":self.output.len(),"content_index":0,"item_id":part.id,"delta":text}));
+        Ok(())
+    }
+
+    pub(in super::super) fn chunk(&mut self, chunk: &Value) -> Result<Vec<Value>> {
+        if !chunk["error"].is_null() {
+            return Err("Chat Completions provider returned an error");
+        }
+        let usage = chunk["usage"].as_object();
+        if let Some(usage) = usage {
+            let input = usage
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output = usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total = usage
+                .get("total_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| input.saturating_add(output));
+            self.usage = json!({"input_tokens":input,"output_tokens":output,"total_tokens":total,
+                "input_tokens_details":{"cached_tokens":chunk["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0)},
+                "output_tokens_details":{"reasoning_tokens":chunk["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0)}});
+        }
+        let choices = match &chunk["choices"] {
+            Value::Array(choices) => choices,
+            Value::Null if usage.is_some() => return Ok(Vec::new()),
+            _ => return Err("provider stream has no choices"),
+        };
+        let choice = match choices.as_slice() {
+            [] => return Ok(Vec::new()),
+            [choice] if choice["index"].as_u64().unwrap_or(0) == 0 => choice,
+            _ => return Err("provider returned multiple choices for one response"),
+        };
+        let delta = &choice["delta"];
+        let reason = &choice["finish_reason"];
+        if let Some(finished) = self.finish_reason {
+            let empty_delta = delta.is_null()
+                || delta
+                    .as_object()
+                    .is_some_and(|fields| fields.values().all(Value::is_null));
+            let same_reason = reason.is_null()
+                || matches!(reason.as_str(), Some(""))
+                || reason.as_str() == Some(finished.as_str());
+            if usage.is_some() && empty_delta && same_reason {
+                return Ok(Vec::new());
+            }
+            return Err("provider sent another choice after its finish reason");
+        }
+        let mut events = Vec::new();
+        self.append(
+            PartKind::Reasoning,
+            &delta["reasoning_content"],
+            &mut events,
+        )?;
+        self.append(PartKind::Text, &delta["content"], &mut events)?;
+        self.append(PartKind::Refusal, &delta["refusal"], &mut events)?;
+        self.calls
+            .apply(&delta["tool_calls"])
+            .map_err(|_| "provider sent an invalid tool call")?;
+        if let Some(reason) = reason.as_str().filter(|reason| !reason.is_empty()) {
+            self.finish_reason = Some(match reason {
+                "stop" => ChatFinishReason::Stop,
+                "tool_calls" => ChatFinishReason::ToolCalls,
+                "length" => ChatFinishReason::Length,
+                "content_filter" => ChatFinishReason::ContentFilter,
+                _ => return Err("provider stream ended with an unsupported finish reason"),
+            });
+        }
+        Ok(self.number(events))
+    }
+
+    pub(in super::super) fn finish(&mut self) -> Result<Vec<Value>> {
+        let reason = self
+            .finish_reason
+            .take()
+            .ok_or("provider stream ended without a finish reason")?;
+        let incomplete = match reason {
+            ChatFinishReason::Length => Some("max_output_tokens"),
+            ChatFinishReason::ContentFilter => Some("content_filter"),
+            ChatFinishReason::Stop | ChatFinishReason::ToolCalls => None,
+            ChatFinishReason::Error | ChatFinishReason::Other => {
+                return Err("provider did not complete this response");
+            }
+        };
+        let status = if incomplete.is_some() {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        let mut events = Vec::new();
+        self.close_part(&mut events, status);
+        if incomplete.is_none() {
+            let (calls, refused) = std::mem::take(&mut self.calls)
+                .finish(Some(reason))
+                .map_err(|_| "provider tool call was incomplete")?;
+            if !refused.is_empty() {
+                return Err("provider returned invalid function arguments");
+            }
+            for call in calls {
+                let tool = self
+                    .names
+                    .get(&call.name)
+                    .ok_or("provider selected a tool that was not offered")?;
+                let index = self.output.len();
+                let (kind, field, prefix, arg) = if tool.custom {
+                    let object: Value = serde_json::from_str(&call.arguments)
+                        .map_err(|_| "invalid custom tool arguments")?;
+                    let input = object["input"]
+                        .as_str()
+                        .ok_or("custom tool requires a string input")?
+                        .to_owned();
+                    (
+                        "custom_tool_call",
+                        "input",
+                        "response.custom_tool_call_input",
+                        input,
+                    )
+                } else {
+                    (
+                        "function_call",
+                        "arguments",
+                        "response.function_call_arguments",
+                        call.arguments,
+                    )
+                };
+                let item_id = id(if tool.custom { "ctc" } else { "fc" });
+                let mut item = json!({"type":kind,"id":item_id,"call_id":call.id,"name":tool.name,"status":"in_progress",field:""});
+                if let Some(namespace) = &tool.namespace {
+                    item["namespace"] = json!(namespace);
+                }
+                events.push(
+                    json!({"type":"response.output_item.added","output_index":index,"item":item}),
+                );
+                events.push(json!({"type":format!("{prefix}.delta"),"item_id":item_id,"output_index":index,"delta":arg}));
+                events.push(json!({"type":format!("{prefix}.done"),"item_id":item_id,"output_index":index,field:arg,"name":tool.name}));
+                item[field] = Value::String(arg);
+                item["status"] = json!("completed");
+                events.push(
+                    json!({"type":"response.output_item.done","output_index":index,"item":item}),
+                );
+                self.output.push(item);
+            }
+        }
+        let mut response = self.response(status, &self.output);
+        if let Some(reason) = incomplete {
+            response["incomplete_details"] = json!({"reason":reason});
+        }
+        events.push(json!({"type":format!("response.{status}"),"response":response}));
+        Ok(self.number(events))
+    }
+}

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::atomic::{Ordering, compiler_fence};
 
 use base64::Engine as _;
@@ -83,7 +84,21 @@ impl Spellings {
 
     pub(crate) fn stream<Kind: Copy + Eq>(&self) -> SecretStream<'_, Kind> {
         SecretStream {
-            patterns: self.iter().map(SecretPrefix::new).collect(),
+            patterns: self
+                .iter()
+                .map(|text| SecretPrefix::new(Cow::Borrowed(text)))
+                .collect(),
+            found: false,
+        }
+    }
+
+    pub(crate) fn into_stream<Kind: Copy + Eq>(mut self) -> SecretStream<'static, Kind> {
+        SecretStream {
+            patterns: self
+                .0
+                .drain(..)
+                .map(|text| SecretPrefix::new(Cow::Owned(text)))
+                .collect(),
             found: false,
         }
     }
@@ -112,6 +127,16 @@ impl<Kind> Default for SecretStream<'_, Kind> {
 }
 
 impl<Kind: Copy + Eq> SecretStream<'_, Kind> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    pub(crate) fn contains(&self, text: &str) -> bool {
+        self.patterns
+            .iter()
+            .any(|pattern| text.contains(pattern.spelling.as_ref()))
+    }
+
     pub(crate) fn push(&mut self, kind: Kind, bytes: &[u8]) -> bool {
         self.found = self.found
             || self
@@ -120,23 +145,42 @@ impl<Kind: Copy + Eq> SecretStream<'_, Kind> {
                 .any(|pattern| pattern.find(kind, bytes));
         self.found
     }
+
+    pub(crate) fn pending_prefix(&self, kind: Kind) -> (usize, usize) {
+        self.patterns
+            .iter()
+            .fold((0, 0), |(global, channel), pattern| {
+                let matched = pattern
+                    .by_kind
+                    .iter()
+                    .find(|(candidate, _)| *candidate == kind)
+                    .map_or(0, |(_, matched)| *matched);
+                (global.max(pattern.matched), channel.max(matched))
+            })
+    }
+
+    pub(crate) fn forget_kind(&mut self, kind: Kind) {
+        for pattern in &mut self.patterns {
+            pattern.by_kind.retain(|(candidate, _)| *candidate != kind);
+        }
+    }
 }
 
 struct SecretPrefix<'a, Kind> {
-    spelling: &'a [u8],
+    spelling: Cow<'a, str>,
     fallback: Vec<usize>,
     matched: usize,
     by_kind: Vec<(Kind, usize)>,
 }
 
 impl<'a, Kind: Copy + Eq> SecretPrefix<'a, Kind> {
-    fn new(spelling: &'a str) -> Self {
-        let spelling = spelling.as_bytes();
+    fn new(spelling: Cow<'a, str>) -> Self {
+        let bytes = spelling.as_bytes();
         // KMP stores the longest proper prefix that is also a suffix at each offset.
-        let mut fallback = vec![0; spelling.len()];
+        let mut fallback = vec![0; bytes.len()];
         let mut matched = 0;
-        for (index, &byte) in spelling.iter().enumerate().skip(1) {
-            matched = Self::advance(spelling, &fallback, matched, byte);
+        for (index, &byte) in bytes.iter().enumerate().skip(1) {
+            matched = Self::advance(bytes, &fallback, matched, byte);
             fallback[index] = matched;
         }
         Self {
@@ -155,7 +199,7 @@ impl<'a, Kind: Copy + Eq> SecretPrefix<'a, Kind> {
     }
 
     fn find(&mut self, kind: Kind, bytes: &[u8]) -> bool {
-        let spelling = self.spelling;
+        let spelling = self.spelling.as_bytes();
         let fallback = &self.fallback;
         self.matched = Self::match_bytes(spelling, fallback, self.matched, bytes);
         if self.matched == spelling.len() {
@@ -199,6 +243,14 @@ impl<'a, Kind: Copy + Eq> SecretPrefix<'a, Kind> {
             }
         }
         matched
+    }
+}
+
+impl<Kind> Drop for SecretPrefix<'_, Kind> {
+    fn drop(&mut self) {
+        if let Cow::Owned(text) = &mut self.spelling {
+            wipe_string(text);
+        }
     }
 }
 

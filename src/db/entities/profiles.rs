@@ -31,6 +31,13 @@ impl LlmTransport {
         }
     }
 
+    pub(crate) const fn supports_responses_gateway(self) -> bool {
+        match self {
+            Self::OpenAiResponses | Self::OpenAiChatCompletions => true,
+            Self::AnthropicMessages => false,
+        }
+    }
+
     pub(crate) const fn execution_refusal(self) -> Option<&'static str> {
         match self {
             Self::OpenAiChatCompletions | Self::OpenAiResponses | Self::AnthropicMessages => None,
@@ -519,14 +526,19 @@ impl FrozenExecutionConfig {
     }
 
     pub fn native_execution_refusal(&self) -> Option<&'static str> {
-        match &self.agent {
-            None => return Some("an Agent is required"),
-            Some(agent) if !agent.runs_generative() => {
+        if let Some(agent) = &self.agent {
+            if !agent.runs_generative() {
                 return Some(
                     "the Agent must have the chat or coding capability for a Generative Job",
                 );
             }
-            Some(_) => {}
+        } else if !self
+            .llm
+            .config
+            .declared_capabilities
+            .contains(&ModelCapability::Chat)
+        {
+            return Some("this Model does not declare the chat capability");
         }
         self.provider_refusal()
     }
@@ -735,6 +747,7 @@ pub(crate) enum ProfilePageRecord {
 }
 
 pub(crate) struct AgentModelConfig {
+    pub provider_name: Option<String>,
     pub config: Option<ConfigRecord>,
     pub protocol: Option<LlmTransport>,
     pub executors: Vec<ExecutorId>,

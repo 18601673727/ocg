@@ -30,9 +30,7 @@ pub(crate) fn request_body(
             )
             && uri.port_u16().unwrap_or(443) == 443
     });
-    let gpt_62 = ["gpt-6.2-astra", "gpt-6.2-sol"]
-        .into_iter()
-        .any(|family| matches_model(model, family));
+    let gpt_62 = is_gpt_62(model);
     let cache_options = direct_openai
         && (gpt_62
             || [
@@ -78,26 +76,11 @@ pub(crate) fn request_body(
                 .collect(),
         );
     }
-    if let Some(max) = parameters.max_completion_tokens.or(parameters.max_tokens) {
-        body["max_output_tokens"] = json!(max);
-    }
-    if let Some(effort) = parameters.reasoning_effort.as_deref() {
-        openai_compatible::request::parse_reasoning_effort(effort)
-            .map_err(|error| build(error.to_string()))?;
-        let effort = match (gpt_62, effort) {
-            (true, "none" | "minimal") => "low",
-            _ => effort,
-        };
-        body["reasoning"] = json!({"effort": effort});
-    }
-    if !gpt_62 {
-        if let Some(value) = parameters.temperature {
-            body["temperature"] = json!(value);
-        }
-        if let Some(value) = parameters.top_p {
-            body["top_p"] = json!(value);
-        }
-    }
+    apply_profile_parameters(
+        body.as_object_mut()
+            .ok_or_else(|| build("invalid Responses request"))?,
+        frozen,
+    )?;
     if cache_options {
         body["prompt_cache_options"] = json!({"mode": "implicit", "ttl": "30m"});
         body["reasoning"]["context"] = json!("all_turns");
@@ -117,6 +100,59 @@ pub(crate) fn request_body(
         body["include"] = json!(["reasoning.encrypted_content"]);
     }
     Ok(body)
+}
+
+pub(super) fn apply_profile_parameters(
+    body: &mut serde_json::Map<String, Value>,
+    frozen: &FrozenLlmConfig,
+) -> Result<(), ProviderExecutionError> {
+    let parameters = &frozen.config.parameters;
+    let gpt_62 = is_gpt_62(&frozen.config.model);
+    if let Some(max) = parameters.max_completion_tokens.or(parameters.max_tokens) {
+        body.insert("max_output_tokens".to_owned(), json!(max));
+    }
+    if let Some(effort) = parameters.reasoning_effort.as_deref() {
+        openai_compatible::request::parse_reasoning_effort(effort)
+            .map_err(|error| build(error.to_string()))?;
+        let reasoning = body.entry("reasoning").or_insert_with(|| json!({}));
+        if reasoning.is_null() {
+            *reasoning = json!({});
+        }
+        reasoning
+            .as_object_mut()
+            .ok_or_else(|| build("reasoning must be an object"))?
+            .insert("effort".to_owned(), json!(effort));
+    }
+    if gpt_62 {
+        for field in ["temperature", "top_p", "top_logprobs"] {
+            body.remove(field);
+        }
+        if let Some(Value::Array(include)) = body.get_mut("include") {
+            include.retain(|item| item != "message.output_text.logprobs");
+        }
+        if let Some(Value::Object(reasoning)) = body.get_mut("reasoning")
+            && matches!(
+                reasoning.get("effort").and_then(Value::as_str),
+                Some("none" | "minimal")
+            )
+        {
+            reasoning.insert("effort".to_owned(), json!("low"));
+        }
+    } else {
+        if let Some(value) = parameters.temperature {
+            body.insert("temperature".to_owned(), json!(value));
+        }
+        if let Some(value) = parameters.top_p {
+            body.insert("top_p".to_owned(), json!(value));
+        }
+    }
+    Ok(())
+}
+
+fn is_gpt_62(model: &str) -> bool {
+    ["gpt-6.2-astra", "gpt-6.2-sol"]
+        .into_iter()
+        .any(|family| matches_model(model, family))
 }
 
 fn matches_model(model: &str, family: &str) -> bool {

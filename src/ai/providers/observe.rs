@@ -81,6 +81,12 @@ impl Redactor {
         self
     }
 
+    pub(crate) fn into_secret_stream<Kind: Copy + Eq>(
+        self,
+    ) -> crate::support::secrets::SecretStream<'static, Kind> {
+        self.secrets.into_stream()
+    }
+
     pub(crate) fn text(&self, text: &str) -> String {
         let mut text = text.to_owned();
         for secret in self.secrets.iter() {

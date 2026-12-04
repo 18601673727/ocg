@@ -8,6 +8,26 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub(crate) struct GatewayModel {
+    pub(crate) llm: entities::FrozenLlmConfig,
+    pub(super) credentials: BTreeMap<String, entities::CredentialSecret>,
+}
+
+pub(crate) struct GatewayCatalogModel {
+    pub(crate) id: entities::ConfigId,
+    pub(crate) name: String,
+    pub(crate) provider: String,
+    pub(crate) model: entities::ModelConfig,
+}
+
+impl GatewayModel {
+    pub(crate) fn credential(&self, reference: &str) -> Option<&str> {
+        self.credentials
+            .get(reference)
+            .map(entities::CredentialSecret::as_str)
+    }
+}
+
 pub(crate) struct PreparedDevelopmentHandoff {
     pub(super) candidate: crate::db::entities::DevelopmentCandidate,
     image_ids: Vec<AttachmentId>,

@@ -356,6 +356,24 @@ impl DatabaseHandle {
         .await
     }
 
+    pub(crate) async fn submit_model_prompt(
+        &self,
+        model: entities::ProfileId,
+        prompt: String,
+        create: Submission,
+        submit: Submission,
+    ) -> Result<JobId, DatabaseError> {
+        self.write_sized(
+            (model, prompt, create, submit),
+            |(_, prompt, _, _)| byte_count(prompt.len()).saturating_add(48 * 1024),
+            OperationKind::CreateJobWithInput,
+            |batch, (model, prompt, create, submit)| {
+                batch.submit_model_prompt(model, prompt, create, submit)
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn submit_decision(
         &self,
         name: Option<String>,

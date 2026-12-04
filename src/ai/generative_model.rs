@@ -122,7 +122,6 @@ pub(crate) fn request_body(
         LlmTransport::AnthropicMessages => return anthropic::request_body(frozen, conversation),
     }
     let model = &frozen.config.model;
-    let parameters = &frozen.config.parameters;
     let mut body =
         serde_json::to_value(conversation).map_err(|error| ProviderExecutionError::Build {
             message: format!("could not encode the chat request: {error}"),
@@ -135,6 +134,14 @@ pub(crate) fn request_body(
     object.insert("model".to_owned(), json!(model));
     object.insert("stream".to_owned(), json!(true));
     object.insert("stream_options".to_owned(), json!({"include_usage": true}));
+    apply_chat_parameters(object, &frozen.config.parameters)?;
+    Ok(body)
+}
+
+pub(super) fn apply_chat_parameters(
+    object: &mut serde_json::Map<String, Value>,
+    parameters: &crate::db::entities::LlmParameters,
+) -> Result<(), ProviderExecutionError> {
     if let Some(value) = parameters.temperature {
         object.insert("temperature".to_owned(), json!(value));
     }
@@ -161,7 +168,7 @@ pub(crate) fn request_body(
     if let Some(value) = parameters.frequency_penalty {
         object.insert("frequency_penalty".to_owned(), json!(value));
     }
-    Ok(body)
+    Ok(())
 }
 
 pub(crate) async fn execute_conversation(

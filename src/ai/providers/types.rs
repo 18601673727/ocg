@@ -115,9 +115,12 @@ pub struct ProviderExecutionConfig {
 
 impl ProviderExecutionConfig {
     pub(crate) fn for_profile(&self, frozen: &FrozenExecutionConfig) -> Self {
+        self.for_model(&frozen.llm)
+    }
+
+    pub(crate) fn for_model(&self, model: &crate::db::entities::FrozenLlmConfig) -> Self {
         let mut config = self.clone();
-        if frozen
-            .llm
+        if model
             .config
             .declared_capabilities
             .contains(&crate::db::entities::ModelCapability::Reasoning)
@@ -125,6 +128,14 @@ impl ProviderExecutionConfig {
             config.first_delta_timeout = Some(Duration::from_secs(600));
         }
         config
+    }
+
+    pub(super) fn handshake_timeout(&self, stream: bool) -> Duration {
+        if stream {
+            self.first_delta_timeout.unwrap_or(self.timeout)
+        } else {
+            self.timeout
+        }
     }
 }
 

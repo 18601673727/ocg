@@ -87,6 +87,24 @@ impl DatabaseHandle {
             .await
     }
 
+    pub(crate) async fn gateway_model(
+        &self,
+        profile: entities::ProfileId,
+    ) -> Result<Option<crate::db::GatewayModel>, DatabaseError> {
+        let key = self.shared.credential_key();
+        self.read(move |database| redb::read_gateway_model(database, profile, key.as_deref()))
+            .await
+    }
+
+    pub(crate) async fn gateway_models(
+        &self,
+        before: Option<ConfigId>,
+    ) -> Result<entities::CursorPage<crate::db::GatewayCatalogModel, ConfigId>, DatabaseError> {
+        let key = self.shared.credential_key();
+        self.read(move |database| redb::read_gateway_models(database, before, key.as_deref()))
+            .await
+    }
+
     pub(crate) async fn agent_model_configs(
         &self,
         ids: Vec<ConfigId>,

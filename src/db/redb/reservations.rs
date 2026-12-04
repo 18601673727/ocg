@@ -20,7 +20,9 @@ use crate::db::redb::allocations::{
 };
 use crate::db::redb::batch::{Batch, BatchError, Failure, Probe};
 use crate::db::redb::codec::{Code, encode_scheduled_external_binding};
-use crate::db::redb::jobs::{decode_mutable_job, mutable_priority};
+use crate::db::redb::jobs::{
+    decode_mutable_job, mutable_priority, needs_standalone_prompt, standalone_prompt_refusal,
+};
 use crate::db::redb::reads::read;
 use crate::db::redb::rows::{decode_attachment, decode_output};
 use crate::db::redb::schema::{
@@ -306,10 +308,14 @@ impl Batch {
                 continue;
             }
             let summary_work = self.is_summary_work(&job)?;
-            if !summary_work
-                && matches!(&job.input.content, crate::db::entities::MutableJobContent::Generative { configuration, .. } if configuration.is_none_or(|config| config.agent_profile.is_none()))
-            {
-                continue;
+            if !summary_work && needs_standalone_prompt(&job.input) {
+                let parent = self.require_mutable_conversation(job.parent_id)?;
+                if let Some(reason) = standalone_prompt_refusal(&parent, &job, &job.input) {
+                    self.end_queued_native_job(&job, OutcomeCause::Text(reason.to_owned()))?;
+                    return Ok(DevelopmentReservation::Continue(DevelopmentReadyCursor(
+                        *key,
+                    )));
+                }
             }
             if self.step(|tx| Ok(state::pending(tx, id)?.is_some_and(|counts| counts.0 > 0)))? {
                 continue;

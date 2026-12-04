@@ -61,6 +61,8 @@ pub struct ExecutionConfiguration {
     pub llm_profile: ProfileId,
 }
 
+pub(crate) const MAX_INPUT_BYTES: usize = 32 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MutableJobInput {
     pub priority: JobQueuePriority,

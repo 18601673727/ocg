@@ -9,6 +9,9 @@ use super::{
 };
 
 pub(super) enum Route {
+    Mcp,
+    GatewayModels(Option<crate::db::entities::ConfigId>),
+    GatewayResponse,
     Health(Option<crate::db::entities::AllocationCursor>),
     MutableJob(mutable_jobs::Action),
     Release(JobId),
@@ -167,6 +170,9 @@ pub(super) fn authorize(caller: &Caller, route: Route) -> Result<Route, Refusal>
         (Caller::Anonymous | Caller::BeginSession, Route::SessionStatus) => true,
         (Caller::Programmatic, Route::SessionStatus | Route::SessionRevoke) => false,
         (Caller::Programmatic, _) => true,
+        (Caller::Operator(_), Route::Mcp | Route::GatewayModels(_) | Route::GatewayResponse) => {
+            false
+        }
         (
             Caller::Operator(_),
             Route::Health(_)
@@ -276,7 +282,7 @@ impl<'a> Endpoint<'a> {
 
 pub(super) fn route(
     request: &HttpRequest,
-    admit: impl Fn(bool, Option<usize>) -> Result<Caller, Refusal>,
+    admit: impl Fn(bool, Option<usize>, bool) -> Result<Caller, Refusal>,
 ) -> Result<ApiRequest, Refusal> {
     let query = request.query_string();
     let segments = request
@@ -285,18 +291,27 @@ pub(super) fn route(
         .map(|path| path.split('/').collect::<Vec<_>>())
         .unwrap_or_default();
     let endpoint = Endpoint::default();
+    let programmatic = matches!(segments.as_slice(), ["models"] | ["responses"] | ["mcp"]);
     let resolve = |endpoint: Endpoint<'_>| {
         let (limit, parse) = match (request.method(), endpoint.post, endpoint.delete) {
-            (&Method::GET, _, _) => (None, endpoint.get),
+            (&Method::GET, _, _) if !programmatic || endpoint.get.is_some() => (None, endpoint.get),
             (&Method::POST, Some((limit, parse)), _) => (Some(limit), Some(parse)),
             (&Method::DELETE, _, Some(parse)) => (None, Some(parse)),
+            _ if programmatic => {
+                admit(false, None, true)?;
+                return Err(if endpoint.post.is_some() {
+                    ONLY_POST
+                } else {
+                    METHOD_NOT_ALLOWED
+                });
+            }
             _ if endpoint.session => return Err(SESSION_METHODS),
             (_, Some(_), Some(_)) => return Err(PROFILE_METHODS),
             (_, Some(_), None) => return Err(ONLY_POST),
             _ => return Err(METHOD_NOT_ALLOWED),
         };
         // Authentication and body-header checks precede ID and query parsing, even for unknown GETs.
-        let caller = admit(endpoint.session, limit)?;
+        let caller = admit(endpoint.session, limit, programmatic)?;
         let route = parse.ok_or(NOT_FOUND)?()?;
         if request.method() != Method::GET {
             no_query(query)?;
@@ -314,6 +329,11 @@ pub(super) fn route(
     let get = |parse: ParseRoute<'_>| resolve(endpoint.get(parse));
     let post = |limit, parse: ParseRoute<'_>| resolve(endpoint.post(limit, parse));
     match segments.as_slice() {
+        ["models"] => get(&|| super::gateway::catalog_cursor(query).map(Route::GatewayModels)),
+        ["responses"] => post(super::gateway::MAX_REQUEST_BYTES, &|| {
+            Ok(Route::GatewayResponse)
+        }),
+        ["mcp"] => post(MAX_SUBMISSION_BYTES, &|| Ok(Route::Mcp)),
         ["update"] => resolve(
             endpoint
                 .get(&|| match query {
@@ -1042,6 +1062,7 @@ pub(super) async fn respond(
             Caller::Programmatic | Caller::Anonymous | Caller::BeginSession => Err(NOT_FOUND),
         },
         Route::Events { .. } | Route::Subscription(_) => Err(INTERNAL),
-        Route::AttachmentContent(_) => Err(INTERNAL),
+        Route::GatewayModels(before) => super::gateway::catalog::models(shared, before).await,
+        Route::AttachmentContent(_) | Route::Mcp | Route::GatewayResponse => Err(INTERNAL),
     }
 }

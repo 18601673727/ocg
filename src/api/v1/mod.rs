@@ -2,7 +2,7 @@ use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
@@ -32,8 +32,10 @@ mod config;
 pub mod contracts;
 mod dashboard;
 mod events;
+mod gateway;
 mod jobs;
 mod listener;
+mod mcp;
 mod mutable_jobs;
 mod outputs;
 mod pools;
@@ -108,5 +110,7 @@ struct Shared {
     assets: Option<assets::UiAssets>,
     browser: browser::State,
     streams: AtomicUsize,
-    closing: AtomicBool,
+    gateway_requests: AtomicUsize,
+    gateway_workers: gateway::Workers,
+    closing: flume::Receiver<()>,
 }

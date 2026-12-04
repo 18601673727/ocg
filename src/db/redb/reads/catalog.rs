@@ -1,6 +1,7 @@
 use crate::db::entities::{
     AgentModelConfig, AttachmentRecord, CredentialSecret, CursorPage, ExecutionOperation,
-    ProfilePageRecord, ProfilePageRecords, ProjectRecord, SubmissionKey, SubmissionRecord,
+    FrozenLlmConfig, LlmTransport, ProfileId, ProfilePageRecord, ProfilePageRecords, ProjectRecord,
+    SubmissionKey, SubmissionRecord,
 };
 use crate::db::entities::{AttachmentId, ExecutorId, ProjectId};
 use crate::db::entities::{
@@ -13,7 +14,9 @@ use crate::db::redb::TxRead;
 use crate::db::redb::allocations;
 use crate::db::redb::batch::{BatchError, Failure};
 use crate::db::redb::codec::{Dec, TAG_GLOBAL_COMPACTION, TAG_GLOBAL_HEADERS};
-use crate::db::redb::configs::ConfigurationResolver;
+use crate::db::redb::configs::{
+    ConfigurationResolver, chat_executor_available, standalone_chat_configuration,
+};
 use crate::db::redb::reads::read;
 use crate::db::redb::rows::{
     ConfigRow, CredentialKey, decode_attachment, decode_credential, decode_project,
@@ -23,6 +26,7 @@ use crate::db::redb::schema::MAX_PAGE;
 use crate::db::redb::schema::{
     ATTACHMENTS, CONFIGS, CREDENTIALS, EXECUTORS, META, POOLS, PROJECTS, SUBMISSIONS,
 };
+use crate::db::{GatewayCatalogModel, GatewayModel};
 use ::redb::{Database, ReadableTable};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -220,7 +224,16 @@ pub(crate) fn read_configs(
     limit: usize,
 ) -> Result<CursorPage<ConfigRecord, ConfigId>, StorageError> {
     let rx = read(database)?;
-    let table = rx.open_table(CONFIGS)?;
+    configs_in(&rx, kind, before, limit)
+}
+
+fn configs_in(
+    tx: &impl TxRead,
+    kind: Option<ConfigKind>,
+    before: Option<ConfigId>,
+    limit: usize,
+) -> Result<CursorPage<ConfigRecord, ConfigId>, StorageError> {
+    let table = tx.table(CONFIGS)?;
     let end = before.map_or(u128::MAX, ConfigId::get);
     let limit = limit.clamp(1, MAX_PAGE);
     let mut records = Vec::new();
@@ -292,8 +305,15 @@ pub(crate) fn read_credential(
     reference: &str,
     key: Option<&CredentialKey>,
 ) -> Result<StoredCredential, StorageError> {
-    let rx = read(database)?;
-    let table = rx.open_table(CREDENTIALS)?;
+    credential(&read(database)?, reference, key)
+}
+
+fn credential(
+    tx: &impl TxRead,
+    reference: &str,
+    key: Option<&CredentialKey>,
+) -> Result<StoredCredential, StorageError> {
+    let table = tx.table(CREDENTIALS)?;
     let Some(bytes) = table.get(reference)? else {
         return Ok(StoredCredential::Absent);
     };
@@ -443,6 +463,119 @@ pub(crate) fn read_profile_page(
     })
 }
 
+struct GatewayLookup<'a, Tx> {
+    tx: &'a Tx,
+    key: Option<&'a CredentialKey>,
+    executors: BTreeMap<LlmTransport, bool>,
+    credentials: BTreeMap<String, Option<CredentialSecret>>,
+}
+
+impl<'a, Tx: TxRead> GatewayLookup<'a, Tx> {
+    fn new(tx: &'a Tx, key: Option<&'a CredentialKey>) -> Self {
+        Self {
+            tx,
+            key,
+            executors: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+        }
+    }
+
+    fn available(&mut self, profile: ProfileId) -> Result<Option<FrozenLlmConfig>, StorageError> {
+        let mut llm = match standalone_chat_configuration(self.tx, profile) {
+            Ok(frozen) if frozen.llm.provider.transport.supports_responses_gateway() => frozen.llm,
+            Ok(_) | Err(BatchError(Failure::Rejected(_))) => return Ok(None),
+            Err(BatchError(Failure::Storage(error))) => return Err(error),
+        };
+        let transport = llm.provider.transport;
+        use std::collections::btree_map::Entry;
+        let available = match self.executors.entry(transport) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(chat_executor_available(self.tx, transport)?),
+        };
+        if !available {
+            return Ok(None);
+        }
+
+        // Gateway credentials are loaded from redb with the endpoint and outbound headers.
+        let provider = &mut llm.provider;
+        provider.credential_ref = provider.credential_ref.take().and_then(|reference| {
+            let reference = reference.trim();
+            (!reference.is_empty()).then(|| reference.to_owned())
+        });
+        for reference in provider
+            .credential_ref
+            .as_deref()
+            .into_iter()
+            .chain(provider.headers.secret_refs())
+        {
+            let secret = match self.credentials.entry(reference.to_owned()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(match credential(self.tx, reference, self.key)? {
+                        StoredCredential::Decrypted(secret) => Some(secret),
+                        StoredCredential::Absent | StoredCredential::Undecryptable => None,
+                    })
+                }
+            };
+            if secret.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(llm))
+    }
+}
+
+pub(crate) fn read_gateway_model(
+    database: &Database,
+    profile: ProfileId,
+    key: Option<&CredentialKey>,
+) -> Result<Option<GatewayModel>, StorageError> {
+    let tx = read(database)?;
+    let mut lookup = GatewayLookup::new(&tx, key);
+    let Some(llm) = lookup.available(profile)? else {
+        return Ok(None);
+    };
+    let credentials = lookup
+        .credentials
+        .into_iter()
+        .filter_map(|(reference, secret)| secret.map(|secret| (reference, secret)))
+        .collect();
+    Ok(Some(GatewayModel { llm, credentials }))
+}
+
+pub(crate) fn read_gateway_models(
+    database: &Database,
+    before: Option<ConfigId>,
+    key: Option<&CredentialKey>,
+) -> Result<CursorPage<GatewayCatalogModel, ConfigId>, StorageError> {
+    let tx = read(database)?;
+    let page = configs_in(&tx, Some(ConfigKind::Model), before, MAX_PAGE)?;
+    let mut lookup = GatewayLookup::new(&tx, key);
+    let mut records = Vec::new();
+    for record in page.records {
+        if !record.model_enabled || record.archived_at.is_some() {
+            continue;
+        }
+        let ConfigBody::Model(model) = record.body else {
+            return Err(StorageError::corrupted(
+                "Catalog Model has an unexpected configuration",
+            ));
+        };
+        if let Some(llm) = lookup.available(record.id.into())? {
+            records.push(GatewayCatalogModel {
+                id: record.id,
+                name: record.name,
+                provider: llm.provider.name,
+                model,
+            });
+        }
+    }
+    Ok(CursorPage {
+        records,
+        next: page.next,
+    })
+}
+
 pub(crate) fn read_agent_model_configs(
     database: &Database,
     ids: &[ConfigId],
@@ -452,7 +585,7 @@ pub(crate) fn read_agent_model_configs(
     ids.iter()
         .map(|id| {
             let record = config(&rx, *id)?;
-            let (protocol, executors) = if let Some(ConfigRecord {
+            let (protocol, executors, provider_name) = if let Some(ConfigRecord {
                 body: ConfigBody::Model(model),
                 model_enabled: true,
                 archived_at: None,
@@ -462,6 +595,7 @@ pub(crate) fn read_agent_model_configs(
                 let connection = config(&rx, model.connection_id)?.ok_or_else(|| {
                     StorageError::corrupted("Model references a missing Connection")
                 })?;
+                let provider_name = connection.archived_at.is_none().then_some(connection.name);
                 let ConfigBody::Connection(connection) = connection.body else {
                     return Err(StorageError::corrupted(
                         "Model references a non-Connection configuration",
@@ -478,11 +612,12 @@ pub(crate) fn read_agent_model_configs(
                         )?)
                         .clone(),
                 };
-                (Some(connection.protocol), executors)
+                (Some(connection.protocol), executors, provider_name)
             } else {
-                (None, Vec::new())
+                (None, Vec::new(), None)
             };
             Ok(AgentModelConfig {
+                provider_name,
                 config: record,
                 protocol,
                 executors,

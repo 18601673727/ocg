@@ -1,8 +1,7 @@
 use super::{
-    ActiveSystemSettingsView, App, Arc, AtomicBool, AtomicUsize, DatabaseHandle, HttpServer,
-    HttpServiceConfig, IoConfig, Ipv4Addr, MAX_HEADERS, NativeStops, Ordering, Seconds, Server,
-    ServerConfig, Shared, SharedCfg, SocketAddr, TcpListener, UI_VARIABLE, answer, assets, browser,
-    submissions, web,
+    ActiveSystemSettingsView, App, Arc, AtomicUsize, DatabaseHandle, HttpServer, HttpServiceConfig,
+    IoConfig, Ipv4Addr, MAX_HEADERS, NativeStops, Seconds, Server, ServerConfig, Shared, SharedCfg,
+    SocketAddr, TcpListener, UI_VARIABLE, answer, assets, browser, gateway, submissions, web,
 };
 use crate::host::logger::LogStore;
 
@@ -37,7 +36,7 @@ pub struct ApiServer {
     address: SocketAddr,
     server: Server,
     finished: ntex::rt::JoinHandle<std::io::Result<()>>,
-    pub(super) shared: Arc<Shared>,
+    shutdown: flume::Sender<()>,
 }
 
 impl ApiServer {
@@ -61,6 +60,7 @@ impl ApiServer {
             ),
             None => None,
         };
+        let (shutdown, closing) = flume::bounded(0);
         let shared = Arc::new(Shared {
             database,
             active_system_settings,
@@ -76,9 +76,10 @@ impl ApiServer {
             assets,
             browser: browser::State::default(),
             streams: AtomicUsize::new(0),
-            closing: AtomicBool::new(false),
+            gateway_requests: AtomicUsize::new(0),
+            gateway_workers: gateway::Workers::new(),
+            closing,
         });
-        let kept = shared.clone();
         let server = HttpServer::with_config(
             async move || Ok(web::AppState::new(shared.clone())),
             async move |_| App::new().default_service(web::to_with_state(answer)),
@@ -108,7 +109,7 @@ impl ApiServer {
             address,
             server,
             finished,
-            shared: kept,
+            shutdown,
         })
     }
 
@@ -118,7 +119,7 @@ impl ApiServer {
 
     pub async fn stop(self) -> Result<(), StopError> {
         use ntex::util::{Either, select};
-        self.shared.closing.store(true, Ordering::SeqCst);
+        drop(self.shutdown);
         let mut finished = std::pin::pin!(self.finished);
         let joined = match select(self.server.stop(true), finished.as_mut()).await {
             Either::Left(()) => finished.await,

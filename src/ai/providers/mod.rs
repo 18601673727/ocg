@@ -119,6 +119,114 @@ pub(crate) fn provider_origins_match(
         })
 }
 
+pub(crate) struct PreparedGatewayRequest {
+    url: Url,
+    bytes: Vec<u8>,
+}
+
+pub(crate) enum GatewayPrepareError {
+    Client(&'static str),
+    Configuration,
+}
+
+pub(crate) fn prepare_gateway(
+    llm: &crate::db::entities::FrozenLlmConfig,
+    mut body: Value,
+) -> Result<PreparedGatewayRequest, GatewayPrepareError> {
+    use crate::db::entities::LlmTransport;
+
+    let provider = &llm.provider;
+    let object = body.as_object_mut().ok_or(GatewayPrepareError::Client(
+        "Expected a model request object",
+    ))?;
+    object.insert("model".to_owned(), json!(llm.config.model));
+    let parameters = &llm.config.parameters;
+    let (resource, cap_field, requested) = match provider.transport {
+        LlmTransport::OpenAiResponses => {
+            if object
+                .get("reasoning")
+                .is_some_and(|value| !value.is_object())
+            {
+                return Err(GatewayPrepareError::Client("reasoning must be an object"));
+            }
+            let requested = object.get("max_output_tokens").and_then(Value::as_u64);
+            responses::apply_profile_parameters(object, llm)
+                .map_err(|_| GatewayPrepareError::Configuration)?;
+            if object.get("store") == Some(&Value::Bool(false))
+                && (llm
+                    .config
+                    .declared_capabilities
+                    .contains(&crate::db::entities::ModelCapability::Reasoning)
+                    || object
+                        .get("reasoning")
+                        .and_then(|r| r.get("effort"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|effort| effort != "none"))
+            {
+                let include = object
+                    .entry("include")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .ok_or(GatewayPrepareError::Client("include must be an array"))?;
+                if !include
+                    .iter()
+                    .any(|item| item == "reasoning.encrypted_content")
+                {
+                    include.push(json!("reasoning.encrypted_content"));
+                }
+            }
+            ("responses", "max_output_tokens", requested)
+        }
+        LlmTransport::OpenAiChatCompletions => {
+            let requested = object
+                .remove("max_completion_tokens")
+                .and_then(|value| value.as_u64());
+            super::generative_model::apply_chat_parameters(object, parameters)
+                .map_err(|_| GatewayPrepareError::Configuration)?;
+            object.remove("max_tokens");
+            object.remove("max_completion_tokens");
+            let cap_field =
+                if parameters.max_completion_tokens.is_none() && parameters.max_tokens.is_some() {
+                    "max_tokens"
+                } else {
+                    "max_completion_tokens"
+                };
+            ("chat/completions", cap_field, requested)
+        }
+        LlmTransport::AnthropicMessages => return Err(GatewayPrepareError::Configuration),
+    };
+    // Preserve a client's smaller output bound when the profile also specifies a limit.
+    if let Some(limit) = requested
+        .into_iter()
+        .chain(parameters.max_tokens.map(u64::from))
+        .chain(parameters.max_completion_tokens.map(u64::from))
+        .min()
+    {
+        object.insert(cap_field.to_owned(), json!(limit));
+    }
+    let url = endpoint(provider.effective_endpoint(), resource)
+        .map_err(|_| GatewayPrepareError::Configuration)?;
+    let bytes = serde_json::to_vec(&body).map_err(|_| GatewayPrepareError::Configuration)?;
+    Ok(PreparedGatewayRequest { url, bytes })
+}
+
+pub(crate) async fn send_gateway(
+    model: &crate::db::GatewayModel,
+    prepared: PreparedGatewayRequest,
+    config: &ProviderExecutionConfig,
+) -> Result<(ClientResponse, Instant, observe::Redactor), ProviderExecutionError> {
+    let provider = &model.llm.provider;
+    send_body(
+        prepared.url,
+        (provider.credential_ref.as_deref(), &provider.headers),
+        model,
+        config,
+        ProviderBody::EncodedStreaming(prepared.bytes),
+        Some(provider.transport),
+    )
+    .await
+}
+
 pub(super) fn input_token_count_endpoint(
     provider: &crate::db::entities::ProviderSnapshot,
 ) -> Option<Url> {
@@ -308,10 +416,40 @@ pub(super) async fn send(
     sink: Option<&mut dyn ProviderOutputSink>,
     transport: Option<crate::db::entities::LlmTransport>,
 ) -> Result<(ClientResponse, Instant, observe::Redactor), ProviderExecutionError> {
+    send_body(
+        endpoint,
+        (credential_ref, frozen_headers),
+        resolver,
+        config,
+        ProviderBody::Json { body, sink },
+        transport,
+    )
+    .await
+}
+
+enum ProviderBody<'body, 'sink> {
+    Json {
+        body: &'body Value,
+        sink: Option<&'sink mut dyn ProviderOutputSink>,
+    },
+    EncodedStreaming(Vec<u8>),
+}
+
+async fn send_body(
+    endpoint: Url,
+    (credential_ref, frozen_headers): (Option<&str>, &FrozenHeaders),
+    resolver: &dyn CredentialResolver,
+    config: &ProviderExecutionConfig,
+    mut body: ProviderBody<'_, '_>,
+    transport: Option<crate::db::entities::LlmTransport>,
+) -> Result<(ClientResponse, Instant, observe::Redactor), ProviderExecutionError> {
     use self::headers::{credential_header, resolve_request_headers};
     use self::transport::provider_client_for;
 
-    let stream = transport.is_some() && body.get("stream").and_then(Value::as_bool) == Some(true);
+    let stream = match &body {
+        ProviderBody::Json { body, .. } => transport.is_some() && body["stream"] == true,
+        ProviderBody::EncodedStreaming(_) => true,
+    };
     let anthropic = transport == Some(crate::db::entities::LlmTransport::AnthropicMessages);
     let operation = if transport.is_some() {
         "provider"
@@ -328,11 +466,7 @@ pub(super) async fn send(
     if config.cancellation.is_cancelled() {
         return Err(cancelled());
     }
-    let timeout = if stream {
-        config.first_delta_timeout.unwrap_or(config.timeout)
-    } else {
-        config.timeout
-    };
+    let timeout = config.handshake_timeout(stream);
     let client = provider_client_for(&config.destination, &endpoint).await?;
     let session = config
         .session_id
@@ -363,7 +497,12 @@ pub(super) async fn send(
     if config.cancellation.is_cancelled() {
         return Err(cancelled());
     }
-    if let Some(sink) = sink {
+    if let ProviderBody::Json {
+        body,
+        sink: Some(sink),
+    } = &mut body
+    {
+        // Borrow the sink mutably without consuming the request body.
         sink.sending(body)
             .await
             .map_err(|error| ProviderExecutionError::NotDelivered {
@@ -377,9 +516,15 @@ pub(super) async fn send(
         });
     }
     let started = Instant::now();
+    let send = async {
+        match body {
+            ProviderBody::Json { body, .. } => request.send_json(body).await,
+            ProviderBody::EncodedStreaming(bytes) => request.send_body(bytes).await,
+        }
+    };
     let sent = select(
         config.cancellation.cancelled(),
-        ntex::time::timeout(timeout, request.send_json(body)),
+        ntex::time::timeout(timeout, send),
     )
     .await;
     let response = match sent {

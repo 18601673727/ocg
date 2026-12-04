@@ -119,7 +119,7 @@ pub(super) async fn open(
     job: JobId,
     after_seq: Option<i64>,
 ) -> Result<HttpResponse, Refusal> {
-    if shared.closing.load(Ordering::SeqCst) {
+    if shared.closing.is_disconnected() {
         return Err(SHUTTING_DOWN);
     }
     let slot = Slot::take(shared)?;
@@ -155,6 +155,7 @@ pub(super) async fn open(
         io,
         now,
         shared.stream_limits.stall,
+        None,
         feed,
         Feed::next,
     ))
@@ -164,6 +165,7 @@ pub(super) fn response<F, N>(
     io: Option<IoRef>,
     now: Instant,
     stall: Duration,
+    closing: Option<flume::Receiver<()>>,
     feed: F,
     advance: fn(F) -> N,
 ) -> HttpResponse
@@ -172,7 +174,7 @@ where
     N: Future<Output = Option<(Bytes, F)>> + 'static,
 {
     let polled = Rc::new(Cell::new(now));
-    let watched = io.map(|io| watch(io, polled.clone(), stall));
+    let watched = io.map(|io| watch(io, polled.clone(), stall, closing.clone()));
     HttpResponse::builder(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
@@ -183,6 +185,7 @@ where
             next: None,
             rest: None,
             polled,
+            closing,
             _watched: watched,
         })
 }
@@ -207,20 +210,40 @@ impl Drop for Slot {
     }
 }
 
-fn watch(io: IoRef, polled: Rc<Cell<Instant>>, stall: Duration) -> flume::Sender<()> {
+fn watch(
+    io: IoRef,
+    polled: Rc<Cell<Instant>>,
+    stall: Duration,
+    closing: Option<flume::Receiver<()>>,
+) -> flume::Sender<()> {
     let (watched, ended) = flume::bounded::<()>(1);
     ntex::rt::spawn(async move {
-        loop {
-            if ntex::time::timeout(stall / 4, ended.recv_async())
-                .await
-                .is_ok()
+        let stalled = async {
+            loop {
+                if ntex::time::timeout(stall / 4, ended.recv_async())
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                if polled.get().elapsed() >= stall {
+                    io.terminate();
+                    return;
+                }
+            }
+        };
+        if let Some(closing) = closing {
+            use ntex::util::{Either, select};
+            if matches!(select(closing.recv_async(), stalled).await, Either::Left(_))
+                && ntex::time::timeout(Duration::from_secs(1), ended.recv_async())
+                    .await
+                    .is_err()
             {
-                return;
-            }
-            if polled.get().elapsed() >= stall {
+                // A backpressured socket may never poll the response body again.
                 io.terminate();
-                return;
             }
+        } else {
+            stalled.await;
         }
     });
     watched
@@ -232,6 +255,7 @@ struct Body<F, N> {
     next: Option<Pin<Box<N>>>,
     rest: Option<(Bytes, F)>, // Finish emitting this frame before polling the feed again.
     polled: Rc<Cell<Instant>>,
+    closing: Option<flume::Receiver<()>>,
     _watched: Option<flume::Sender<()>>,
 }
 
@@ -252,6 +276,13 @@ impl<F: Unpin, N: Future<Output = Option<(Bytes, F)>>> Stream for Body<F, N> {
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.polled.set(Instant::now());
+        if self
+            .closing
+            .as_ref()
+            .is_some_and(flume::Receiver::is_disconnected)
+        {
+            return Poll::Ready(None);
+        }
         if let Some((bytes, feed)) = self.rest.take() {
             return Poll::Ready(Some(Ok(self.piece(bytes, feed))));
         }
@@ -299,7 +330,7 @@ impl Feed {
         let limits = self.shared.stream_limits;
         loop {
             if self.ended
-                || self.shared.closing.load(Ordering::SeqCst)
+                || self.shared.closing.is_disconnected()
                 || self.opened.elapsed() >= limits.lifetime
             {
                 return None;

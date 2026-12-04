@@ -1,6 +1,5 @@
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ntex::io::IoRef;
@@ -146,7 +145,7 @@ pub(super) fn open(
     io: Option<IoRef>,
     topic: Topic,
 ) -> Result<HttpResponse, Refusal> {
-    if shared.closing.load(Ordering::SeqCst) {
+    if shared.closing.is_disconnected() {
         return Err(SHUTTING_DOWN);
     }
     let slot = events::Slot::take(shared)?;
@@ -192,6 +191,7 @@ pub(super) fn open(
         io,
         now,
         shared.stream_limits.stall,
+        None,
         feed,
         Feed::next,
     ))
@@ -439,7 +439,7 @@ impl Feed {
         const ROUND_LIMIT: usize = 4 * 1024 * 1024;
         loop {
             if self.ended
-                || self.shared.closing.load(Ordering::SeqCst)
+                || self.shared.closing.is_disconnected()
                 || self.opened.elapsed() >= self.shared.stream_limits.lifetime
             {
                 return None;

@@ -19,7 +19,7 @@ use crate::db::redb::{indexes, reads, state};
 use ::redb::ReadableTable;
 use std::collections::BTreeSet;
 
-pub(super) const MAX_INPUT_BYTES: usize = 32 * 1024;
+pub(super) use crate::db::entities::MAX_INPUT_BYTES;
 
 pub(super) fn invalid_input_character(c: char) -> bool {
     c.is_control() && !matches!(c, '\t' | '\n' | '\r')
@@ -1352,6 +1352,11 @@ impl Batch {
                 ));
             }
             let parent = self.require_mutable_conversation(job.parent_id)?;
+            if !self.is_summary_work(&job)?
+                && let Some(reason) = standalone_prompt_refusal(&parent, &job, &input)
+            {
+                return self.reject(Violation::InvalidValue("configuration", reason));
+            }
             let agent = parent.agent;
             let compatible = match &input.content {
                 crate::db::entities::MutableJobContent::Generative { configuration, .. } => {
@@ -1652,11 +1657,69 @@ impl Batch {
 }
 
 impl Batch {
+    pub(crate) fn submit_model_prompt(
+        &mut self,
+        model: ProfileId,
+        prompt: String,
+        create: crate::db::entities::Submission,
+        submit: crate::db::entities::Submission,
+    ) -> Result<JobId, BatchError> {
+        use crate::db::entities::{
+            ComposerContextId, JobQueuePriority, MutableJobContent, MutableJobInput,
+        };
+
+        if let Some(record) = self.submission(submit.key)? {
+            if record.fingerprint == submit.fingerprint && record.seq == 1 {
+                return Ok(record.job);
+            }
+            return self.reject(Violation::SubmissionKeyUsed {
+                job: record.job,
+                same_request: false,
+            });
+        }
+        if prompt.trim().is_empty() {
+            return self.reject(Violation::InvalidValue("prompt", "the prompt is empty"));
+        }
+        let configuration = ExecutionConfiguration {
+            llm_profile: model,
+            agent_profile: None,
+            reasoning_effort: None,
+        };
+        let frozen = self.inspect(|tx| super::configs::standalone_chat_model(tx, model))?;
+        let input = MutableJobInput {
+            content: MutableJobContent::Generative {
+                text: prompt,
+                attachments: Vec::new(),
+                configuration: Some(configuration),
+            },
+            priority: JobQueuePriority::Foreground,
+        };
+        let context = ComposerContextId::new(self.next_id()?);
+        let id = self.create_job_as(context, input, create, None, None, Actor::User)?;
+        self.submit_with_configuration(
+            id,
+            1,
+            submit,
+            Some(FrozenConfiguration::Generative(frozen)),
+        )?;
+        Ok(id)
+    }
+
     pub(crate) fn submit_mutable_job(
         &mut self,
         id: JobId,
         expected_revision: u64,
         submission: crate::db::entities::Submission,
+    ) -> Result<crate::db::entities::MutableJob, BatchError> {
+        self.submit_with_configuration(id, expected_revision, submission, None)
+    }
+
+    fn submit_with_configuration(
+        &mut self,
+        id: JobId,
+        expected_revision: u64,
+        submission: crate::db::entities::Submission,
+        frozen: Option<FrozenConfiguration>,
     ) -> Result<crate::db::entities::MutableJob, BatchError> {
         use crate::db::entities::MutableJobPhase;
         self.require_allocation_durability()?;
@@ -1726,13 +1789,19 @@ impl Batch {
             ));
         }
         self.inspect(|tx| validate_mutable_input(tx, &job.input))?;
+        if let Some(reason) = standalone_prompt_refusal(&parent, &job, &job.input) {
+            return self.reject(Violation::InvalidValue("configuration", reason));
+        }
         if matches!(
             &job.input.content,
             crate::db::entities::MutableJobContent::Generative { .. }
         ) {
             self.require_generative_predecessors(&job)?;
         }
-        let frozen = self.mutable_execution(&job.input)?;
+        let frozen = match frozen {
+            Some(frozen) => frozen,
+            None => self.mutable_execution(&job.input)?,
+        };
         job.frozen = Some(self.storable_frozen(&frozen)?);
         match &frozen {
             FrozenConfiguration::Generative(frozen) => {
@@ -2235,6 +2304,28 @@ pub(super) fn validate_mutable_input(
         }
     }
     Ok(())
+}
+
+pub(super) fn needs_standalone_prompt(input: &crate::db::entities::MutableJobInput) -> bool {
+    matches!(&input.content, crate::db::entities::MutableJobContent::Generative { configuration, .. }
+        if configuration.is_none_or(|config| config.agent_profile.is_none()))
+}
+
+pub(super) fn standalone_prompt_refusal(
+    parent: &JobSpec,
+    job: &crate::db::entities::MutableJob,
+    input: &crate::db::entities::MutableJobInput,
+) -> Option<&'static str> {
+    (needs_standalone_prompt(input)
+        && (input.configuration().is_none()
+            || parent.project.is_some()
+            || parent.parent_id.is_some()
+            || parent.agent.is_some()
+            || job.previous.is_some()
+            || job.retry.is_some()
+            || job.submitted_by != Actor::User
+            || !input.attachments().is_empty()))
+    .then_some("a model without an Agent requires an independent user text prompt")
 }
 
 pub(super) fn generative_execution(

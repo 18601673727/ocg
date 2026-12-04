@@ -1,3 +1,7 @@
+use ntex::io::IoRef;
+use ntex::util::{Either, select};
+use std::future::Future;
+
 use super::contracts::envelope;
 use super::{
     ApiRequest, Arc, DatabaseError, HeaderMap, HeaderValue, HttpRequest, HttpResponse, Route,
@@ -40,7 +44,7 @@ impl Refusal {
         self
     }
 
-    fn response(&self) -> HttpResponse {
+    pub(super) fn response(&self) -> HttpResponse {
         let body = envelope(serde_json::json!({
             "error": serde_json::json!({
                 "code": self.code.to_owned(),
@@ -235,11 +239,21 @@ fn json_response(status: StatusCode, body: &Value) -> HttpResponse {
     json_bytes_response(status, body.to_string().into_bytes())
 }
 
-fn json_bytes_response(status: StatusCode, body: Vec<u8>) -> HttpResponse {
-    HttpResponse::builder(status)
-        .header(header::CONTENT_TYPE, "application/json")
+fn uncached_response(status: StatusCode) -> ntex::web::HttpResponseBuilder {
+    let mut response = HttpResponse::builder(status);
+    response
         .header(header::CACHE_CONTROL, "no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    response
+}
+
+pub(super) fn empty_response(status: StatusCode) -> HttpResponse {
+    uncached_response(status).build()
+}
+
+pub(super) fn json_bytes_response(status: StatusCode, body: Vec<u8>) -> HttpResponse {
+    uncached_response(status)
+        .header(header::CONTENT_TYPE, "application/json")
         .body(body)
 }
 
@@ -298,6 +312,22 @@ pub(super) async fn answer(
             route,
             body_limit: limit,
         })) => match authorize(&caller, route) {
+            Ok(Route::GatewayResponse) => {
+                super::gateway::respond(
+                    shared,
+                    request.io().cloned(),
+                    LimitedBody { payload, limit },
+                )
+                .await
+            }
+            Ok(Route::Mcp) => while_connected(&shared.closing, request.io(), async {
+                match (LimitedBody { payload, limit }).read().await {
+                    Ok(body) => super::mcp::answer(shared, request.headers(), &body).await,
+                    Err(refusal) => refusal.response(),
+                }
+            })
+            .await
+            .unwrap_or_else(|refusal| refusal.response()),
             Ok(Route::Events { job, after_seq }) => {
                 events::open(shared, request.io().cloned(), job, after_seq)
                     .await
@@ -356,6 +386,32 @@ pub(super) fn submission_body(headers: &HeaderMap, limit: usize) -> Result<(), R
         Ok(())
     } else {
         Err(UNSUPPORTED_MEDIA_TYPE)
+    }
+}
+
+pub(super) async fn while_connected<T>(
+    closing: &flume::Receiver<()>,
+    io: Option<&IoRef>,
+    work: impl Future<Output = T>,
+) -> Result<T, Refusal> {
+    let interrupted = async {
+        if let Some(io) = io {
+            match select(closing.recv_async(), io.on_disconnect()).await {
+                Either::Left(_) => SHUTTING_DOWN,
+                Either::Right(()) => Refusal::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "client_disconnected",
+                    "The client disconnected",
+                ),
+            }
+        } else {
+            let _ = closing.recv_async().await;
+            SHUTTING_DOWN
+        }
+    };
+    match select(interrupted, work).await {
+        Either::Left(refusal) => Err(refusal),
+        Either::Right(value) => Ok(value),
     }
 }
 
