@@ -10,7 +10,7 @@ use crate::db::{DatabaseError, DatabaseHandle, DevelopmentHandoffError};
 use crate::jobs::authorization::scheduled::ScheduledExternalGrant;
 use crate::jobs::execution::runtime::{
     EndpointPolicy, WorkspaceTools, supervise_development_decision,
-    supervise_development_generative,
+    supervise_development_generative, supervise_speech,
 };
 use crate::jobs::execution::tools::native::NativeTooling;
 use crate::support::cancellation::CancellationReason;
@@ -86,6 +86,13 @@ fn prepared_native_policy(
     let Some(frozen) = prepared.generative_configuration() else {
         return Err("generative_required");
     };
+    if prepared.is_speech() {
+        if frozen.speech_refusal().is_some() {
+            return Err("speech_configuration_refused");
+        }
+        return EndpointPolicy::from_model_endpoint(frozen.llm.provider.effective_endpoint())
+            .ok_or("endpoint_not_supported");
+    }
     let refusal = if prepared.is_summary_producer() {
         frozen.provider_refusal()
     } else {
@@ -418,6 +425,7 @@ async fn start_and_exchange(
             check_cancelled()?;
             let offer = if let DevelopmentResolvedCandidate::Generative(context) = &resolved
                 && !context.snapshot.is_summary_work()
+                && context.snapshot.job.speech.is_none()
             {
                 let context = &context.snapshot;
                 tooling
@@ -457,6 +465,9 @@ async fn start_and_exchange(
                 .load_handoff_credentials(&mut prepared.evidence)
                 .await?;
             check_cancelled()?;
+            if prepared.evidence.is_speech() && grant.is_some() {
+                return Err(invalid("speech_requires_configured_provider"));
+            }
             let policy = match grant {
                 None => prepared_native_policy(&prepared.evidence),
                 Some(grant) => grant
@@ -534,7 +545,9 @@ async fn start_and_exchange(
         Ok(None) => "the reservation was settled before execution".to_owned(),
         Ok(Some((handoff, policy))) => {
             let tools = tooling.into_execution();
-            let exchange = if operation == ExecutionOperation::Decision
+            let exchange = if handoff.handoff.speech_text().is_some() {
+                supervise_speech(database, &handoff.handoff, &config, policy).await
+            } else if operation == ExecutionOperation::Decision
                 || handoff.handoff.decision_inputs().is_some()
             {
                 supervise_development_decision(database, handoff, &config, policy).await

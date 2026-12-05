@@ -314,6 +314,17 @@ pub(crate) async fn prepare_development_handoff(
         DevelopmentResolvedCandidate::Generative(context) => {
             let snapshot = &context.snapshot;
             let frozen = &snapshot.configuration;
+            if let Some(speech) = snapshot.job.speech {
+                let request =
+                    super::providers::speech_request(frozen, snapshot.job.input.text(), speech);
+                return Ok(PreparedDevelopmentExecution::new(
+                    DevelopmentCandidate::Generative(context.snapshot),
+                    Vec::new(),
+                    request,
+                    None,
+                    false,
+                ));
+            }
             let responses =
                 frozen.llm.provider.transport == entities::LlmTransport::OpenAiResponses;
             let is_summary = snapshot.is_summary_work();

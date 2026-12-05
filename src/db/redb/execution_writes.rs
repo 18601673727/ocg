@@ -428,9 +428,9 @@ impl Batch {
                     "request evidence would overwrite history",
                 ));
             }
-            if let Some(kind) = observations::observation_kind(&events, &event)? {
+            if let Some(key) = observations::request_observation_key(&events, &event)? {
                 tx.open_table(JOB_OBSERVATIONS)?
-                    .insert((job.get(), kind, 0, id), (request.get(), seq))?;
+                    .insert(key, (request.get(), seq))?;
             }
             if let Some(key) = timeline {
                 tx.open_table(REQUEST_TIMELINE)?.insert(key, ())?;
@@ -1249,6 +1249,34 @@ impl Batch {
         self.finish_development_job(proof.token(), &job, expected_seq, finalization)
     }
 
+    pub(crate) fn finalize_speech_job(
+        &mut self,
+        proof: &crate::db::handoff::DevelopmentWriteProof,
+        expected_seq: u32,
+        published: crate::db::mutations::PublishedAttachment,
+        duration_ms: u64,
+        model: String,
+    ) -> Result<crate::db::entities::AppendedOutput, BatchError> {
+        use crate::db::entities::{FinalResult, JobFinalization};
+        let job =
+            self.require_development_write_for(proof, Some(ExecutionOperation::LlmRequest))?;
+        if job.speech.is_none() {
+            return self.reject(Violation::InvalidValue("handoff", "Speech Job required"));
+        }
+        let artifact_id = crate::db::mutations::create_attachment(self, published)?;
+        self.finish_development_job(
+            proof.token(),
+            &job,
+            expected_seq,
+            JobFinalization::Completed(FinalResult {
+                summary: None,
+                code: Some(crate::db::entities::SpeechParameters::COMPLETED_CODE.to_owned()),
+                goal_reached: Some(true),
+                value: Some(serde_json::json!({ "artifact_id": artifact_id, "duration_ms": duration_ms, "model": model })),
+            }),
+        )
+    }
+
     fn finish_development_job(
         &mut self,
         token: crate::db::entities::AllocationToken,
@@ -1360,6 +1388,7 @@ impl Batch {
         self.freed_capacity = true;
         self.probe = Some(Probe::Outcome(token.job));
         if kind == OutcomeKind::Completed
+            && job.speech.is_none()
             && !self.is_summary_work(job)?
             && matches!(
                 job.input.content,

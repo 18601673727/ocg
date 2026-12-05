@@ -23,6 +23,12 @@ pub(crate) fn authorize_development_candidate(
         DevelopmentResolvedCandidate::Generative(context) => {
             let snapshot = &context.snapshot;
             let frozen = &snapshot.configuration;
+            if snapshot.job.speech.is_some() {
+                if frozen.speech_refusal().is_some() || offer.is_some() {
+                    return Err(unavailable());
+                }
+                return Ok(());
+            }
             let is_summary = snapshot.is_summary_work();
             let granted = !is_summary
                 && frozen

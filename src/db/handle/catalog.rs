@@ -114,6 +114,15 @@ impl DatabaseHandle {
             .await
     }
 
+    pub(crate) async fn speech_models(
+        &self,
+        before: Option<ConfigId>,
+    ) -> Result<entities::CursorPage<crate::db::ChatCatalogModel, ConfigId>, DatabaseError> {
+        let key = self.shared.credential_key();
+        self.read(move |database| redb::read_speech_models(database, before, key.as_deref()))
+            .await
+    }
+
     pub(crate) async fn agent_model_configs(
         &self,
         ids: Vec<ConfigId>,
@@ -480,6 +489,37 @@ impl DatabaseHandle {
         &self,
         attachment: Attachment,
     ) -> Result<AttachmentId, AttachmentError> {
+        self.publish_attachment(
+            Arc::new(attachment),
+            AttachmentOrigin::UserProvided,
+            |published, submitted| async move {
+                self.write_sized(
+                    Box::new(published),
+                    |attachment| {
+                        byte_count(attachment.mime.len())
+                            .saturating_add(text_bytes(attachment.display_name.as_deref()))
+                    },
+                    OperationKind::CreateAttachment,
+                    move |batch, attachment| {
+                        submitted.store(true, Ordering::Release);
+                        mutations::create_attachment(batch, *attachment)
+                    },
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn publish_attachment<R, F>(
+        &self,
+        attachment: Arc<Attachment>,
+        origin: AttachmentOrigin,
+        commit: impl FnOnce(PublishedAttachment, Arc<AtomicBool>) -> F,
+    ) -> Result<R, AttachmentError>
+    where
+        F: std::future::Future<Output = Result<R, DatabaseError>>,
+    {
         mutations::check_new_attachment(&attachment).map_err(DatabaseError::Rejected)?;
         self.check_write_admission(
             &self
@@ -515,9 +555,9 @@ impl DatabaseHandle {
             let published = PublishedAttachment {
                 sha256: pin.digest(),
                 byte_length: attachment.content.len() as u64,
-                mime: attachment.mime,
-                display_name: attachment.display_name,
-                origin: AttachmentOrigin::UserProvided,
+                mime: attachment.mime.clone(),
+                display_name: attachment.display_name.clone(),
+                origin,
             };
             if handoff_tx.send(Ok(published)).is_err() {
                 pin.release();
@@ -548,20 +588,7 @@ impl DatabaseHandle {
                 return Err(DatabaseError::WorkerPanicked.into());
             }
         };
-        let created = self
-            .write_sized(
-                Box::new(published),
-                |attachment| {
-                    byte_count(attachment.mime.len())
-                        .saturating_add(text_bytes(attachment.display_name.as_deref()))
-                },
-                OperationKind::CreateAttachment,
-                move |batch, attachment| {
-                    submitted.store(true, Ordering::Release);
-                    mutations::create_attachment(batch, *attachment)
-                },
-            )
-            .await;
+        let created = commit(published, submitted).await;
         let settled = match &created {
             Ok(_) => true,
             Err(error) => matches!(

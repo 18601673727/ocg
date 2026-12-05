@@ -1829,6 +1829,33 @@ pub(super) fn standalone_chat_configuration(
     tx: &impl TxRead,
     profile: crate::db::entities::ProfileId,
 ) -> Result<FrozenExecutionConfig, BatchError> {
+    let frozen = standalone_model_configuration(tx, profile)?;
+    if let Some(reason) = frozen.native_execution_refusal() {
+        return Err(Violation::InvalidValue("model", reason).into());
+    }
+    Ok(frozen)
+}
+
+pub(super) fn standalone_speech_model(
+    tx: &impl TxRead,
+    profile: crate::db::entities::ProfileId,
+) -> Result<FrozenExecutionConfig, BatchError> {
+    let frozen = standalone_model_configuration(tx, profile)?;
+    if let Some(reason) = frozen.speech_refusal() {
+        return Err(Violation::InvalidValue("model", reason).into());
+    }
+    if !chat_executor_available(tx, frozen.llm.provider.transport)? {
+        return Err(
+            Violation::InvalidValue("model", "no active OpenAI Chat Completions Executor").into(),
+        );
+    }
+    Ok(frozen)
+}
+
+fn standalone_model_configuration(
+    tx: &impl TxRead,
+    profile: crate::db::entities::ProfileId,
+) -> Result<FrozenExecutionConfig, BatchError> {
     let configuration = ExecutionConfiguration {
         llm_profile: profile,
         agent_profile: None,
@@ -1836,11 +1863,8 @@ pub(super) fn standalone_chat_configuration(
     };
     let frozen = ConfigurationResolver::for_execution(tx)?.freeze_configuration(configuration)?;
     let FrozenConfiguration::Generative(frozen) = frozen else {
-        return Err(Violation::InvalidValue("model", "select a generative chat Model").into());
+        return Err(Violation::InvalidValue("model", "select a generative Model").into());
     };
-    if let Some(reason) = frozen.native_execution_refusal() {
-        return Err(Violation::InvalidValue("model", reason).into());
-    }
     Ok(frozen)
 }
 

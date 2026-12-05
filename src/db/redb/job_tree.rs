@@ -1295,6 +1295,12 @@ impl Batch {
                 "not a turn of this conversation",
             ));
         }
+        if original.speech.is_some() {
+            return self.reject(Violation::InvalidValue(
+                "turn",
+                "submit a new Speech request to generate again",
+            ));
+        }
         if original.summary_source.is_some()
             || self.group_head(conversation)? != Some(turn)
             || !self.step(|tx| {

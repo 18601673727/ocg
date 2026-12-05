@@ -317,6 +317,7 @@ impl Batch {
                     child_results: Vec::new(),
                     child_notice: None,
                     prerequisite_context: None,
+                    speech: None,
                 };
                 let req_tag = mutable_configuration_requirement(&wrapped);
                 batch.enqueue_mutable_job(
@@ -732,6 +733,7 @@ impl Batch {
             child_results: Vec::new(),
             child_notice: None,
             prerequisite_context: None,
+            speech: None,
         };
         let req_tag = mutable_configuration_requirement(&wrapped);
         self.enqueue_mutable_job(&dec_job, req_tag, TurnMembership::Turn, false, true)?;

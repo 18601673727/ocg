@@ -1,4 +1,5 @@
 use crate::db::ObservationChange;
+use crate::db::attachments::AttachmentError;
 use crate::db::commands::Command;
 use crate::db::commands::{
     byte_count, debug_bytes, json_bytes, output_bytes, search_index_bytes, text_bytes,
@@ -9,7 +10,7 @@ use crate::db::entities::{
     ProviderAnswer, ProviderRequestRecord, RequestNumber, ToolCallRef, ToolEvidence,
     ToolEvidenceRecord, ToolOutcome, Violation,
 };
-use crate::db::errors::DatabaseError;
+use crate::db::errors::{CommandOutcome, DatabaseError, OperationStatus};
 use crate::db::handoff::{
     DevelopmentHandoff, DevelopmentHandoffError, DevelopmentOutputGuard,
     DevelopmentUsageCheckpoint, DevelopmentWriteProof, PreparedDevelopmentHandoff,
@@ -21,8 +22,31 @@ use crate::db::{entities, mutations, redb};
 use crate::support::cancellation::CancellationToken;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
 
 const CANCELLED_BEFORE_CLAIM: &str = "execution cancelled before claim";
+const SPEECH_WRITE_GRACE: Duration = Duration::from_secs(30);
+
+async fn retry_speech_write(error: &DatabaseError, deadline: Instant) -> bool {
+    let delay = if matches!(error, DatabaseError::QueueFull) {
+        Duration::from_millis(100)
+    } else if matches!(
+        error,
+        DatabaseError::DiskProtected(_)
+            | DatabaseError::RefusedByDiskProtection { .. }
+            | DatabaseError::InsufficientSpace { .. }
+    ) {
+        Duration::from_secs(1)
+    } else {
+        return false;
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    ntex::time::sleep(delay.min(remaining)).await;
+    Instant::now() < deadline
+}
 
 fn finalization_bytes(finalization: &JobFinalization) -> u64 {
     let result = finalization.result();
@@ -604,6 +628,134 @@ impl DatabaseHandle {
             .await;
         guard.known = !matches!(result, Err(DatabaseError::OutcomeUnknown { .. }));
         result
+    }
+
+    pub(crate) async fn finalize_speech_job(
+        &self,
+        handoff: &DevelopmentHandoff,
+        bytes: Vec<u8>,
+        duration_ms: u64,
+        model: String,
+    ) -> Result<AppendedOutput, DatabaseError> {
+        let (mut guard, DevelopmentWriteProof { token, revision }) =
+            self.begin_development_write(handoff)?;
+        let expected_seq = handoff.first_output_sequence();
+        let attachment = Arc::new(entities::Attachment {
+            mime: entities::SpeechParameters::MIME.to_owned(),
+            display_name: Some(format!("{}.mp3", handoff.job())),
+            content: bytes,
+        });
+        let model = model.as_str();
+        let deadline = Instant::now() + SPEECH_WRITE_GRACE;
+        let result = loop {
+            let result = self
+                .publish_attachment(
+                    attachment.clone(),
+                    entities::AttachmentOrigin::ModelProduced,
+                    |published, submitted| async move {
+                        // Keep the staged file pinned while retrying its database publication.
+                        loop {
+                            let submitted = submitted.clone();
+                            let result = self
+                                .write_output(
+                                    token.job,
+                                    (
+                                        DevelopmentWriteProof { token, revision },
+                                        published.clone(),
+                                        model.to_owned(),
+                                    ),
+                                    |(_, _, model)| 4096 + byte_count(model.len()),
+                                    OperationKind::FinalizeJob,
+                                    move |batch, (proof, published, model)| {
+                                        submitted.store(true, Ordering::Release);
+                                        batch.finalize_speech_job(
+                                            &proof,
+                                            expected_seq,
+                                            published,
+                                            duration_ms,
+                                            model,
+                                        )
+                                    },
+                                )
+                                .await;
+                            match result {
+                                Err(ref error) if retry_speech_write(error, deadline).await => {}
+                                Err(DatabaseError::OutcomeUnknown { operation, .. })
+                                    if matches!(
+                                        self.reconcile_operation(operation).await,
+                                        Ok(OperationStatus::Committed)
+                                    ) =>
+                                {
+                                    if let Ok(Some(output)) = self.latest_output(token.job).await
+                                        && output.seq == i64::from(expected_seq)
+                                        && output.kind == entities::OutputKind::Result
+                                        && output.code.as_deref()
+                                            == Some(entities::SpeechParameters::COMPLETED_CODE)
+                                    {
+                                        return Ok(AppendedOutput {
+                                            output: output.id,
+                                            seq: output.seq,
+                                        });
+                                    }
+                                    return result;
+                                }
+                                result => return result,
+                            }
+                        }
+                    },
+                )
+                .await;
+            if let Err(AttachmentError::Database(error)) = &result
+                && retry_speech_write(error, deadline).await
+            {
+                continue;
+            }
+            break result;
+        };
+        guard.known = !matches!(
+            result,
+            Err(AttachmentError::Database(
+                DatabaseError::OutcomeUnknown { .. }
+            ))
+        );
+        drop(guard);
+        match result {
+            Ok(output) => return Ok(output),
+            Err(AttachmentError::NotStored(_)) => {}
+            Err(AttachmentError::Database(error))
+                if matches!(
+                    error.command_outcome(),
+                    Some(CommandOutcome::NotAccepted | CommandOutcome::NotCommitted)
+                ) => {}
+            Err(AttachmentError::Database(error)) => return Err(error),
+            Err(
+                AttachmentError::NotFound(_)
+                | AttachmentError::CleanedUp { .. }
+                | AttachmentError::Content { .. },
+            ) => {
+                return Err(DatabaseError::Rejected(Violation::InvalidValue(
+                    "attachment",
+                    "unexpected attachment read error during publication",
+                )));
+            }
+        }
+
+        let deadline = Instant::now() + SPEECH_WRITE_GRACE;
+        let failure = JobFinalization::Failed(entities::FinalResult {
+            summary: Some("The audio was generated but its file could not be stored.".to_owned()),
+            code: Some("speech_artifact_store_failed".to_owned()),
+            goal_reached: Some(false),
+            value: None,
+        });
+        loop {
+            let result = self
+                .finalize_development_job(handoff, expected_seq, failure.clone())
+                .await;
+            match result {
+                Err(ref error) if retry_speech_write(error, deadline).await => {}
+                result => return result,
+            }
+        }
     }
 
     pub(crate) async fn finalize_development_decision(

@@ -63,6 +63,50 @@ pub struct ExecutionConfiguration {
 
 pub(crate) const MAX_INPUT_BYTES: usize = 32 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SpeechVoice {
+    #[default]
+    Marin,
+    Cedar,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SpeechPace {
+    #[default]
+    Slow,
+    Normal,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SpeechParameters {
+    #[serde(default)]
+    pub voice: SpeechVoice,
+    #[serde(default)]
+    pub pace: SpeechPace,
+}
+
+impl SpeechParameters {
+    pub(crate) const MAX_TEXT_BYTES: usize = 4096;
+    pub(crate) const LANGUAGE: &str = "zh-CN";
+    pub(crate) const MODEL: &str = "gpt-audio-1.5";
+    pub(crate) const MIME: &str = "audio/mpeg";
+    pub(crate) const COMPLETED_CODE: &str = "speech_completed";
+    pub(crate) const CREDENTIAL_BLOCKED_CODE: &str = "speech_script_blocked";
+    pub(crate) const CREDENTIAL_BLOCKED_MESSAGE: &str =
+        "The speech script was blocked by credential protection.";
+
+    pub(crate) fn valid_text(text: &str) -> bool {
+        text.len() <= Self::MAX_TEXT_BYTES
+            && !text.trim().is_empty()
+            && !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MutableJobInput {
     pub priority: JobQueuePriority,
@@ -183,6 +227,7 @@ pub struct MutableJob {
     pub child_notice: Option<super::ToolCallRef>,
     // Captured at reservation on the original assignment. Retries refer to it by JobRetry.
     pub prerequisite_context: Option<String>,
+    pub(crate) speech: Option<SpeechParameters>,
 }
 
 impl MutableJob {

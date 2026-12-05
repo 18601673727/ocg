@@ -1,7 +1,7 @@
 use crate::db::entities::{
     AgentModelConfig, AttachmentRecord, CredentialSecret, CursorPage, ExecutionOperation,
     FrozenLlmConfig, LlmTransport, ProfileId, ProfilePageRecord, ProfilePageRecords, ProjectRecord,
-    ProviderSnapshot, SubmissionKey, SubmissionRecord, Violation,
+    ProviderSnapshot, SpeechParameters, SubmissionKey, SubmissionRecord, Violation,
 };
 use crate::db::entities::{AttachmentId, ExecutorId, ProjectId};
 use crate::db::entities::{
@@ -16,6 +16,7 @@ use crate::db::redb::batch::{BatchError, Failure};
 use crate::db::redb::codec::{Dec, TAG_GLOBAL_COMPACTION, TAG_GLOBAL_HEADERS};
 use crate::db::redb::configs::{
     ConfigurationResolver, chat_executor_available, standalone_chat_configuration,
+    standalone_speech_model,
 };
 use crate::db::redb::reads::read;
 use crate::db::redb::rows::{
@@ -468,6 +469,7 @@ pub(crate) fn read_profile_page(
 enum ChatCatalog {
     Gateway,
     Mcp,
+    Speech,
 }
 
 struct ChatModelLookup<'a, Tx> {
@@ -492,7 +494,13 @@ impl<'a, Tx: TxRead> ChatModelLookup<'a, Tx> {
         profile: ProfileId,
         catalog: ChatCatalog,
     ) -> Result<Option<FrozenLlmConfig>, StorageError> {
-        let mut llm = match standalone_chat_configuration(self.tx, profile) {
+        let frozen = match catalog {
+            ChatCatalog::Gateway | ChatCatalog::Mcp => {
+                standalone_chat_configuration(self.tx, profile)
+            }
+            ChatCatalog::Speech => standalone_speech_model(self.tx, profile),
+        };
+        let mut llm = match frozen {
             Ok(frozen) => frozen.llm,
             Err(BatchError(Failure::Rejected(_))) => return Ok(None),
             Err(BatchError(Failure::Storage(error))) => return Err(error),
@@ -543,6 +551,7 @@ pub(in crate::db::redb) fn validate_model_prompt_credentials(
     tx: &impl TxRead,
     provider: &ProviderSnapshot,
     key: Option<&CredentialKey>,
+    speech_text: Option<&str>,
 ) -> Result<(), BatchError> {
     let mut lookup = ChatModelLookup::new(tx, key);
     if !lookup.has_credentials(provider)? {
@@ -551,6 +560,17 @@ pub(in crate::db::redb) fn validate_model_prompt_credentials(
             "a stored credential required by the Model is unavailable",
         )
         .into());
+    }
+    if let Some(text) = speech_text
+        && lookup
+            .credentials
+            .values()
+            .flatten()
+            .any(|secret| crate::support::secrets::Spellings::new(secret.as_str()).found_in(text))
+    {
+        return Err(
+            Violation::InvalidValue("text", SpeechParameters::CREDENTIAL_BLOCKED_MESSAGE).into(),
+        );
     }
     Ok(())
 }
@@ -587,6 +607,14 @@ pub(crate) fn read_mcp_chat_models(
     key: Option<&CredentialKey>,
 ) -> Result<CursorPage<ChatCatalogModel, ConfigId>, StorageError> {
     read_available_chat_models(database, before, 40, key, ChatCatalog::Mcp)
+}
+
+pub(crate) fn read_speech_models(
+    database: &Database,
+    before: Option<ConfigId>,
+    key: Option<&CredentialKey>,
+) -> Result<CursorPage<ChatCatalogModel, ConfigId>, StorageError> {
+    read_available_chat_models(database, before, 40, key, ChatCatalog::Speech)
 }
 
 fn read_available_chat_models(

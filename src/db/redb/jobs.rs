@@ -1,9 +1,10 @@
 use super::{StorageError, TxRead, execution};
 use crate::db::entities::{
     Actor, Appended, AttachmentId, ConfigId, ExecutionConfiguration, ExecutionEventKind,
-    ExecutionOperation, FrozenConfiguration, FrozenDecisionConfig, JobId, JobLifecycle, JobSpec,
-    JobState, LlmTransport, Origin, OutcomeCause, OutcomeKind, OutcomeRecord, ProfileId, ProjectId,
-    RecordRef, Recurrence, RecurrenceHalt, RecurrencePhase, SubmissionRecord, Violation,
+    ExecutionOperation, FrozenConfiguration, FrozenDecisionConfig, FrozenExecutionConfig, JobId,
+    JobLifecycle, JobSpec, JobState, LlmTransport, Origin, OutcomeCause, OutcomeKind,
+    OutcomeRecord, ProfileId, ProjectId, RecordRef, Recurrence, RecurrenceHalt, RecurrencePhase,
+    SubmissionRecord, Violation,
 };
 use crate::db::redb::batch::{Batch, BatchError, Commit, Failure, Probe};
 use crate::db::redb::codec::{Code, Dec, DecodeResult, Enc, TAG_JOB};
@@ -63,8 +64,19 @@ fn encode_job_with_prerequisite_context(
     encode_mutable_input(&mut e, &job.input);
     e.opt(job.frozen.as_ref(), |e, frozen| match frozen {
         crate::db::entities::MutableFrozenConfiguration::Generative(configuration) => {
-            e.u8(0);
+            e.u8(if job.speech.is_some() { 2 } else { 0 });
             e.frozen_execution(configuration);
+            if let Some(speech) = job.speech {
+                use crate::db::entities::{SpeechPace, SpeechVoice};
+                e.u8(match speech.voice {
+                    SpeechVoice::Marin => 0,
+                    SpeechVoice::Cedar => 1,
+                });
+                e.u8(match speech.pace {
+                    SpeechPace::Slow => 0,
+                    SpeechPace::Normal => 1,
+                });
+            }
         }
         crate::db::entities::MutableFrozenConfiguration::Decision(configuration) => {
             e.u8(1);
@@ -312,7 +324,10 @@ pub(super) fn decode_mutable_job(
     key: u128,
     bytes: &[u8],
 ) -> DecodeResult<crate::db::entities::MutableJob> {
-    use crate::db::entities::{MutableContextSelection, MutableJob, MutableJobPhase};
+    use crate::db::entities::{
+        MutableContextSelection, MutableFrozenConfiguration, MutableJob, MutableJobPhase,
+        SpeechPace, SpeechParameters, SpeechVoice,
+    };
     let (id, parent_id, mut d) = mutable_job_header(key, bytes)?;
     let previous = d.ou128()?.map(JobId::new);
     let retry = d.opt(|d| {
@@ -335,6 +350,7 @@ pub(super) fn decode_mutable_job(
         _ => return Err(StorageError::corrupted("invalid mutable Job phase")),
     };
     let input = decode_mutable_input(&mut d)?;
+    let mut speech = None;
     let frozen = d.opt(|d| match d.u8()? {
         0 => d
             .frozen_execution()
@@ -342,6 +358,21 @@ pub(super) fn decode_mutable_job(
         1 => d
             .native_decision()
             .map(crate::db::entities::MutableFrozenConfiguration::Decision),
+        2 => {
+            let configuration = d.frozen_execution()?;
+            let voice = match d.u8()? {
+                0 => SpeechVoice::Marin,
+                1 => SpeechVoice::Cedar,
+                _ => return Err(StorageError::corrupted("invalid Speech voice")),
+            };
+            let pace = match d.u8()? {
+                0 => SpeechPace::Slow,
+                1 => SpeechPace::Normal,
+                _ => return Err(StorageError::corrupted("invalid Speech pace")),
+            };
+            speech = Some(SpeechParameters { voice, pace });
+            Ok(MutableFrozenConfiguration::Generative(configuration))
+        }
         _ => Err(StorageError::corrupted(
             "invalid frozen mutable Job configuration kind",
         )),
@@ -386,6 +417,32 @@ pub(super) fn decode_mutable_job(
     let child_notice = d.opt(Dec::call_ref)?;
     let prerequisite_context = d.ostr()?;
     d.end()?;
+    // Speech rows retain their original text and configuration across admission policy changes.
+    if speech.is_some()
+        && (previous.is_some()
+            || retry.is_some()
+            || submitted_by != Actor::User
+            || phase == MutableJobPhase::Unsubmitted
+            || summary_source.is_some()
+            || !child_results.is_empty()
+            || child_notice.is_some()
+            || context_selection != MutableContextSelection::FullHistory
+            || !matches!(&input.content,
+                crate::db::entities::MutableJobContent::Generative { text, attachments, .. }
+                    if !text.trim().is_empty() && attachments.is_empty())
+            || !matches!(
+                &frozen,
+                Some(MutableFrozenConfiguration::Generative(
+                    FrozenExecutionConfig {
+                        agent: None,
+                        agent_ref: None,
+                        ..
+                    }
+                ))
+            ))
+    {
+        return Err(StorageError::corrupted("invalid standalone Speech Job"));
+    }
     if let Some(context) = &prerequisite_context
         && (previous.is_some()
             || retry.is_some()
@@ -554,6 +611,7 @@ pub(super) fn decode_mutable_job(
         child_results,
         child_notice,
         prerequisite_context,
+        speech,
     })
 }
 
@@ -1253,6 +1311,7 @@ impl Batch {
             child_results,
             child_notice,
             prerequisite_context: None,
+            speech: None,
         };
         self.store_mutable_job(&job)?;
         self.put_job_state(id, &JobState::new(id))?;
@@ -1661,6 +1720,7 @@ impl Batch {
         &mut self,
         model: ProfileId,
         prompt: String,
+        speech: Option<crate::db::entities::SpeechParameters>,
         create: crate::db::entities::Submission,
         submit: crate::db::entities::Submission,
         key: Option<&CredentialKey>,
@@ -1678,6 +1738,9 @@ impl Batch {
                 same_request: false,
             });
         }
+        if speech.is_some() && !crate::db::entities::SpeechParameters::valid_text(&prompt) {
+            return self.reject(Violation::InvalidValue("text", "invalid Speech text"));
+        }
         if prompt.trim().is_empty() {
             return self.reject(Violation::InvalidValue("prompt", "the prompt is empty"));
         }
@@ -1687,8 +1750,17 @@ impl Batch {
             reasoning_effort: None,
         };
         let frozen = self.inspect(|tx| {
-            let frozen = super::configs::standalone_chat_model(tx, model)?;
-            reads::catalog::validate_model_prompt_credentials(tx, &frozen.llm.provider, key)?;
+            let frozen = if speech.is_some() {
+                super::configs::standalone_speech_model(tx, model)?
+            } else {
+                super::configs::standalone_chat_model(tx, model)?
+            };
+            reads::catalog::validate_model_prompt_credentials(
+                tx,
+                &frozen.llm.provider,
+                key,
+                speech.is_some().then_some(prompt.as_str()),
+            )?;
             Ok(frozen)
         })?;
         let input = MutableJobInput {
@@ -1706,6 +1778,7 @@ impl Batch {
             1,
             submit,
             Some(FrozenConfiguration::Generative(frozen)),
+            speech,
         )?;
         Ok(id)
     }
@@ -1716,7 +1789,7 @@ impl Batch {
         expected_revision: u64,
         submission: crate::db::entities::Submission,
     ) -> Result<crate::db::entities::MutableJob, BatchError> {
-        self.submit_with_configuration(id, expected_revision, submission, None)
+        self.submit_with_configuration(id, expected_revision, submission, None, None)
     }
 
     fn submit_with_configuration(
@@ -1725,6 +1798,7 @@ impl Batch {
         expected_revision: u64,
         submission: crate::db::entities::Submission,
         frozen: Option<FrozenConfiguration>,
+        speech: Option<crate::db::entities::SpeechParameters>,
     ) -> Result<crate::db::entities::MutableJob, BatchError> {
         use crate::db::entities::MutableJobPhase;
         self.require_allocation_durability()?;
@@ -1830,7 +1904,9 @@ impl Batch {
         let submitted = self.now;
         job.phase = MutableJobPhase::Queued;
         job.submitted_at = Some(submitted);
-        let planning_wait = self.maybe_attach_planning_decision(&parent, &job, &frozen)?;
+        job.speech = speech;
+        let planning_wait =
+            speech.is_none() && self.maybe_attach_planning_decision(&parent, &job, &frozen)?;
         let req_tag = mutable_configuration_requirement(&frozen);
         self.enqueue_mutable_job(&job, req_tag, TurnMembership::Turn, planning_wait, false)?;
         self.step(|tx| {
@@ -1970,6 +2046,7 @@ impl Batch {
             child_results: Vec::new(),
             child_notice: None,
             prerequisite_context: None,
+            speech: None,
         };
         let req_tag = mutable_configuration_requirement(&FrozenConfiguration::Decision(frozen));
         self.enqueue_mutable_job(&job, req_tag, TurnMembership::Turn, false, true)?;

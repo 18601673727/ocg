@@ -49,6 +49,8 @@ pub use types::{
 };
 
 pub(crate) use types::incomplete_tool_calls;
+mod speech;
+pub(crate) use speech::{SpeechError, speech_request, synthesize_speech};
 pub(crate) use usage::UsageCapture;
 
 pub(crate) fn endpoint(endpoint: &str, resource: &str) -> Result<Url, ProviderExecutionError> {

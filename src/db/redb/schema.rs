@@ -6,9 +6,9 @@ use std::collections::BTreeSet;
 pub(crate) const DATABASE_FILE_NAME: &str = "ocg.redb";
 pub(crate) const CREDENTIAL_KEY_FILE_NAME: &str = "ocg.key";
 pub(super) const DATABASE_FORMAT_KEY: &str = "database_format";
-pub(super) const FORMAT_VERSION: u64 = 12; // Shared by database metadata and record headers.
+pub(super) const FORMAT_VERSION: u64 = 13; // Shared by database metadata and record headers.
 pub(super) const SCHEMA_FINGERPRINT_KEY: &str = "schema_fingerprint";
-pub(super) const SCHEMA_FINGERPRINT: &[u8] = b"ocg-native-format-12";
+pub(super) const SCHEMA_FINGERPRINT: &[u8] = b"ocg-native-format-13";
 
 pub(super) const fn record_version_byte() -> u8 {
     const { assert!(FORMAT_VERSION <= u8::MAX as u64) };
@@ -99,7 +99,11 @@ macro_rules! tables {
                     }
                 };
                 (JOB_OBSERVATIONS) => {
-                    recovery::migration::verify_job_observations(versions, source, result)?;
+                    if versions.crosses(12) {
+                        recovery::migration::verify_job_observations(versions, source, result)?;
+                    } else {
+                        recovery::audit::verify_identical_table(source, result, JOB_OBSERVATIONS)?;
+                    }
                 };
                 ($definition:ident, $tags:expr) => {
                     recovery::migration::verify_tagged(versions, source, result, $definition, $tags)?

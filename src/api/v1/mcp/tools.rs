@@ -4,7 +4,7 @@ use ntex::util::{Either, select};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::super::{Shared, mutable_jobs, submissions};
+use super::super::{Shared, mutable_jobs, speech, submissions};
 use crate::db::DatabaseError;
 use crate::db::entities::{
     AllocationPhase, ConfigId, ContentDigest, JobId, OutcomeKind, ProfileId, RequestFingerprint,
@@ -55,6 +55,10 @@ pub(super) fn list() -> Value {
         "type": "string", "pattern": "^[A-Za-z0-9._~-]{16,128}$",
         "description": "Unique request key. Reuse the same key only to retry the same prompt and model."
     });
+    let speech_key = json!({
+        "type": "string", "pattern": "^[A-Za-z0-9._~:+/=\\-]{16,128}$",
+        "description": "Idempotency key for this synthesis. Reuse it with identical inputs after a lost response."
+    });
     json!([
         {
             "name": "ocg_list_models",
@@ -79,6 +83,32 @@ pub(super) fn list() -> Value {
                 "request_id": request_id,
                 "offset": {"type": "integer", "minimum": 0}
             }, "required": ["request_id"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "ocg_list_speech_models",
+            "description": "List configured Mandarin speech models, voices and paces. Pass next_before as before to continue.",
+            "inputSchema": {"type": "object", "properties": {"before": {"type": "string"}}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "ocg_synthesize_speech",
+            "description": "Submit a Mandarin script for MP3 synthesis. The provider may charge for generation. Poll ocg_speech_result with the returned job_id.",
+            "inputSchema": {"type": "object", "properties": {
+                "model": {"type": "string", "description": "Speech model profile ID from ocg_list_speech_models."},
+                "text": {"type": "string", "minLength": 1, "description": "Exact script, up to 4096 UTF-8 bytes."},
+                "parameters": {"type": "object", "properties": {
+                    "voice": {"type": "string", "enum": ["marin", "cedar"], "default": "marin"},
+                    "pace": {"type": "string", "enum": ["slow", "normal"], "default": "slow"}
+                }, "additionalProperties": false},
+                "request_id": speech_key
+            }, "required": ["model", "text", "request_id"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true}
+        },
+        {
+            "name": "ocg_speech_result",
+            "description": "Read a speech Job's status, original script, generation parameters and MP3 metadata. Download the completed artifact from download_path on the OCG server using the existing bearer token.",
+            "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"], "additionalProperties": false},
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
         }
     ])
@@ -106,14 +136,48 @@ struct ResultQuery {
     offset: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpeechResultQuery {
+    job_id: JobId,
+}
+
 pub(super) async fn call(
     shared: &Shared,
     name: &str,
     arguments: Map<String, Value>,
 ) -> Result<Value, ToolCallError> {
-    let args = Value::Object(arguments);
+    let mut args = Value::Object(arguments);
     let invalid = |_| ToolCallError::InvalidArguments;
+    let refusal = |error: super::super::Refusal| ToolCallError::Execution(error.message.to_owned());
     match name {
+        "ocg_list_speech_models" => {
+            let ListModels { before } = serde_json::from_value(args).map_err(invalid)?;
+            speech::models(&shared.database, before)
+                .await
+                .map(content)
+                .map_err(refusal)
+        }
+        "ocg_synthesize_speech" => {
+            let id = args
+                .as_object_mut()
+                .and_then(|args| args.remove("request_id"))
+                .ok_or(ToolCallError::InvalidArguments)?;
+            let key = speech::mcp_key(id.as_str().ok_or(ToolCallError::InvalidArguments)?)
+                .map_err(|_| ToolCallError::InvalidArguments)?;
+            let input = serde_json::from_value(args).map_err(invalid)?;
+            let job = speech::submit(&shared.database, input, key)
+                .await
+                .map_err(refusal)?;
+            Ok(content(json!({"job_id": job})))
+        }
+        "ocg_speech_result" => {
+            let SpeechResultQuery { job_id } = serde_json::from_value(args).map_err(invalid)?;
+            speech::status(&shared.database, job_id)
+                .await
+                .map(content)
+                .map_err(refusal)
+        }
         "ocg_list_models" => {
             let ListModels { before } = serde_json::from_value(args).map_err(invalid)?;
             list_models(shared, before).await
@@ -189,7 +253,7 @@ async fn ask(shared: &Shared, ask: Ask) -> Result<Value, ToolCallError> {
         key: key(stage, &request_id),
         fingerprint,
     };
-    let job = shared.database.submit_model_prompt(ask.model, ask.prompt, submission("create"), submission("submit"))
+    let job = shared.database.submit_model_prompt(ask.model, ask.prompt, None, submission("create"), submission("submit"))
         .await.map_err(|error| {
             if let DatabaseError::OutcomeUnknown { .. } = error {
                 ToolCallError::Execution(format!("Admission is uncertain. Check ocg_result with request_id {request_id} before retrying."))

@@ -558,12 +558,29 @@ impl Batch {
             .map_err(|e| BatchError(Failure::Storage(StorageError::corrupted(e.to_string()))))?;
         let source_digest = manifest_body.digest();
         let existing = self.read_summary_source(|tx| {
-            use super::observations::CompactionObservation::SummarySource;
+            use super::observations::CompactionObservation::{SummaryCompleted, SummarySource};
 
             let index = tx.table(JOB_OBSERVATIONS)?;
             let jobs = tx.table(JOBS)?;
             let states = tx.table(JOB_RUNTIME)?;
             let allocations = tx.table(POOL_ALLOCATIONS)?;
+            let check_completed = |job: &MutableJob| -> Result<(), StorageError> {
+                let child_id = job.id;
+                let row = allocations.get(child_id.get())?.ok_or_else(|| {
+                    StorageError::corrupted(format!(
+                        "completed summary producer {child_id} has no Allocation"
+                    ))
+                })?;
+                let allocation = allocations::decode_pool_allocation(child_id.get(), row.value())?;
+                if allocation.phase != AllocationPhase::Released
+                    || allocation.job_revision != job.revision
+                {
+                    return Err(StorageError::corrupted(format!(
+                        "completed summary producer {child_id} contradicts its Allocation"
+                    )));
+                }
+                Ok(())
+            };
             for id in SummarySource
                 .jobs(
                     &index,
@@ -585,32 +602,64 @@ impl Batch {
                 }
                 let state = summary_job_state(&states, child_id)?;
                 match state.outcome.as_ref().map(|o| o.kind) {
-                    None => return Ok(Some(child_id)),
+                    None => return Ok(Some((child_id, None))),
                     Some(OutcomeKind::Completed) => {
-                        let row = allocations.get(child_id.get())?.ok_or_else(|| {
-                            StorageError::corrupted(format!(
-                                "completed summary producer {child_id} has no Allocation"
-                            ))
-                        })?;
-                        let allocation =
-                            allocations::decode_pool_allocation(child_id.get(), row.value())?;
-                        if allocation.phase != AllocationPhase::Released
-                            || allocation.job_revision != job.revision
-                        {
-                            return Err(StorageError::corrupted(format!(
-                                "completed summary producer {child_id} contradicts its Allocation"
-                            ))
-                            .into());
-                        }
+                        check_completed(&job)?;
                         if recovery_output.is_none() {
-                            return Ok(Some(child_id));
+                            return Ok(Some((child_id, None)));
                         }
                     }
                     Some(OutcomeKind::Failed | OutcomeKind::Cancelled | OutcomeKind::Unknown) => {}
                 }
             }
+            if recovery_output.is_some() {
+                return Ok(None);
+            }
+
+            // A format upgrade can change the fingerprints of byte-identical source
+            // facts. Sealed Job revisions and final output positions still identify
+            // the immutable results that were supplied to the summary producer.
+            let messages = tx.table(MESSAGES)?;
+            for id in SummaryCompleted
+                .jobs(&index, conversation.get(), None)?
+                .rev()
+            {
+                let id = id?;
+                if id <= through {
+                    break;
+                }
+                let job = summary_history_job(&jobs, id, conversation)?;
+                let source = job.summary_source.ok_or_else(|| {
+                    StorageError::corrupted("completed summary is missing its source")
+                })?;
+                let row = messages
+                    .get(source.as_bytes().as_slice())?
+                    .ok_or_else(|| StorageError::corrupted("summary manifest missing"))?;
+                let prior: NativeSummaryManifest = serde_json::from_slice(row.value())
+                    .map_err(|_| StorageError::corrupted("malformed summary manifest"))?;
+                prior.validate().map_err(StorageError::corrupted)?;
+                if manifest.covers_same_results(&prior) {
+                    check_completed(&job)?;
+                    return Ok(Some((id, Some(source))));
+                }
+            }
             Ok(None)
         })?;
+        let existing = match existing {
+            Some((id, Some(source))) => self
+                .verify_summary_source(|tx| {
+                    reads::execution_context::verify_native_summary_in(
+                        tx,
+                        conversation,
+                        through,
+                        id,
+                        source,
+                    )
+                })?
+                .map(|_| id),
+            Some((id, None)) => Some(id),
+            None => None,
+        };
         if let Some(existing_job) = existing {
             return Ok(crate::db::entities::CompactionRequest::Prepared {
                 job: existing_job,
@@ -829,6 +878,7 @@ impl Batch {
                         child_results: Vec::new(),
                         child_notice: None,
                         prerequisite_context: None,
+                        speech: None,
                     };
                     batch.insert_native_summary_job(&chunk_job, &execution, 0, true)?;
                     batch.insert(
@@ -865,6 +915,7 @@ impl Batch {
                 child_results: Vec::new(),
                 child_notice: None,
                 prerequisite_context: None,
+                speech: None,
             };
             batch.insert_native_summary_job(
                 &producer_job,

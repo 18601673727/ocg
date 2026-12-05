@@ -58,6 +58,7 @@ pub enum ModelCapability {
     Tools,
     Vision,
     Reasoning,
+    Speech,
 }
 
 impl ModelCapability {
@@ -68,6 +69,7 @@ impl ModelCapability {
             Self::Tools => "tools",
             Self::Vision => "vision",
             Self::Reasoning => "reasoning",
+            Self::Speech => "speech",
         }
     }
 
@@ -78,6 +80,7 @@ impl ModelCapability {
             "tools" => Some(Self::Tools),
             "vision" => Some(Self::Vision),
             "reasoning" => Some(Self::Reasoning),
+            "speech" => Some(Self::Speech),
             _ => None,
         }
     }
@@ -88,6 +91,7 @@ impl ModelCapability {
             Self::Tools => 2,
             Self::Vision => 3,
             Self::Reasoning => 4,
+            Self::Speech => 5,
         }
     }
     pub fn from_code(code: u8) -> Option<Self> {
@@ -96,6 +100,7 @@ impl ModelCapability {
             2 => Some(Self::Tools),
             3 => Some(Self::Vision),
             4 => Some(Self::Reasoning),
+            5 => Some(Self::Speech),
             _ => None,
         }
     }
@@ -499,6 +504,31 @@ pub struct FrozenExecutionConfig {
 }
 
 impl FrozenExecutionConfig {
+    pub(crate) fn speech_refusal(&self) -> Option<&'static str> {
+        let model = &self.llm.config;
+        let provider = &self.llm.provider;
+        if self.agent.is_some()
+            || !model
+                .declared_capabilities
+                .contains(&ModelCapability::Speech)
+            || model.model != super::SpeechParameters::MODEL
+        {
+            return Some("select a Mandarin speech Model");
+        }
+        if provider.transport != LlmTransport::OpenAiChatCompletions
+            || !matches!(
+                provider.effective_endpoint().trim_end_matches('/'),
+                "https://api.openai.com/v1" | "https://api.openai.com/v1/chat/completions"
+            )
+        {
+            return Some("Mandarin speech requires an official OpenAI Chat Completions Connection");
+        }
+        if provider.credential_ref.is_none() {
+            return Some("the OpenAI Connection has no stored credential");
+        }
+        None
+    }
+
     pub(crate) fn workspace_enabled(&self, has_project: bool) -> Result<bool, &'static str> {
         let Some(agent) = self.agent.as_ref() else {
             return Ok(false);
@@ -526,6 +556,14 @@ impl FrozenExecutionConfig {
     }
 
     pub fn native_execution_refusal(&self) -> Option<&'static str> {
+        if self
+            .llm
+            .config
+            .declared_capabilities
+            .contains(&ModelCapability::Speech)
+        {
+            return Some("a Speech Model requires a standalone speech Job");
+        }
         if let Some(agent) = &self.agent {
             if !agent.runs_generative() {
                 return Some(

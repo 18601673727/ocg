@@ -5,13 +5,16 @@ use super::{
     MAX_SUBMISSION_BYTES, METHOD_NOT_ALLOWED, Method, NOT_FOUND, ONLY_POST, PROFILE_METHODS,
     ProfileId, ProjectId, Refusal, Reply, RequestNumber, SESSION_METHODS, Shared, attachments,
     browser, catalog, dashboard, events, health, jobs, mutable_jobs, outputs, pools, profiles,
-    projects, responses, submissions, subscriptions, tools, update, wire::LimitedBody,
+    projects, responses, speech, submissions, subscriptions, tools, update, wire::LimitedBody,
 };
 
 pub(super) enum Route {
     Mcp,
     GatewayModels(Option<crate::db::entities::ConfigId>),
     GatewayResponse,
+    SpeechModels(Option<crate::db::entities::ConfigId>),
+    SpeechSubmit,
+    SpeechStatus(JobId),
     Health(Option<crate::db::entities::AllocationCursor>),
     MutableJob(mutable_jobs::Action),
     Release(JobId),
@@ -231,6 +234,9 @@ pub(super) fn authorize(caller: &Caller, route: Route) -> Result<Route, Refusal>
             | Route::Events { .. }
             | Route::Admission
             | Route::DecisionSubmit
+            | Route::SpeechModels(_)
+            | Route::SpeechSubmit
+            | Route::SpeechStatus(_)
             | Route::DecideApproval(_)
             | Route::ConversationCards(_)
             | Route::JobAction(..)
@@ -334,6 +340,14 @@ pub(super) fn route(
             Ok(Route::GatewayResponse)
         }),
         ["mcp"] => post(MAX_SUBMISSION_BYTES, &|| Ok(Route::Mcp)),
+        ["speech", "models"] => {
+            get(&|| super::gateway::catalog_cursor(query).map(Route::SpeechModels))
+        }
+        ["speech", "jobs"] => post(speech::MAX_BODY, &|| Ok(Route::SpeechSubmit)),
+        ["speech", "jobs", job] => get(&|| {
+            no_query(query)?;
+            job_id(job).map(Route::SpeechStatus)
+        }),
         ["update"] => resolve(
             endpoint
                 .get(&|| match query {
@@ -790,6 +804,23 @@ pub(super) async fn respond(
 ) -> Result<Reply, Refusal> {
     let database = &shared.database;
     match route {
+        Route::SpeechModels(before) => {
+            Ok(Reply::ok(envelope(speech::models(database, before).await?)))
+        }
+        Route::SpeechSubmit => {
+            let key = submissions::idempotency_key(request.headers())?;
+            let body = payload.read().await?;
+            let input = serde_json::from_slice(&body).map_err(|_| speech::INVALID_BODY)?;
+            let job = speech::submit(database, input, key).await?;
+            Ok(Reply::new(
+                ntex::http::StatusCode::ACCEPTED,
+                envelope(serde_json::json!({
+                    "job_id": job,
+                    "status_path": format!("/api/v1/speech/jobs/{job}"),
+                })),
+            ))
+        }
+        Route::SpeechStatus(job) => Ok(Reply::ok(envelope(speech::status(database, job).await?))),
         Route::Health(after) => Ok(Reply::ok(health(database, after).await)),
         Route::Release(id) => mutable_jobs::release(id, payload, database).await,
         Route::MutableJob(action) => {

@@ -202,6 +202,7 @@ pub(crate) fn check_new_attachment(attachment: &Attachment) -> Result<(), Violat
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) struct PublishedAttachment {
     pub(crate) sha256: ContentDigest,
     pub(crate) byte_length: u64,

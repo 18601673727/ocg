@@ -168,6 +168,11 @@ impl PreparedDevelopmentHandoff {
         )
     }
 
+    pub(crate) fn is_speech(&self) -> bool {
+        matches!(&self.candidate,
+            entities::DevelopmentCandidate::Generative(context) if context.job.speech.is_some())
+    }
+
     fn provider_credential_reference(&self) -> Option<&str> {
         match &self.candidate {
             crate::db::entities::DevelopmentCandidate::Generative(context) => {
@@ -255,6 +260,10 @@ impl DevelopmentHandoff {
 
     pub(crate) fn job(&self) -> entities::JobId {
         self.started.id
+    }
+
+    pub(crate) fn speech_text(&self) -> Option<&str> {
+        self.started.speech.map(|_| self.started.input.text())
     }
 
     pub(crate) fn first_output_sequence(&self) -> u32 {

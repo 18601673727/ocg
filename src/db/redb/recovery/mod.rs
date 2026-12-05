@@ -385,6 +385,7 @@ pub(crate) fn verify_reserved_residual(
     let tx = database.begin_read()?;
     startup_metadata(&tx)?;
     check_records(&tx)?;
+    super::observations::verify_request_observations(&tx)?;
     residual_ownership_in(&tx)
 }
 

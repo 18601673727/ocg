@@ -10,7 +10,9 @@ use super::{INTERNAL, INVALID_REQUEST, Refusal, Reply};
 use crate::ai::providers::openai_compatible::image::MAX_IMAGE_BYTES;
 use crate::ai::providers::openai_compatible::{ImageError, ImageInput, ImageMime};
 use crate::db::attachments::AttachmentError;
-use crate::db::entities::{Attachment, AttachmentId, AttachmentOrigin, AttachmentRecord};
+use crate::db::entities::{
+    Attachment, AttachmentId, AttachmentOrigin, AttachmentRecord, SpeechParameters,
+};
 use crate::db::{DatabaseError, DatabaseHandle};
 
 const INVALID_UPLOAD: Refusal = Refusal::new(
@@ -51,7 +53,7 @@ const ATTACHMENT_NOT_STORED: Refusal = Refusal::new(
 pub(super) const ATTACHMENT_NOT_FOUND: Refusal = Refusal::new(
     StatusCode::NOT_FOUND,
     "attachment_not_found",
-    "no such image Attachment",
+    "no such Attachment",
 );
 const ATTACHMENT_UNAVAILABLE: Refusal = Refusal::new(
     StatusCode::GONE,
@@ -147,24 +149,27 @@ pub(super) async fn upload(database: &DatabaseHandle, body: &[u8]) -> Result<Rep
     ))
 }
 
-async fn image_record(
+async fn downloadable_record(
     database: &DatabaseHandle,
     id: AttachmentId,
 ) -> Result<AttachmentRecord, Refusal> {
     let record = database.attachment(id).await?.ok_or(ATTACHMENT_NOT_FOUND)?;
-    if record.origin != AttachmentOrigin::UserProvided
-        || ImageMime::from_mime(&record.mime).is_none()
-    {
-        return Err(ATTACHMENT_NOT_FOUND);
+    match record.origin {
+        AttachmentOrigin::UserProvided if ImageMime::from_mime(&record.mime).is_some() => {
+            Ok(record)
+        }
+        AttachmentOrigin::ModelProduced if record.mime == SpeechParameters::MIME => Ok(record),
+        AttachmentOrigin::UserProvided | AttachmentOrigin::ModelProduced => {
+            Err(ATTACHMENT_NOT_FOUND)
+        }
     }
-    Ok(record)
 }
 
 pub(super) async fn metadata(
     database: &DatabaseHandle,
     id: AttachmentId,
 ) -> Result<Reply, Refusal> {
-    let record = image_record(database, id).await?;
+    let record = downloadable_record(database, id).await?;
     Ok(Reply::ok(envelope(serde_json::json!({
         "attachment": attachment_json(&record),
     }))))
@@ -174,21 +179,26 @@ pub(super) async fn content(
     database: &DatabaseHandle,
     id: AttachmentId,
 ) -> Result<HttpResponse, Refusal> {
-    let record = image_record(database, id).await?;
-    let mime = ImageMime::from_mime(&record.mime).ok_or(ATTACHMENT_NOT_FOUND)?;
+    let record = downloadable_record(database, id).await?;
     let content = database
         .attachment_content(id)
         .await
         .map_err(attachment_refusal)?;
-    let image = ImageInput::new(mime, content.bytes).map_err(|_| ATTACHMENT_UNAVAILABLE)?;
+    let (mime, disposition, bytes) = match record.origin {
+        AttachmentOrigin::ModelProduced => (SpeechParameters::MIME, "attachment", content.bytes),
+        AttachmentOrigin::UserProvided => {
+            let mime = ImageMime::from_mime(&record.mime).ok_or(ATTACHMENT_NOT_FOUND)?;
+            let image = ImageInput::new(mime, content.bytes).map_err(|_| ATTACHMENT_UNAVAILABLE)?;
+            (mime.as_str(), "inline", image.into_bytes())
+        }
+    };
     let mut response = HttpResponse::builder(StatusCode::OK)
         .header(header::CACHE_CONTROL, "private, no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CONTENT_DISPOSITION, "inline")
-        .body(image.into_bytes());
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(mime.as_str()),
-    );
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .body(bytes);
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     Ok(response)
 }

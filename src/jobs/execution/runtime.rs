@@ -58,6 +58,109 @@ impl EndpointPolicy<'_> {
     }
 }
 
+pub(crate) async fn supervise_speech(
+    database: &DatabaseHandle,
+    handoff: &crate::db::DevelopmentHandoff,
+    config: &ProviderExecutionConfig,
+    policy: EndpointPolicy<'_>,
+) -> Result<AppendedOutput, DatabaseError> {
+    use crate::db::entities::{SpeechParameters, UncertaintyReason};
+    use providers::SpeechError;
+
+    let invalid =
+        || DatabaseError::Rejected(Violation::InvalidValue("handoff", "Speech Job required"));
+    let text = handoff.speech_text().ok_or_else(invalid)?;
+    let (frozen, request, _) = handoff.generative_inputs().ok_or_else(invalid)?;
+    if handoff.contains_secret(text) {
+        return settle_development_unsent(
+            database,
+            handoff,
+            RequestNumber::FIRST,
+            handoff.first_output_sequence(),
+            None,
+            SpeechParameters::CREDENTIAL_BLOCKED_CODE,
+            SpeechParameters::CREDENTIAL_BLOCKED_MESSAGE,
+        )
+        .await;
+    }
+    let result = if policy.permits(frozen.llm.provider.effective_endpoint(), config) {
+        providers::synthesize_speech(frozen, text, request, handoff, config).await
+    } else {
+        Err(SpeechError::Unsent)
+    };
+    let (code, message) = match result {
+        Ok(audio) if !handoff.contains_secret(&audio.model) => {
+            return database
+                .finalize_speech_job(handoff, audio.bytes, audio.duration_ms, audio.model)
+                .await;
+        }
+        Err(SpeechError::Uncertain) => {
+            database
+                .record_development_uncertain(
+                    handoff,
+                    cancellation_uncertainty(
+                        config.cancellation.reason(),
+                        UncertaintyReason::RequestPossiblySent,
+                    ),
+                    None,
+                )
+                .await?;
+            return Err(DatabaseError::Rejected(Violation::InvalidValue(
+                "speech",
+                "provider delivery is uncertain; the request was not sent again",
+            )));
+        }
+        Err(SpeechError::Unsent) => {
+            return settle_development_unsent(
+                database,
+                handoff,
+                RequestNumber::FIRST,
+                handoff.first_output_sequence(),
+                config.cancellation.reason(),
+                "speech_not_sent",
+                "The speech request could not be sent. Check the configured OpenAI Connection.",
+            )
+            .await;
+        }
+        Err(SpeechError::Rejected(401)) => (
+            "speech_provider_unauthenticated",
+            "OpenAI rejected the stored Connection credential (HTTP 401).",
+        ),
+        Err(SpeechError::Rejected(403 | 404)) => (
+            "speech_model_access_denied",
+            "OpenAI denied access to the configured speech model (HTTP 403 or 404).",
+        ),
+        Err(SpeechError::Rejected(429)) => (
+            "speech_provider_rate_limit",
+            "OpenAI rejected the speech request due to rate limits or quota (HTTP 429).",
+        ),
+        Err(SpeechError::Rejected(_)) => (
+            "speech_provider_rejected",
+            "OpenAI rejected the speech request.",
+        ),
+        Err(SpeechError::TranscriptMismatch) => (
+            "speech_transcript_mismatch",
+            "The generated audio transcript differs from the script. No audio was published.",
+        ),
+        Ok(_) | Err(SpeechError::InvalidAudio) => (
+            "speech_invalid_audio",
+            "The provider did not return a usable MP3 and model identity.",
+        ),
+    };
+    database
+        .finalize_development_job(
+            handoff,
+            handoff.first_output_sequence(),
+            JobFinalization::Failed(FinalResult {
+                summary: Some(message.to_owned()),
+                code: Some(code.to_owned()),
+                goal_reached: Some(false),
+                value: None,
+            }),
+        )
+        .await
+}
+
 pub(crate) async fn supervise_development_generative(
     database: &DatabaseHandle,
     mut execution: DevelopmentExecution,

@@ -485,6 +485,21 @@ impl NativeSummaryResultLink {
 }
 
 impl NativeSummaryManifest {
+    pub(crate) fn covers_same_results(&self, other: &Self) -> bool {
+        self.conversation == other.conversation
+            && self.through_job == other.through_job
+            && self.sources.len() == other.sources.len()
+            && self
+                .sources
+                .iter()
+                .zip(&other.sources)
+                .all(|(left, right)| {
+                    left.job == right.job
+                        && left.revision == right.revision
+                        && left.output_through == right.output_through
+                })
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.sources.is_empty()
             || self.sources.len() > 4096

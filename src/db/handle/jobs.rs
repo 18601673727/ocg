@@ -360,18 +360,20 @@ impl DatabaseHandle {
         &self,
         model: entities::ProfileId,
         prompt: String,
+        speech: Option<entities::SpeechParameters>,
         create: Submission,
         submit: Submission,
     ) -> Result<JobId, DatabaseError> {
         let shared = self.shared.clone();
         self.write_sized(
-            (model, prompt, create, submit),
-            |(_, prompt, _, _)| byte_count(prompt.len()).saturating_add(48 * 1024),
+            (model, prompt, speech, create, submit),
+            |(_, prompt, _, _, _)| byte_count(prompt.len()).saturating_add(48 * 1024),
             OperationKind::CreateJobWithInput,
-            move |batch, (model, prompt, create, submit)| {
+            move |batch, (model, prompt, speech, create, submit)| {
                 batch.submit_model_prompt(
                     model,
                     prompt,
+                    speech,
                     create,
                     submit,
                     shared.credential_key().as_deref(),

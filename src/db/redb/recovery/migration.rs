@@ -40,14 +40,14 @@ pub(in crate::db::redb) struct Versions {
 }
 
 impl Versions {
-    fn crosses(self, version: u8) -> bool {
+    pub(in crate::db::redb) fn crosses(self, version: u8) -> bool {
         self.from < version && version <= self.to
     }
 
     // A step that owns a body conversion also promotes and verifies its header.
     fn changes_body(self, tags: &[u8]) -> bool {
         match tags {
-            [TAG_OUTPUT] => self.crosses(2),
+            [TAG_OUTPUT] => self.crosses(2) || self.crosses(10),
             [TAG_JOB] => self.crosses(9),
             [TAG_JOB_RUNTIME] => self.crosses(3) || self.crosses(5),
             _ => false,
@@ -78,6 +78,7 @@ fn source_layout(source: &ReadTransaction) -> Result<Versions, ReservedRefusal> 
         (Some(9), Some(b"ocg-native-format-9")) => 9,
         (Some(10), Some(b"ocg-native-format-10")) => 10,
         (Some(11), Some(b"ocg-native-format-11")) => 11,
+        (Some(12), Some(b"ocg-native-format-12")) => 12,
         (Some(FORMAT_VERSION), Some(SCHEMA_FINGERPRINT)) => {
             return Err(ReservedRefusal::new(
                 "already_migrated",
@@ -597,6 +598,7 @@ fn verify_outputs(
         let prior = old_output(versions, key, v.value())?;
         let mut expected = prior.clone();
         convert_output(result, &mut expected, &mut counts)?;
+        restore_compaction_method(&mut expected)?;
         let row = updated
             .get(key)?
             .ok_or_else(|| StorageError::corrupted("migration lost output"))?;
@@ -1675,15 +1677,63 @@ fn migrate_outputs(
     versions: Versions,
     source: &ReadTransaction,
     tx: &WriteTransaction,
-) -> Result<(), StorageError> {
+) -> Result<usize, StorageError> {
     let mut outputs = tx.open_table(JOB_OUTPUTS)?;
+    let mut restored = 0;
     for entry in source.open_table(JOB_OUTPUTS)?.iter()? {
         let (k, v) = entry?;
-        let mut row = old_output(versions, k.value(), v.value())?;
-        convert_output(tx, &mut row, &mut ConversionCounts::default())?;
-        outputs.insert(k.value(), rows::encode_output(&row).as_slice())?;
+        let (row, restored_method) = if versions.crosses(2) {
+            let mut row = old_output(versions, k.value(), v.value())?;
+            convert_output(tx, &mut row, &mut ConversionCounts::default())?;
+            let restored_method = restore_compaction_method(&mut row)?;
+            (rows::encode_output(&row), restored_method)
+        } else {
+            promote_compaction_output(versions, k.value(), v.value())?
+        };
+        restored += usize::from(restored_method);
+        outputs.insert(k.value(), row.as_slice())?;
     }
-    Ok(())
+    Ok(restored)
+}
+
+fn promote_compaction_output(
+    versions: Versions,
+    key: (u128, u32),
+    bytes: &[u8],
+) -> Result<(Vec<u8>, bool), StorageError> {
+    let promoted = promote_record(versions, bytes, &[TAG_OUTPUT])?;
+    let mut output = rows::decode_output(key, &promoted)?;
+    if restore_compaction_method(&mut output)? {
+        Ok((rows::encode_output(&output), true))
+    } else {
+        Ok((promoted, false))
+    }
+}
+
+fn restore_compaction_method(output: &mut JobOutputRecord) -> Result<bool, StorageError> {
+    let Some(path) = observations::summary_rejection_pointer(output) else {
+        return Ok(false);
+    };
+    let Some(rejection) = output
+        .value
+        .as_mut()
+        .and_then(|value| value.pointer_mut(path))
+    else {
+        return Ok(false);
+    };
+    let object = rejection
+        .as_object_mut()
+        .ok_or_else(|| StorageError::corrupted("legacy compaction rejection is not an object"))?;
+    if object.contains_key("method") {
+        return Ok(false);
+    }
+    // Format 9 decoded an absent method as LocalEstimate. ProviderCount was explicit.
+    object.insert(
+        "method".to_owned(),
+        json!(crate::db::entities::CompactionTokenMethod::LocalEstimate),
+    );
+    observations::summary_rejection(output)?;
+    Ok(true)
 }
 
 const LEGACY_JOB_OBSERVATIONS: TableDefinition<(u128, u8, u128), (u32, u32)> =
@@ -1742,9 +1792,6 @@ pub(in crate::db::redb) fn verify_job_observations(
     for entry in old.iter()? {
         let (key, value) = entry?;
         let key = promoted_observation_key(versions, key.value())?;
-        if matches!(key.1, 1 | 2) {
-            super::super::observations::verify_request_observation(result, key, value.value())?;
-        }
         if index
             .get(key)?
             .is_none_or(|row| row.value() != value.value())
@@ -1754,7 +1801,7 @@ pub(in crate::db::redb) fn verify_job_observations(
             ));
         }
     }
-    // Full record verification also checks the derived compaction observations.
+    // verify_reserved_residual checks the derived request and compaction observations.
     Ok(())
 }
 
@@ -1815,9 +1862,11 @@ fn migrate_chain(
         MembershipChanges::default()
     };
     // Format 1 output conversion reads the final Job and runtime layouts.
-    if versions.crosses(2) {
-        migrate_outputs(versions, &source, &tx)?;
-    }
+    let compaction_methods_restored = if versions.changes_body(&[TAG_OUTPUT]) {
+        migrate_outputs(versions, &source, &tx)?
+    } else {
+        0
+    };
     let notices = if versions.crosses(6) {
         let notices = LegacyNotices::read(&tx)?;
         notices.apply(&tx)?;
@@ -1832,7 +1881,6 @@ fn migrate_chain(
     } else {
         LegacyChildTurns::default()
     };
-    // Format 10 adopts the stored compaction evaluations and results as-is.
     // Format 9 rows need header promotion, without legacy body reconstruction.
     let prerequisites = if versions.crosses(9) {
         let prerequisites = LegacyPrerequisites::read(&tx)?;
@@ -1841,7 +1889,9 @@ fn migrate_chain(
     } else {
         LegacyPrerequisites::default()
     };
-    migrate_job_observations(versions, &source, &tx)?;
+    if versions.crosses(12) {
+        migrate_job_observations(versions, &source, &tx)?;
+    }
     tx.commit().map_err(StorageError::from)?;
 
     super::verify_reserved_residual(database)?;
@@ -1898,6 +1948,11 @@ fn migrate_chain(
     let counts = if versions.crosses(2) {
         verify_outputs(versions, &source, &result)?
     } else {
+        if versions.crosses(10) {
+            verify_transformed(&source, &result, JOB_OUTPUTS, |key, bytes| {
+                promote_compaction_output(versions, key, bytes).map(|(row, _)| row)
+            })?;
+        }
         ConversionCounts::default()
     };
     use ::redb::ReadableTableMetadata;
@@ -1916,6 +1971,9 @@ fn migrate_chain(
         "kept_text_job_count": counts.kept_text_jobs.len(), "kept_text_jobs": counts.kept_text_jobs.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "jobs_changed": changes.jobs, "conversations_changed": changes.conversations,
         "closing_without_children": changes.closing, "kept_text_details": counts.kept_text_details});
+    if versions.crosses(10) {
+        plan["compaction_methods_restored"] = json!(compaction_methods_restored);
+    }
     if let Some(notices) = &notices
         && (!notices.pending.is_empty() || !notices.dropped.is_empty())
     {

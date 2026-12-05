@@ -44,6 +44,7 @@ mod projects;
 mod responses;
 mod routing;
 mod security;
+mod speech;
 mod submissions;
 mod subscriptions;
 mod system;

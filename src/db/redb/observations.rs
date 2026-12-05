@@ -88,7 +88,7 @@ fn paired(measurement: &RequestEventRecord, token: &RequestEventRecord) -> bool 
         && measurement.recorded_at == token.recorded_at
 }
 
-pub(super) fn observation_kind(
+fn observation_kind(
     table: &impl ReadableTable<(u128, u32, u32), &'static [u8]>,
     event: &RequestEventRecord,
 ) -> Result<Option<u8>, StorageError> {
@@ -109,6 +109,13 @@ pub(super) fn observation_kind(
         }
         RequestPayload::Sent { .. } | RequestPayload::Received { .. } => Ok(None),
     }
+}
+
+pub(super) fn request_observation_key(
+    table: &impl ReadableTable<(u128, u32, u32), &'static [u8]>,
+    event: &RequestEventRecord,
+) -> Result<Option<JobObservationKey>, StorageError> {
+    Ok(observation_kind(table, event)?.map(|kind| (event.job_id.get(), kind, 0, event.id.get())))
 }
 
 fn metric_record_with_target(
@@ -791,22 +798,26 @@ impl CompactionObservation {
 pub(super) fn summary_rejection(
     output: &JobOutputRecord,
 ) -> Result<Option<SummaryRejection>, StorageError> {
-    let value = match (output.kind, output.code.as_deref(), output.value.as_ref()) {
-        (OutputKind::Evaluation, Some(SummaryRejection::CODE), value) => value,
-        (OutputKind::Result, Some(code), Some(value))
-            if code == crate::db::entities::UnstartedCause::InputContextTooLarge.code() =>
-        {
-            value.get("compaction_rejection")
-        }
-        _ => None,
-    };
-    value
+    summary_rejection_pointer(output)
+        .and_then(|path| output.value.as_ref()?.pointer(path))
         .map(|value| {
             serde_json::from_value(value.clone()).map_err(|error| {
                 StorageError::corrupted(format!("invalid compaction rejection: {error}"))
             })
         })
         .transpose()
+}
+
+pub(super) fn summary_rejection_pointer(output: &JobOutputRecord) -> Option<&'static str> {
+    match (output.kind, output.code.as_deref()) {
+        (OutputKind::Evaluation, Some(SummaryRejection::CODE)) => Some(""),
+        (OutputKind::Result, Some(code))
+            if code == crate::db::entities::UnstartedCause::InputContextTooLarge.code() =>
+        {
+            Some("/compaction_rejection")
+        }
+        _ => None,
+    }
 }
 
 const MAX_CONTEXT_PREDECESSORS: usize = 4096;
@@ -963,24 +974,42 @@ pub(super) fn index_compaction_keys(
     Ok(())
 }
 
-pub(super) fn verify_request_observation(
-    tx: &ReadTransaction,
-    (job, kind, time, event_id): JobObservationKey,
-    (request, seq): (u32, u32),
-) -> Result<(), StorageError> {
+pub(super) fn verify_request_observations(tx: &ReadTransaction) -> Result<(), StorageError> {
     let events = tx.open_table(REQUEST_EVENTS)?;
-    let number = RequestNumber::new(request)
-        .ok_or_else(|| StorageError::corrupted("invalid observation request number"))?;
-    if time == 0
-        && let Some(event) = event_at_key(&events, JobId::new(job), number, seq)?
-        && event.id.get() == event_id
-        && observation_kind(&events, &event)? == Some(kind)
-    {
-        return Ok(());
+    let index = tx.open_table(JOB_OBSERVATIONS)?;
+    let mut expected = 0u64;
+    for entry in events.iter()? {
+        let (key, bytes) = entry?;
+        let (job, number, seq) = key.value();
+        let request = RequestNumber::new(number)
+            .ok_or_else(|| StorageError::corrupted("invalid request number in request_event"))?;
+        let event = decode_request_event(JobId::new(job), request, seq, bytes.value())?;
+        let Some(key) = request_observation_key(&events, &event)? else {
+            continue;
+        };
+        let row = index
+            .get(key)?
+            .ok_or_else(|| StorageError::corrupted("missing request observation"))?;
+        if row.value() != (number, seq) {
+            return Err(StorageError::corrupted(
+                "Job observation refers to an incorrect request event",
+            ));
+        }
+        expected += 1;
     }
-    Err(StorageError::corrupted(
-        "Job observation refers to an incorrect request event",
-    ))
+
+    // Each matched row points to a distinct event, so any additional rows are extraneous.
+    let mut actual = 0u64;
+    for entry in index.iter()? {
+        let (key, _) = entry?;
+        if matches!(key.value().1, 1 | 2) {
+            actual += 1;
+        }
+    }
+    if actual != expected {
+        return Err(StorageError::corrupted("unexpected request observation"));
+    }
+    Ok(())
 }
 
 pub(super) fn verify_compaction_observations(tx: &ReadTransaction) -> Result<(), StorageError> {

@@ -334,7 +334,13 @@ impl Batch {
                 continue;
             }
             let frozen = self.frozen_configuration(&job)?;
-            if self.unsupported_start_context(&job)?.is_some() || !eligible(&frozen, summary_work) {
+            let configuration_ok = if job.speech.is_some() {
+                matches!(&frozen, FrozenConfiguration::Generative(config)
+                    if config.speech_refusal().is_none())
+            } else {
+                eligible(&frozen, summary_work)
+            };
+            if self.unsupported_start_context(&job)?.is_some() || !configuration_ok {
                 continue;
             }
             let scheduled_external = match &frozen {
@@ -942,7 +948,9 @@ impl Batch {
         self.scheduled_external_authorization(job_id)?;
         let (snapshot, allocation) = match candidate {
             DevelopmentCandidate::Generative(context) => {
-                let refusal = if self.is_summary_work(&context.job)? {
+                let refusal = if context.job.speech.is_some() {
+                    context.configuration.speech_refusal()
+                } else if self.is_summary_work(&context.job)? {
                     context.configuration.provider_refusal()
                 } else {
                     context.configuration.native_execution_refusal()
