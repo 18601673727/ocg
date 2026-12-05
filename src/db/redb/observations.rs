@@ -1447,18 +1447,24 @@ pub(super) fn received_summary(
     request: RequestNumber,
     source: ContentDigest,
 ) -> Result<Option<crate::db::entities::SummarizationResult>, StorageError> {
-    let Some(body) = received_body(tx, job, request.get())? else {
-        return Ok(None);
-    };
-    if requests_tools(&body) {
-        return Ok(None);
+    Ok(
+        received_body(tx, job, request.get())?
+            .and_then(|body| summary_from_response(&body, source)),
+    )
+}
+
+pub(super) fn summary_from_response(
+    body: &Value,
+    source: ContentDigest,
+) -> Option<crate::db::entities::SummarizationResult> {
+    if requests_tools(body) {
+        return None;
     }
-    let summary = raw_answer(&body)
+    raw_answer(body)
         .and_then(|text| {
             serde_json::from_str::<crate::db::entities::SummarizationResult>(&text).ok()
         })
-        .filter(|summary| summary.source == source && summary.validate().is_ok());
-    Ok(summary)
+        .filter(|summary| summary.source == source && summary.validate().is_ok())
 }
 
 pub(super) fn linked_summary(

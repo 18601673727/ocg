@@ -1,6 +1,4 @@
-use crate::db::entities::{
-    ChatFinishReason, ExecutionOperation, JobId, OutcomeKind, OutputKind, RequestNumber,
-};
+use crate::db::entities::{ChatFinishReason, ExecutionOperation, JobId, OutputKind, RequestNumber};
 use crate::db::redb::batch::{Batch, BatchError, Failure};
 use crate::db::redb::jobs;
 use crate::db::redb::schema::{
@@ -163,15 +161,6 @@ pub(crate) fn confirmed_answer(
         Some(serde_json::Value::String(text)) => text.clone(),
         Some(_) => return Ok(None),
     };
-    if let Some(source) = job.summary_source {
-        let Ok(summary) = serde_json::from_str::<crate::db::entities::SummarizationResult>(&text)
-        else {
-            return Ok(None);
-        };
-        if summary.validate().is_err() || summary.source != source {
-            return Ok(None);
-        }
-    }
     let mut result = serde_json::Map::new();
     result.insert("text".to_owned(), serde_json::Value::String(text));
     if let Some(reason) = raw_finish {
@@ -306,14 +295,14 @@ impl Batch {
     fn settle_confirmed_answer(
         &mut self,
         allocation: crate::db::entities::PoolAllocation,
-        mut result: crate::db::entities::FinalResult,
+        result: crate::db::entities::FinalResult,
     ) -> Result<(), BatchError> {
         let job_id = allocation.token.job;
         let Some(job) = self.mutable_job(job_id)? else {
             return self.corrupted(format!("confirmed answer Job {job_id} is missing"));
         };
-        self.normalize_summary_output(&job, &mut result)?;
-        self.settle_mutable_outcome(&job, OutcomeKind::Completed, result)?;
+        let (kind, result) = self.classify_completed_answer(&job, result)?;
+        self.settle_mutable_outcome(&job, kind, result)?;
         let mut released = allocation.clone();
         released.phase = crate::db::entities::AllocationPhase::Released;
         self.put_pool_allocation(&released, Some(&allocation))?;

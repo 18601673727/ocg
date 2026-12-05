@@ -2,8 +2,8 @@ use super::rows::{decode_request_event, encode_request_event};
 use super::{StorageError, jobs, observations};
 use crate::db::entities::{
     AppendedOutput, AvailabilityStatId, ConfigId, ContentDigest, ExecutionEventKind,
-    ExecutionOperation, JobId, JobOutputId, JobOutputRecord, Measurements, Metrics, MetricsId,
-    MetricsRecord, MutableJob, OutcomeKind, OutputKind, RecordRef, RequestEventRecord,
+    ExecutionOperation, FinalResult, JobId, JobOutputId, JobOutputRecord, Measurements, Metrics,
+    MetricsId, MetricsRecord, MutableJob, OutcomeKind, OutputKind, RecordRef, RequestEventRecord,
     RequestNumber, RequestPayload, RequestRef, Timestamp, TokenAnnotation, TokenEvidence,
     ToolCallRef, Violation,
 };
@@ -922,32 +922,42 @@ impl Batch {
 }
 
 impl Batch {
-    pub(super) fn normalize_summary_output(
+    pub(super) fn classify_completed_answer(
         &mut self,
-        job: &crate::db::entities::MutableJob,
-        output: &mut crate::db::entities::FinalResult,
-    ) -> Result<(), BatchError> {
+        job: &MutableJob,
+        mut output: FinalResult,
+    ) -> Result<(OutcomeKind, FinalResult), BatchError> {
         let Some(source) = job.summary_source else {
-            return Ok(());
+            return Ok((OutcomeKind::Completed, output));
         };
-        let request = self.step(|tx| {
+        let response = self.step(|tx| {
             let Some(request) =
-                super::observations::latest_request(&tx.open_table(REQUEST_EVENTS)?, job.id)?
+                observations::latest_request(&tx.open_table(REQUEST_EVENTS)?, job.id)?
                     .and_then(RequestNumber::new)
             else {
                 return Ok(None);
             };
-            Ok(
-                super::observations::received_summary(tx, job.id, request, source)?
-                    .map(|_| request),
-            )
+            Ok(observations::received_body(tx, job.id, request.get())?.map(|body| (request, body)))
         })?;
-        let Some(answer_request) = request else {
+        let Some((answer_request, body)) = response else {
             return self.reject(Violation::InvalidValue(
                 "summary",
-                "recorded summary answer is missing or invalid",
+                "recorded summary answer is missing",
             ));
         };
+        if observations::summary_from_response(&body, source).is_none() {
+            return Ok((
+                OutcomeKind::Failed,
+                FinalResult {
+                    summary: Some(
+                        "The provider returned an invalid compaction summary.".to_owned(),
+                    ),
+                    code: Some("compaction_invalid_summary".to_owned()),
+                    goal_reached: Some(false),
+                    value: None,
+                },
+            ));
+        }
         let link = crate::db::entities::NativeSummaryResultLink::Received {
             source,
             producer_job: ContentDigest::of(&encode_mutable_job(job)),
@@ -959,7 +969,7 @@ impl Batch {
             )))
         })?);
         output.summary = None;
-        Ok(())
+        Ok((OutcomeKind::Completed, output))
     }
 
     pub(crate) fn record_development_uncertain(
@@ -1243,9 +1253,6 @@ impl Batch {
         {
             finalization = Self::compaction_budget_failure(PREDICTION_USAGE_EXCEEDED);
         }
-        if let crate::db::entities::JobFinalization::Completed(ref mut output) = finalization {
-            self.normalize_summary_output(&job, output)?;
-        }
         self.finish_development_job(proof.token(), &job, expected_seq, finalization)
     }
 
@@ -1284,15 +1291,6 @@ impl Batch {
         expected_seq: u32,
         finalization: crate::db::entities::JobFinalization,
     ) -> Result<crate::db::entities::AppendedOutput, BatchError> {
-        let (kind, result) = match finalization {
-            crate::db::entities::JobFinalization::Completed(result) => {
-                (OutcomeKind::Completed, result)
-            }
-            crate::db::entities::JobFinalization::Failed(result) => (OutcomeKind::Failed, result),
-            crate::db::entities::JobFinalization::Cancelled(result) => {
-                (OutcomeKind::Cancelled, result)
-            }
-        };
         let valid = self.step(|tx| {
             if state::pending(tx, token.job)? != Some((0, 0)) {
                 return Ok(false);
@@ -1370,6 +1368,15 @@ impl Batch {
                 "required evidence or output sequence is invalid",
             ));
         }
+        let (kind, result) = match finalization {
+            crate::db::entities::JobFinalization::Completed(result) => {
+                self.classify_completed_answer(job, result)?
+            }
+            crate::db::entities::JobFinalization::Failed(result) => (OutcomeKind::Failed, result),
+            crate::db::entities::JobFinalization::Cancelled(result) => {
+                (OutcomeKind::Cancelled, result)
+            }
+        };
         let awaiting_decision = kind == OutcomeKind::Completed
             && result.code.as_deref() == Some(crate::db::entities::AWAITING_TOOL_DECISION);
         let (seq, id) = self.settle_mutable_outcome(job, kind, result)?;
