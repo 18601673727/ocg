@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::super::{OUTPUT_TOO_LARGE, Refusal, Reply, Shared, dashboard::serialized_len};
-use crate::db::GatewayCatalogModel;
+use crate::db::ChatCatalogModel;
 use crate::db::entities::{ConfigId, ModelCapability};
 
 pub(in crate::api::v1) async fn models(
@@ -31,8 +31,8 @@ pub(in crate::api::v1) async fn models(
     Ok(Reply::ok(envelope(models, page.next)))
 }
 
-fn entry(record: GatewayCatalogModel) -> Result<Value, Refusal> {
-    let GatewayCatalogModel {
+fn entry(record: ChatCatalogModel) -> Result<Value, Refusal> {
+    let ChatCatalogModel {
         id,
         name,
         provider,

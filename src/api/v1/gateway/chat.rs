@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use serde_json::{Value, json};
@@ -53,22 +53,34 @@ fn wire_name(name: &str, namespace: Option<&str>) -> Result<String> {
     Ok(format!("ocg_{prefix}_{suffix}"))
 }
 
-fn functions(
-    tools: &[Value],
+fn functions<'a>(
+    tools: &'a [Value],
     namespace: Option<&str>,
     declarations: &mut Vec<Value>,
     names: &mut BTreeMap<String, Tool>,
-) -> Result<()> {
+    omitted: &mut BTreeSet<&'a str>,
+) -> Result<Vec<Value>> {
+    let mut response_tools = Vec::new();
     for tool in tools {
         let kind = required(tool, "type")?;
         match kind {
             "namespace" if namespace.is_none() => {
-                functions(
+                let name = required(tool, "name")?;
+                let tools = functions(
                     tool["tools"].as_array().ok_or("namespace has no tools")?,
-                    Some(required(tool, "name")?),
+                    Some(name),
                     declarations,
                     names,
+                    omitted,
                 )?;
+                if !tools.is_empty() {
+                    response_tools.push(json!({
+                        "type": "namespace",
+                        "name": name,
+                        "description": tool["description"].as_str().unwrap_or_default(),
+                        "tools": tools,
+                    }));
+                }
             }
             "function" | "custom" => {
                 let name = required(tool, "name")?;
@@ -102,13 +114,16 @@ fn functions(
                 {
                     return Err("duplicate function name in Responses tools");
                 }
+                response_tools.push(tool.clone());
             }
-            // These run on a Responses provider. There is no Chat Completions counterpart.
-            "web_search" | "web_search_preview" | "tool_search" => {}
+            // Codex can offer these optionally, including on Chat Completions models.
+            "web_search" | "web_search_preview" | "tool_search" => {
+                omitted.insert(kind);
+            }
             _ => return Err("this Responses tool is unsupported by Chat Completions models"),
         }
     }
-    Ok(())
+    Ok(response_tools)
 }
 
 fn message_content(content: &Value, role: &str) -> Result<Value> {
@@ -232,20 +247,26 @@ fn history(body: &Value) -> Result<Vec<Value>> {
     Ok(messages)
 }
 
-pub(super) fn request(body: &Value, model: &str) -> Result<(Value, ResponseStream)> {
+pub(super) fn request(
+    body: &Value,
+    model: &str,
+    supports_tools: bool,
+) -> Result<(Value, ResponseStream)> {
     if !body["previous_response_id"].is_null() || !body["conversation"].is_null() {
         return Err("Chat Completions requires complete input history for every request");
     }
     let mut names = BTreeMap::new();
     let mut declarations = Vec::new();
-    if let Some(tools) = body.get("tools") {
-        functions(
-            tools.as_array().ok_or("tools must be an array")?,
-            None,
-            &mut declarations,
-            &mut names,
-        )?;
-    }
+    let mut omitted = BTreeSet::new();
+    let offered = match body.get("tools") {
+        Some(tools) => tools.as_array().ok_or("tools must be an array")?.as_slice(),
+        None => &[],
+    };
+    let response_tools = if supports_tools {
+        functions(offered, None, &mut declarations, &mut names, &mut omitted)?
+    } else {
+        Vec::new()
+    };
     let mut request = json!({"model":model,"messages":history(body)?,"stream":true,"stream_options":{"include_usage":true}});
     if !declarations.is_empty() {
         request["tools"] = Value::Array(declarations);
@@ -257,15 +278,29 @@ pub(super) fn request(body: &Value, model: &str) -> Result<(Value, ResponseStrea
         match choice.as_str() {
             Some("auto" | "none") if names.is_empty() => {}
             Some("required") if names.is_empty() => {
-                return Err("no compatible tools are available");
+                return Err("tool_choice=required needs a tool available through Chat Completions");
             }
             Some("auto" | "none" | "required") => request["tool_choice"] = choice.clone(),
             None if matches!(choice["type"].as_str(), Some("function" | "custom")) => {
-                let name = wire_name(required(choice, "name")?, choice["namespace"].as_str())?;
-                if !names.contains_key(&name) {
-                    return Err("selected tool was not offered");
+                let name = required(choice, "name")?;
+                let namespace = choice["namespace"].as_str();
+                let alias = wire_name(name, namespace)?;
+                let custom = choice["type"] == "custom";
+                if !names.get(&alias).is_some_and(|tool| {
+                    tool.name == name
+                        && tool.namespace.as_deref() == namespace
+                        && tool.custom == custom
+                }) {
+                    return Err("the selected tool is not available through Chat Completions");
                 }
-                request["tool_choice"] = json!({"type":"function","function":{"name":name}});
+                request["tool_choice"] = json!({"type":"function","function":{"name":alias}});
+            }
+            None if matches!(
+                choice["type"].as_str(),
+                Some("web_search" | "web_search_preview" | "tool_search")
+            ) =>
+            {
+                return Err("the selected hosted tool is not available through Chat Completions");
             }
             _ => return Err("unsupported tool choice for Chat Completions"),
         }
@@ -296,8 +331,26 @@ pub(super) fn request(body: &Value, model: &str) -> Result<(Value, ResponseStrea
             _ => return Err("unsupported output format for Chat Completions"),
         };
     }
-    Ok((
-        request,
-        ResponseStream::new(required(body, "model")?, names),
-    ))
+    let parallel_tool_calls =
+        !response_tools.is_empty() && body["parallel_tool_calls"].as_bool().unwrap_or(true);
+    let tool_choice = body
+        .get("tool_choice")
+        .cloned()
+        .unwrap_or_else(|| json!(if offered.is_empty() { "none" } else { "auto" }));
+    let omitted_tools = if !supports_tools && !offered.is_empty() {
+        Some("all".to_owned())
+    } else if omitted.is_empty() {
+        None
+    } else {
+        Some(omitted.into_iter().collect::<Vec<_>>().join(","))
+    };
+    let stream = ResponseStream::new(
+        required(body, "model")?,
+        names,
+        response_tools,
+        tool_choice,
+        parallel_tool_calls,
+        omitted_tools,
+    );
+    Ok((request, stream))
 }

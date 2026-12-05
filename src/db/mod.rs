@@ -62,7 +62,7 @@ mod errors;
 mod handle;
 mod handoff;
 pub(crate) use handoff::{
-    DevelopmentHandoff, DevelopmentHandoffError, GatewayCatalogModel, GatewayModel, NativeStops,
+    ChatCatalogModel, DevelopmentHandoff, DevelopmentHandoffError, GatewayModel, NativeStops,
     PreparedDevelopmentHandoff, classify_unstarted,
 };
 mod scheduler_wake;

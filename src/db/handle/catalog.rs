@@ -99,9 +99,18 @@ impl DatabaseHandle {
     pub(crate) async fn gateway_models(
         &self,
         before: Option<ConfigId>,
-    ) -> Result<entities::CursorPage<crate::db::GatewayCatalogModel, ConfigId>, DatabaseError> {
+    ) -> Result<entities::CursorPage<crate::db::ChatCatalogModel, ConfigId>, DatabaseError> {
         let key = self.shared.credential_key();
         self.read(move |database| redb::read_gateway_models(database, before, key.as_deref()))
+            .await
+    }
+
+    pub(crate) async fn mcp_chat_models(
+        &self,
+        before: Option<ConfigId>,
+    ) -> Result<entities::CursorPage<crate::db::ChatCatalogModel, ConfigId>, DatabaseError> {
+        let key = self.shared.credential_key();
+        self.read(move |database| redb::read_mcp_chat_models(database, before, key.as_deref()))
             .await
     }
 

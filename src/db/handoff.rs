@@ -13,7 +13,7 @@ pub(crate) struct GatewayModel {
     pub(super) credentials: BTreeMap<String, entities::CredentialSecret>,
 }
 
-pub(crate) struct GatewayCatalogModel {
+pub(crate) struct ChatCatalogModel {
     pub(crate) id: entities::ConfigId,
     pub(crate) name: String,
     pub(crate) provider: String,

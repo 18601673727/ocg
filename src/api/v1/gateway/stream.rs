@@ -107,24 +107,20 @@ pub(super) fn response(
     admission: Admission,
     io: Option<IoRef>,
     payload: Payload,
-    mut protocol: Protocol,
+    protocol: Protocol,
     redactor: Redactor,
     slot: events::Slot,
     timing: Timing,
 ) -> HttpResponse {
     let start = Instant::now();
     let limits = admission.0.stream_limits;
-    let pending = match &mut protocol {
-        Protocol::Responses { .. } => VecDeque::new(),
-        Protocol::Chat(state) => state.start().into(),
-    };
     let closing = admission.0.closing.clone();
     let feed = Feed {
         payload,
         transform: Some(Transform {
             protocol,
             guard: OutputGuard::new(redactor),
-            pending,
+            pending: VecDeque::new(),
             frames: Frames::default(),
             ended: false,
             has_progress: false,
@@ -148,7 +144,11 @@ impl Transform {
             if let Some(bytes) = self.guard.pop_ready() {
                 return Ok(Some(bytes));
             }
-            if let Some(value) = self.pending.pop_front() {
+            if let Protocol::Chat(state) = &mut self.protocol
+                && let Some(event) = state.start()
+            {
+                self.guard.push(&event)?;
+            } else if let Some(value) = self.pending.pop_front() {
                 self.guard.push(&value)?;
             } else if self.ended {
                 return Ok(None);
@@ -211,8 +211,8 @@ impl Transform {
                 self.pending.push_back(event);
             }
             Protocol::Chat(state) => {
-                let translated = state.chunk(&event)?;
-                self.has_progress |= !translated.is_empty();
+                let (translated, progress) = state.chunk(&event)?;
+                self.has_progress |= progress;
                 self.pending.extend(translated);
             }
         }

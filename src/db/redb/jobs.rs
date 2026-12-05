@@ -8,7 +8,7 @@ use crate::db::entities::{
 use crate::db::redb::batch::{Batch, BatchError, Commit, Failure, Probe};
 use crate::db::redb::codec::{Code, Dec, DecodeResult, Enc, TAG_JOB};
 use crate::db::redb::reservations::mutable_configuration_requirement;
-use crate::db::redb::rows::encode_submission;
+use crate::db::redb::rows::{CredentialKey, encode_submission};
 use crate::db::redb::schema::{
     CHILD_GROUPS, CHILDREN, CONVERSATIONS, DRAFT_CONTEXTS, JOB_INPUTS, JOBS, LIVE_CHILDREN,
     MUTABLE_READY, PENDING, RECURRENCE_DUE, RECURRENCES, RETRY_JOBS, SUBMISSIONS, SUCCESSORS,
@@ -1663,6 +1663,7 @@ impl Batch {
         prompt: String,
         create: crate::db::entities::Submission,
         submit: crate::db::entities::Submission,
+        key: Option<&CredentialKey>,
     ) -> Result<JobId, BatchError> {
         use crate::db::entities::{
             ComposerContextId, JobQueuePriority, MutableJobContent, MutableJobInput,
@@ -1685,7 +1686,11 @@ impl Batch {
             agent_profile: None,
             reasoning_effort: None,
         };
-        let frozen = self.inspect(|tx| super::configs::standalone_chat_model(tx, model))?;
+        let frozen = self.inspect(|tx| {
+            let frozen = super::configs::standalone_chat_model(tx, model)?;
+            reads::catalog::validate_model_prompt_credentials(tx, &frozen.llm.provider, key)?;
+            Ok(frozen)
+        })?;
         let input = MutableJobInput {
             content: MutableJobContent::Generative {
                 text: prompt,

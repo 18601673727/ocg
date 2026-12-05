@@ -747,7 +747,6 @@ pub(crate) enum ProfilePageRecord {
 }
 
 pub(crate) struct AgentModelConfig {
-    pub provider_name: Option<String>,
     pub config: Option<ConfigRecord>,
     pub protocol: Option<LlmTransport>,
     pub executors: Vec<ExecutorId>,

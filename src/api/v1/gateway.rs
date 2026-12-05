@@ -168,31 +168,32 @@ impl ParsedRequest {
         let Self {
             mut request, alias, ..
         } = self;
-        if !llm
+        let supports_tools = llm
             .config
             .declared_capabilities
-            .contains(&ModelCapability::Tools)
-        {
-            if request
+            .contains(&ModelCapability::Tools);
+        if !supports_tools
+            && request
                 .get("tool_choice")
                 .is_some_and(|choice| !matches!(choice.as_str(), Some("none" | "auto")))
-            {
-                return Err(INVALID_BODY
-                    .with_message("This OCG model profile does not support a required tool call"));
-            }
-            // Codex can include optional tools when its selected model is text-only.
-            let fields = request.as_object_mut().ok_or(INVALID_BODY)?;
-            fields.remove("tool_choice");
-            fields.remove("tools");
-            fields.remove("parallel_tool_calls");
+        {
+            return Err(INVALID_BODY
+                .with_message("This OCG model profile does not support a required tool call"));
         }
         let (body, protocol) = match llm.provider.transport {
             LlmTransport::OpenAiResponses => {
+                if !supports_tools {
+                    // Codex can include optional tools when its selected model is text-only.
+                    let fields = request.as_object_mut().ok_or(INVALID_BODY)?;
+                    fields.remove("tool_choice");
+                    fields.remove("tools");
+                    fields.remove("parallel_tool_calls");
+                }
                 request["store"] = Value::Bool(false);
                 (request, stream::Protocol::Responses { alias })
             }
             LlmTransport::OpenAiChatCompletions => {
-                let (body, state) = chat::request(&request, &llm.config.model)
+                let (body, state) = chat::request(&request, &llm.config.model, supports_tools)
                     .map_err(|message| INVALID_BODY.with_message(message))?;
                 (body, stream::Protocol::Chat(Box::new(state)))
             }

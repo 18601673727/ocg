@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 use super::super::{Shared, mutable_jobs, submissions};
 use crate::db::DatabaseError;
 use crate::db::entities::{
-    AllocationPhase, ConfigBody, ConfigId, ConfigKind, ContentDigest, JobId, ModelCapability,
-    OutcomeKind, ProfileId, RequestFingerprint, Submission, SubmissionKey,
+    AllocationPhase, ConfigId, ContentDigest, JobId, OutcomeKind, ProfileId, RequestFingerprint,
+    Submission, SubmissionKey,
 };
 
 pub(super) enum ToolCallError {
@@ -58,7 +58,7 @@ pub(super) fn list() -> Value {
     json!([
         {
             "name": "ocg_list_models",
-            "description": "List configured OCG chat models with an enabled executor. Pass next_before as before to continue, including when a page is empty.",
+            "description": "List executable OCG chat models. Pass next_before as before to continue, including when a page is empty.",
             "inputSchema": {"type": "object", "properties": {"before": {"type": "string"}}, "additionalProperties": false},
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
         },
@@ -139,31 +139,20 @@ fn content(value: Value) -> Value {
 }
 
 async fn list_models(shared: &Shared, before: Option<ConfigId>) -> Result<Value, ToolCallError> {
-    let database = &shared.database;
-    let page = database
-        .configs(Some(ConfigKind::Model), before, 40)
-        .await?;
-    let ids = page.records.into_iter().map(|record| record.id).collect();
-    let mut models = Vec::new();
-    for target in database.agent_model_configs(ids).await? {
-        let Some(provider) = target.provider_name else {
-            continue;
-        };
-        let Some(record) = target.config else {
-            continue;
-        };
-        let ConfigBody::Model(model) = record.body else {
-            continue;
-        };
-        if record.model_enabled
-            && record.archived_at.is_none()
-            && !target.executors.is_empty()
-            && model.context_window.is_some()
-            && model.declared_capabilities.contains(&ModelCapability::Chat)
-        {
-            models.push(json!({"id": record.id, "name": record.name, "provider": provider, "model": model.model, "context_window": model.context_window}));
-        }
-    }
+    let page = shared.database.mcp_chat_models(before).await?;
+    let models: Vec<_> = page
+        .records
+        .into_iter()
+        .map(|record| {
+            json!({
+                "id": record.id,
+                "name": record.name,
+                "provider": record.provider,
+                "model": record.model.model,
+                "context_window": record.model.context_window,
+            })
+        })
+        .collect();
     Ok(content(json!({"models": models, "next_before": page.next})))
 }
 

@@ -59,6 +59,10 @@ pub(in super::super) struct ResponseStream {
     created: i64,
     model: String,
     names: BTreeMap<String, Tool>,
+    tools: Vec<Value>,
+    tool_choice: Value,
+    parallel_tool_calls: bool,
+    omitted_tools: Option<String>,
     calls: ToolCallAssembler,
     output: Vec<Value>,
     part: Option<Part>,
@@ -69,12 +73,23 @@ pub(in super::super) struct ResponseStream {
 }
 
 impl ResponseStream {
-    pub(super) fn new(model: &str, names: BTreeMap<String, Tool>) -> Self {
+    pub(super) fn new(
+        model: &str,
+        names: BTreeMap<String, Tool>,
+        tools: Vec<Value>,
+        tool_choice: Value,
+        parallel_tool_calls: bool,
+        omitted_tools: Option<String>,
+    ) -> Self {
         Self {
             response_id: id("resp"),
             created: Timestamp::now().as_unix_micros() / 1_000_000,
             model: model.to_owned(),
             names,
+            tools,
+            tool_choice,
+            parallel_tool_calls,
+            omitted_tools,
             calls: ToolCallAssembler::default(),
             output: Vec::new(),
             part: None,
@@ -86,8 +101,13 @@ impl ResponseStream {
     }
 
     fn response(&self, status: &str, output: &[Value]) -> Value {
-        json!({"id":self.response_id,"object":"response","created_at":self.created,"status":status,"model":self.model,
-            "output":output,"usage":self.usage,"error":null,"incomplete_details":null})
+        let mut response = json!({"id":self.response_id,"object":"response","created_at":self.created,"status":status,"model":self.model,
+            "output":output,"usage":self.usage,"error":null,"incomplete_details":null,
+            "tools":self.tools,"tool_choice":self.tool_choice,"parallel_tool_calls":self.parallel_tool_calls});
+        if let Some(omitted_tools) = &self.omitted_tools {
+            response["metadata"] = json!({"ocg_omitted_tools":omitted_tools});
+        }
+        response
     }
 
     fn number(&mut self, mut events: Vec<Value>) -> Vec<Value> {
@@ -98,12 +118,16 @@ impl ResponseStream {
         events
     }
 
-    pub(in super::super) fn start(&mut self) -> Vec<Value> {
+    pub(in super::super) fn start(&mut self) -> Option<Value> {
+        let kind = match self.sequence {
+            0 => "response.created",
+            1 => "response.in_progress",
+            _ => return None,
+        };
         let response = self.response("in_progress", &[]);
-        self.number(vec![
-            json!({"type":"response.created","response":response}),
-            json!({"type":"response.in_progress","response":response}),
-        ])
+        let event = json!({"type":kind,"response":response,"sequence_number":self.sequence});
+        self.sequence += 1;
+        Some(event)
     }
 
     fn close_part(&mut self, events: &mut Vec<Value>, status: &str) {
@@ -118,6 +142,9 @@ impl ResponseStream {
             "text"
         };
         done[field] = json!(part.text);
+        if part.kind == PartKind::Text {
+            done["logprobs"] = json!([]);
+        }
         events.push(done);
         let content = part.content();
         if part.kind != PartKind::Reasoning {
@@ -162,11 +189,15 @@ impl ResponseStream {
         }
         let part = self.part.as_mut().ok_or("response item is unavailable")?;
         part.text.push_str(text);
-        events.push(json!({"type":format!("{}.delta",part.event_prefix()),"output_index":self.output.len(),"content_index":0,"item_id":part.id,"delta":text}));
+        let mut event = json!({"type":format!("{}.delta",part.event_prefix()),"output_index":self.output.len(),"content_index":0,"item_id":part.id,"delta":text});
+        if kind == PartKind::Text {
+            event["logprobs"] = json!([]);
+        }
+        events.push(event);
         Ok(())
     }
 
-    pub(in super::super) fn chunk(&mut self, chunk: &Value) -> Result<Vec<Value>> {
+    pub(in super::super) fn chunk(&mut self, chunk: &Value) -> Result<(Vec<Value>, bool)> {
         if !chunk["error"].is_null() {
             return Err("Chat Completions provider returned an error");
         }
@@ -185,16 +216,19 @@ impl ResponseStream {
                 .and_then(Value::as_u64)
                 .unwrap_or_else(|| input.saturating_add(output));
             self.usage = json!({"input_tokens":input,"output_tokens":output,"total_tokens":total,
-                "input_tokens_details":{"cached_tokens":chunk["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0)},
+                "input_tokens_details":{
+                    "cached_tokens":usage.get("prompt_tokens_details").and_then(|details| details["cached_tokens"].as_u64()).unwrap_or(0),
+                    "cache_write_tokens":usage.get("prompt_tokens_details").and_then(|details| details["cache_write_tokens"].as_u64()).unwrap_or(0)
+                },
                 "output_tokens_details":{"reasoning_tokens":chunk["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0)}});
         }
         let choices = match &chunk["choices"] {
             Value::Array(choices) => choices,
-            Value::Null if usage.is_some() => return Ok(Vec::new()),
+            Value::Null if usage.is_some() => return Ok((Vec::new(), false)),
             _ => return Err("provider stream has no choices"),
         };
         let choice = match choices.as_slice() {
-            [] => return Ok(Vec::new()),
+            [] => return Ok((Vec::new(), false)),
             [choice] if choice["index"].as_u64().unwrap_or(0) == 0 => choice,
             _ => return Err("provider returned multiple choices for one response"),
         };
@@ -209,7 +243,7 @@ impl ResponseStream {
                 || matches!(reason.as_str(), Some(""))
                 || reason.as_str() == Some(finished.as_str());
             if usage.is_some() && empty_delta && same_reason {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), false));
             }
             return Err("provider sent another choice after its finish reason");
         }
@@ -221,6 +255,7 @@ impl ResponseStream {
         )?;
         self.append(PartKind::Text, &delta["content"], &mut events)?;
         self.append(PartKind::Refusal, &delta["refusal"], &mut events)?;
+        let prior_tool_bytes = self.calls.bytes();
         self.calls
             .apply(&delta["tool_calls"])
             .map_err(|_| "provider sent an invalid tool call")?;
@@ -233,7 +268,10 @@ impl ResponseStream {
                 _ => return Err("provider stream ended with an unsupported finish reason"),
             });
         }
-        Ok(self.number(events))
+        let progress = !events.is_empty()
+            || self.calls.bytes() > prior_tool_bytes
+            || self.finish_reason.is_some();
+        Ok((self.number(events), progress))
     }
 
     pub(in super::super) fn finish(&mut self) -> Result<Vec<Value>> {

@@ -363,12 +363,19 @@ impl DatabaseHandle {
         create: Submission,
         submit: Submission,
     ) -> Result<JobId, DatabaseError> {
+        let shared = self.shared.clone();
         self.write_sized(
             (model, prompt, create, submit),
             |(_, prompt, _, _)| byte_count(prompt.len()).saturating_add(48 * 1024),
             OperationKind::CreateJobWithInput,
-            |batch, (model, prompt, create, submit)| {
-                batch.submit_model_prompt(model, prompt, create, submit)
+            move |batch, (model, prompt, create, submit)| {
+                batch.submit_model_prompt(
+                    model,
+                    prompt,
+                    create,
+                    submit,
+                    shared.credential_key().as_deref(),
+                )
             },
         )
         .await
