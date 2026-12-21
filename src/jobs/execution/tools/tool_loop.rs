@@ -25,6 +25,8 @@ use crate::db::{DatabaseError, DatabaseHandle, DevelopmentHandoff};
 use crate::support::cancellation::CancellationReason;
 
 const DEFAULT_MAX_PROVIDER_REQUESTS: u32 = 2048;
+const TOOL_RESULT_BYTES: usize = 12 * 1024;
+const TOOL_BATCH_RESULT_BYTES: usize = 32 * 1024;
 
 const HANDLER_TIMEOUT: Duration = crate::workspace::command::COMMAND_TIMEOUT
     .saturating_add(crate::workspace::process::STOP_GRACE);
@@ -343,6 +345,7 @@ pub(crate) async fn answer_calls(
     let retain_results = prepared
         .iter()
         .any(|item| matches!(item, PreparedCall::Awaiting(..)));
+    let result_limit = TOOL_RESULT_BYTES.min(TOOL_BATCH_RESULT_BYTES / calls.len().max(1));
     let mut answers = Vec::with_capacity(calls.len());
     let mut awaiting = Vec::new();
     let mut temporary_commands = Vec::new();
@@ -351,7 +354,10 @@ pub(crate) async fn answer_calls(
         let (tool, target) = match prepared {
             PreparedCall::Execute(tool, target) => (tool, target),
             PreparedCall::Refused(refusal) => {
-                answers.push(record_refusal(site, call, &refusal).await?);
+                answers.push(limit_result(
+                    record_refusal(site, call, &refusal).await?,
+                    result_limit,
+                ));
                 continue;
             }
             PreparedCall::NoDecider => {
@@ -371,7 +377,7 @@ pub(crate) async fn answer_calls(
                 match record_decision(site, call, decide(tool.admission(call))).await {
                     Ok(None) => awaiting.push(call.index),
                     Ok(Some(answer)) => {
-                        answers.push(answer.value);
+                        answers.push(limit_result(answer.value, result_limit));
                         temporary_commands.extend(answer.temporary_command);
                     }
                     Err(ToolLoopStop::AdmissionRefused { violation, .. }) => {
@@ -380,7 +386,10 @@ pub(crate) async fn answer_calls(
                             call.index,
                             violation.to_string(),
                         );
-                        answers.push(record_refusal(site, call, &refusal).await?);
+                        answers.push(limit_result(
+                            record_refusal(site, call, &refusal).await?,
+                            result_limit,
+                        ));
                     }
                     Err(error) => return Err(error),
                 }
@@ -417,7 +426,10 @@ pub(crate) async fn answer_calls(
                     };
                     let refusal =
                         InvalidToolCall::at(ToolCallRefusal::Unauthorized, call.index, message);
-                    answers.push(record_refusal(site, call, &refusal).await?);
+                    answers.push(limit_result(
+                        record_refusal(site, call, &refusal).await?,
+                        result_limit,
+                    ));
                     continue;
                 }
             }
@@ -427,6 +439,7 @@ pub(crate) async fn answer_calls(
             site,
             reference,
             retain_results,
+            result_limit,
         };
         if let Some(reason) = cancellation.reason() {
             return Err(admitted.cancelled_before_invocation(reason).await);
@@ -445,7 +458,7 @@ pub(crate) async fn answer_calls(
                     .await?
             }
         };
-        answers.push(answer);
+        answers.push(limit_result(answer, result_limit));
     }
     Ok(if awaiting.is_empty() {
         CallAnswers::Answered {
@@ -461,6 +474,32 @@ struct AdmittedCall<'a> {
     site: &'a CallSite<'a>,
     reference: ToolCallRef,
     retain_results: bool,
+    result_limit: usize,
+}
+
+fn limit_result(content: String, limit: usize) -> String {
+    if content.len() <= limit {
+        return content;
+    }
+    // The input is already JSON. Allow for its quotes and backslashes being escaped again.
+    let excerpt = limit.saturating_sub(92);
+    let preview = |bytes: usize| {
+        let head = content.floor_char_boundary(bytes * 2 / 3);
+        let tail = content.ceil_char_boundary(content.len() - bytes / 3);
+        serde_json::json!({
+            "truncated": true,
+            "original_bytes": content.len(),
+            "head": &content[..head],
+            "tail": &content[tail..],
+        })
+        .to_string()
+    };
+    let result = preview(excerpt);
+    if result.len() <= limit {
+        result
+    } else {
+        preview(excerpt / 2)
+    }
 }
 
 impl AdmittedCall<'_> {
@@ -477,7 +516,13 @@ impl AdmittedCall<'_> {
         let site = self.site;
         match site
             .database
-            .apply_development_job_tool(site.handoff, self.reference, job, self.retain_results)
+            .apply_development_job_tool(
+                site.handoff,
+                self.reference,
+                job,
+                self.retain_results,
+                self.result_limit,
+            )
             .await
         {
             Ok(applied) => {
@@ -622,7 +667,11 @@ impl AdmittedCall<'_> {
                     ToolLoopStop::ResultUnserializable { index },
                 ),
                 Ok(content) => {
-                    let outcome = if read_only && !self.retain_results {
+                    // The full result cannot be recovered from a preview in the next request.
+                    let outcome = if read_only
+                        && !self.retain_results
+                        && content.len() <= self.result_limit
+                    {
                         ToolOutcome::CompletedElided {
                             bytes: content.len() as u64,
                             digest: ContentDigest::of(content.as_bytes()),

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::tools::tool_loop::{
     CallAnswers, CallSite, REQUEST_COMMAND_TOOL_NAME, ToolExecution, ToolLoopStop, answer_calls,
 };
-use crate::ai::compact::{ContextEstimate, ContextLimits};
+use crate::ai::compact::{ContextLimits, ToolContext};
 use crate::ai::development::DevelopmentExecution;
 use crate::ai::providers::openai_compatible::{ChatConversation, ChatMessage, ChatToolCallWire};
 use crate::ai::providers::{
@@ -215,8 +215,10 @@ pub(crate) async fn supervise_development_generative(
     let max_requests = tools
         .as_ref()
         .map_or(1, |tools| tools.limits.max_provider_requests);
-    let mut estimate = None;
-    let mut tool_bytes = execution.chat_tool_bytes();
+    let mut context = tools
+        .as_ref()
+        .map(|_| ToolContext::new(&conversation, limits, execution.chat_tool_bytes()));
+    let mut compacted = false;
     let mut body = Cow::Borrowed(prepared);
     let mut request = RequestNumber::FIRST;
     loop {
@@ -226,6 +228,7 @@ pub(crate) async fn supervise_development_generative(
             request,
             prepared: &body,
             conversation: Some(&conversation),
+            compacted,
             cancellation: &config.cancellation,
             destination: &config.destination,
             output_seq,
@@ -307,7 +310,11 @@ pub(crate) async fn supervise_development_generative(
                 )
                 .await;
         }
-        let Some(tools) = tools.as_mut().filter(|_| result.requests_tools()) else {
+        let Some((tools, context)) = tools
+            .as_mut()
+            .zip(context.as_mut())
+            .filter(|_| result.requests_tools())
+        else {
             let mut value = providers::result_value(&result);
             #[cfg(unix)]
             if let Some(workspace) = tools.as_ref().and_then(|tools| tools.workspace.as_ref()) {
@@ -373,17 +380,8 @@ pub(crate) async fn supervise_development_generative(
             let offer_changed = false;
             if offer_changed {
                 conversation.tools = tools.offer.wires();
-                estimate = None;
-                tool_bytes = None;
+                context.tools_changed(&conversation);
             }
-        }
-        conversation
-            .messages
-            .push(assistant_message(&result, frozen.llm.provider.transport));
-        for (call, content) in result.tool_calls.iter().zip(answers) {
-            conversation
-                .messages
-                .push(ChatMessage::tool(call.id.clone(), content));
         }
         let next = request
             .next()
@@ -397,21 +395,34 @@ pub(crate) async fn supervise_development_generative(
                 return settle_tool_stop(database, handoff, output_seq, Some(&result), stop).await;
             }
         };
-        if let Some(window) = limits.context_window {
-            let estimate = estimate.get_or_insert_with(|| {
-                ContextEstimate::new(&conversation, limits.max_tokens, tool_bytes)
-            });
-            estimate.extend(&conversation);
-            if estimate.tokens() > u64::from(window) {
-                return settle_tool_stop(
-                    database,
-                    handoff,
-                    output_seq,
-                    Some(&result),
-                    ToolLoopStop::ContextWindow,
-                )
-                .await;
-            }
+        let compaction = context.record_batch(
+            &mut conversation,
+            request,
+            &result,
+            assistant_message(&result, frozen.llm.provider.transport),
+            answers,
+        );
+        compacted = compaction.is_some();
+        if let Some((before, after)) = compaction {
+            log::info!(
+                "compacted tool context for job {} after request {}: {before} -> {after} estimated tokens",
+                handoff.job(),
+                request.get(),
+            );
+        }
+        if !tools.unattended
+            && limits
+                .context_window
+                .is_some_and(|window| context.tokens() > u64::from(window))
+        {
+            return settle_tool_stop(
+                database,
+                handoff,
+                output_seq,
+                Some(&result),
+                ToolLoopStop::ContextWindow,
+            )
+            .await;
         }
         body = match crate::ai::generative_model::request_body(&frozen.llm, &conversation) {
             Ok(body) => Cow::Owned(body),
@@ -793,6 +804,7 @@ pub(crate) async fn supervise_development_decision(
         request: RequestNumber::FIRST,
         prepared: body,
         conversation,
+        compacted: false,
         cancellation: &config.cancellation,
         destination: &config.destination,
         output_seq: first_output,
@@ -1154,6 +1166,7 @@ struct DevelopmentLoopbackSink<'a> {
     request: RequestNumber,
     prepared: &'a serde_json::Value,
     conversation: Option<&'a ChatConversation>,
+    compacted: bool,
     cancellation: &'a CancellationToken,
     destination: &'a DestinationPolicy,
     output_seq: u32,
@@ -1220,7 +1233,7 @@ impl ProviderOutputSink for DevelopmentLoopbackSink<'_> {
                     self.request,
                     body,
                     self.conversation,
-                    Timestamp::now(),
+                    self.compacted,
                     self.cancellation,
                 )
                 .await

@@ -980,12 +980,13 @@ impl DatabaseHandle {
         call: ToolCallRef,
         tool: entities::JobToolCall,
         retain_read_only_result: bool,
+        result_limit: usize,
     ) -> Result<redb::JobToolApplied, DatabaseError> {
         let (mut guard, proof) = self.begin_development_write(handoff)?;
         let result = self
             .write_sized(
-                (proof, call, tool, retain_read_only_result),
-                |(_, _, tool, _)| {
+                (proof, call, tool, retain_read_only_result, result_limit),
+                |(_, _, tool, _, _)| {
                     use entities::JobToolCall;
                     let search = match tool {
                         JobToolCall::JobPlan { steps, .. } => steps
@@ -1036,8 +1037,8 @@ impl DatabaseHandle {
                         })
                 },
                 OperationKind::ApplyJobTool,
-                |batch, (proof, call, tool, retain)| {
-                    batch.apply_job_tool(&proof, call, tool, retain)
+                |batch, (proof, call, tool, retain, limit)| {
+                    batch.apply_job_tool(&proof, call, tool, retain, limit)
                 },
             )
             .await;

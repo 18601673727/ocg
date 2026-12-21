@@ -688,6 +688,11 @@ pub(crate) fn replay(
         }
         Some("user") => {
             for part in parts {
+                if part["type"] == "text" && part["text"] == crate::ai::compact::TOOL_CONTEXT_RESUME
+                {
+                    into.push(ChatMessage::user(crate::ai::compact::TOOL_CONTEXT_RESUME));
+                    continue;
+                }
                 let (Some(id), Some(text)) =
                     (part["tool_use_id"].as_str(), part["content"].as_str())
                 else {

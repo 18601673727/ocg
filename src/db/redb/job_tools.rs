@@ -506,6 +506,7 @@ impl Batch {
         call: ToolCallRef,
         tool: JobToolCall,
         retain_read_only_result: bool,
+        result_limit: usize,
     ) -> Result<JobToolApplied, BatchError> {
         self.require_development_call(proof, call)?;
         let Some(evidence) = self.tool_evidence(call)? else {
@@ -652,7 +653,10 @@ impl Batch {
             }
         };
         let text = applied.value.to_string();
-        let outcome = if effect == ToolEffect::ReadOnly && !retain_read_only_result {
+        let outcome = if effect == ToolEffect::ReadOnly
+            && !retain_read_only_result
+            && text.len() <= result_limit
+        {
             ToolOutcome::CompletedElided {
                 bytes: text.len() as u64,
                 digest: ContentDigest::of(text.as_bytes()),

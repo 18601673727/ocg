@@ -132,9 +132,10 @@ impl DevelopmentExecution {
         request_number: RequestNumber,
         body: &serde_json::Value,
         conversation: Option<&ChatConversation>,
-        observed_at: Timestamp,
+        compacted: bool,
         cancellation: &CancellationToken,
     ) -> Result<(), DatabaseError> {
+        let observed_at = Timestamp::now();
         database
             .record_development_request(
                 &self.handoff,
@@ -171,7 +172,14 @@ impl DevelopmentExecution {
                             Violation::InvalidValue("request", "prepared conversation missing"),
                         ))?;
                         let (sent, state) = recorder
-                            .prepare(self.handoff.job(), request_number, body, conversation, 0)
+                            .prepare(
+                                self.handoff.job(),
+                                request_number,
+                                body,
+                                conversation,
+                                0,
+                                compacted,
+                            )
                             .map_err(|_| {
                                 DatabaseError::Rejected(Violation::InvalidValue(
                                     "request",
@@ -672,7 +680,7 @@ fn estimated_input_tokens(
     conversation: &ChatConversation,
 ) -> Result<u64, DatabaseError> {
     let (sent, _) = recorder
-        .prepare(job, RequestNumber::FIRST, request, conversation, 0)
+        .prepare(job, RequestNumber::FIRST, request, conversation, 0, false)
         .map_err(|_| unavailable())?;
     let bodies: std::collections::BTreeMap<_, _> = sent
         .bodies
@@ -756,6 +764,14 @@ fn assemble_development_request(
                     (message["call_id"].as_str(), message["output"].as_str())
             {
                 messages.push(ChatMessage::tool(id, output));
+            } else if message["role"] == "assistant"
+                && let Some(text) = message["content"].as_str()
+            {
+                messages.push(ChatMessage::assistant(Some(text.to_owned()), Vec::new()));
+            } else if message["role"] == "user"
+                && message["content"] == super::compact::TOOL_CONTEXT_RESUME
+            {
+                messages.push(ChatMessage::user(super::compact::TOOL_CONTEXT_RESUME));
             } else {
                 return Err(unavailable());
             }

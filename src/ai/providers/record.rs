@@ -13,6 +13,7 @@ use crate::db::entities::{
 #[derive(Default)]
 pub struct RequestRecorder {
     messages: Vec<ContentDigest>,
+    first_message_count: usize,
     stored: BTreeSet<ContentDigest>,
     tools: Option<Box<(Weak<Value>, MessageBody)>>,
     sent: bool,
@@ -54,6 +55,7 @@ impl RequestRecorder {
         body: &Value,
         conversation: &ChatConversation,
         dropped_turns: u32,
+        compacted: bool,
     ) -> Result<(SentRequest, SentRequestState), OutputSinkError> {
         let mut bodies = Vec::new();
         let mut pending = BTreeSet::new();
@@ -62,7 +64,7 @@ impl RequestRecorder {
             .get(if responses { "input" } else { "messages" })
             .and_then(Value::as_array)
             .ok_or_else(|| record_error("request has no messages"))?;
-        if !self.anthropic && conversation.messages.len() < self.messages.len() {
+        if !compacted && !self.anthropic && conversation.messages.len() < self.messages.len() {
             return Err(record_error("recorded messages must only be appended"));
         }
         let mut digests = Vec::with_capacity(conversation.messages.len());
@@ -74,7 +76,19 @@ impl RequestRecorder {
         } else {
             record_chat_messages(messages, conversation, responses, &mut keep_message)?;
         }
-        if (responses || self.anthropic) && !digests.starts_with(&self.messages) {
+        // Only intra-turn compaction may replace an already recorded continuation.
+        // The initial input remains the replay boundary for every request in this Turn.
+        let prefix = if compacted {
+            if !self.sent {
+                return Err(record_error(
+                    "the first request cannot compact tool exchanges",
+                ));
+            }
+            &self.messages[..self.first_message_count]
+        } else {
+            &self.messages
+        };
+        if (compacted || responses || self.anthropic) && !digests.starts_with(prefix) {
             return Err(record_error(
                 "recorded request must preserve its input prefix",
             ));
@@ -124,6 +138,9 @@ impl RequestRecorder {
     }
 
     pub fn remember_sent(&mut self, state: SentRequestState) {
+        if !self.sent {
+            self.first_message_count = state.messages.len();
+        }
         self.messages = state.messages;
         self.stored.extend(state.stored);
         self.sent = true;
