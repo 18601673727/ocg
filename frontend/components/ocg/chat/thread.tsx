@@ -34,7 +34,7 @@ import { runtimeStateLabel, useI18n } from "../i18n";
 import { WorkspaceLink } from "../layout/workspace-link";
 import { MarkdownBody } from "../markdown/markdown-body";
 import { providerRejectionText } from "../runtime/provider-rejection";
-import { ContextSummary, compactionTriggerLabel } from "./context-transcript";
+import { ContextCompacted } from "./context-transcript";
 import { MessageContext, useConversationView, useThreadMessage } from "./conversation-view";
 import { ImageGallery } from "./image-attachments";
 import { followAfterScroll } from "./message-bounds";
@@ -737,22 +737,11 @@ export function AssistantMessage(props: { footer?: JSX.Element }) {
       }
     >
       {(compaction) => (
-        <div
-          data-slot="context-compacted"
-          data-message-id={message().id}
-          data-turn-id={message().jobId}
-          tabindex={-1}
-          class="my-4 space-y-1 px-2 text-xs text-muted-foreground"
-        >
-          <div class="flex items-center gap-3" role="status">
-            <span class="h-px flex-1 bg-border" />
-            <span>
-              {t("chat.compacted")} · {t(compactionTriggerLabel[compaction().kind])}
-            </span>
-            <span class="h-px flex-1 bg-border" />
-          </div>
-          <ContextSummary job={compaction().artifact} />
-        </div>
+        <ContextCompacted
+          compaction={compaction()}
+          messageId={message().id}
+          turn={message().jobId}
+        />
       )}
     </Show>
   );

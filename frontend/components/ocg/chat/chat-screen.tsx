@@ -15,7 +15,7 @@ import { TaskStatus } from "../job/task-status";
 import { useOcgRuntime, useOcgRuntimeSnapshot } from "../runtime/runtime-context";
 import type { ChatSession } from "../types";
 import { ConversationCardStrip, ConversationChildrenStrip } from "./chat-view";
-import { ContextTranscript } from "./context-transcript";
+import { ContextHistoryProvider, ContextTranscript } from "./context-transcript";
 import { ConversationArtifacts } from "./conversation-artifacts";
 import { ConversationView, useConversationView, useThreadMessage } from "./conversation-view";
 import { DecisionDetails } from "./decision-details";
@@ -276,41 +276,45 @@ export const ChatScreen: Component<ChatScreenProps> = (props) => {
     <ConversationView sessionId={props.session.id}>
       <FileChangesProvider>
         <ChatComposerContext value={composerValue}>
-          <div class="flex h-full min-h-0 w-full flex-col">
-            <Thread
-              conversationId={props.session.conversationId}
-              searchTarget={threadTarget()}
-              Assistant={ChatAssistantMessage}
-              Composer={
-                props.session.archived || props.session.closed ? HistoryComposer : ChatComposerSlot
-              }
-              Welcome={Welcome}
-              onOpenConversation={props.onOpenConversation}
-              afterMessages={
-                <>
-                  <ContextTranscript
-                    conversation={props.session.conversationId}
-                    onOpenTurn={(turn) => setThreadTarget({ turn, answer: false })}
-                  />
-                  {selectedPlanPlanJobId().plan && (
-                    <TaskStatus plan={selectedPlanPlanJobId().plan} />
-                  )}
-                  <ConversationArtifacts sessionId={props.session.id} />
-                  <ConversationCardStrip
-                    turn={props.session.tipJobId}
-                    conversationId={props.session.conversationId}
-                    onOpen={props.onOpenConversation}
-                  />
-                  <ConversationChildrenStrip
-                    conversationId={props.session.conversationId}
-                    turn={props.session.tipJobId}
-                    plan={selectedPlanPlanJobId().plan}
-                    onOpen={props.onOpenConversation}
-                  />
-                </>
-              }
-            />
-          </div>
+          <ContextHistoryProvider
+            conversation={props.session.conversationId}
+            onOpenTurn={(turn) => setThreadTarget({ turn, answer: false })}
+          >
+            <div class="flex h-full min-h-0 w-full flex-col">
+              <Thread
+                conversationId={props.session.conversationId}
+                searchTarget={threadTarget()}
+                Assistant={ChatAssistantMessage}
+                Composer={
+                  props.session.archived || props.session.closed
+                    ? HistoryComposer
+                    : ChatComposerSlot
+                }
+                Welcome={Welcome}
+                onOpenConversation={props.onOpenConversation}
+                afterMessages={
+                  <>
+                    <ContextTranscript />
+                    {selectedPlanPlanJobId().plan && (
+                      <TaskStatus plan={selectedPlanPlanJobId().plan} />
+                    )}
+                    <ConversationArtifacts sessionId={props.session.id} />
+                    <ConversationCardStrip
+                      turn={props.session.tipJobId}
+                      conversationId={props.session.conversationId}
+                      onOpen={props.onOpenConversation}
+                    />
+                    <ConversationChildrenStrip
+                      conversationId={props.session.conversationId}
+                      turn={props.session.tipJobId}
+                      plan={selectedPlanPlanJobId().plan}
+                      onOpen={props.onOpenConversation}
+                    />
+                  </>
+                }
+              />
+            </div>
+          </ContextHistoryProvider>
         </ChatComposerContext>
       </FileChangesProvider>
     </ConversationView>
