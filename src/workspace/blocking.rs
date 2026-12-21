@@ -32,10 +32,45 @@ struct Counts {
     next_waiter: u64,
 }
 
+impl Counts {
+    fn try_acquire(&mut self, kind: Kind) -> bool {
+        let (used, limit) = match kind {
+            Kind::Command => (&mut self.commands, COMMANDS),
+            Kind::Cpu => (&mut self.cpu, CPU),
+            Kind::File => (&mut self.files, FILES),
+        };
+        if self.total >= TOTAL || *used >= limit {
+            return false;
+        }
+        self.total += 1;
+        *used += 1;
+        true
+    }
+}
+
 #[derive(Default)]
 struct Governor {
     counts: Mutex<Counts>,
     changed: Condvar,
+}
+
+impl Governor {
+    fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn notify(&self, counts: std::sync::MutexGuard<'_, Counts>) {
+        let waiters: Vec<_> = counts
+            .waiters
+            .iter()
+            .map(|(_, waker)| waker.clone())
+            .collect();
+        drop(counts);
+        self.changed.notify_all();
+        for waker in waiters {
+            waker.wake();
+        }
+    }
 }
 
 static GOVERNOR: std::sync::OnceLock<Arc<Governor>> = std::sync::OnceLock::new();
@@ -57,11 +92,7 @@ impl Permit {
         impl Drop for Registration {
             fn drop(&mut self) {
                 if let Some(id) = self.id {
-                    let mut counts = self
-                        .governor
-                        .counts
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut counts = self.governor.counts();
                     counts.waiters.retain(|(key, _)| *key != id);
                 }
             }
@@ -74,25 +105,11 @@ impl Permit {
             id: None,
         };
         std::future::poll_fn(|context| {
-            let mut counts = governor
-                .counts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut counts = governor.counts();
             if stop.is_some_and(StopSignal::requested) {
                 return Poll::Ready(Err("the blocking task was stopped before it started"));
             }
-            let category = match kind {
-                Kind::Command => counts.commands < COMMANDS,
-                Kind::Cpu => counts.cpu < CPU,
-                Kind::File => counts.files < FILES,
-            };
-            if counts.total < TOTAL && category {
-                counts.total += 1;
-                match kind {
-                    Kind::Command => counts.commands += 1,
-                    Kind::Cpu => counts.cpu += 1,
-                    Kind::File => counts.files += 1,
-                }
+            if counts.try_acquire(kind) {
                 return Poll::Ready(Ok(Self {
                     governor: governor.clone(),
                     kind,
@@ -137,10 +154,7 @@ impl Permit {
         stop: Option<&StopSignal>,
         deadline: Option<Instant>,
     ) -> std::io::Result<Self> {
-        let mut counts = governor
-            .counts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut counts = governor.counts();
         loop {
             if stop.is_some_and(StopSignal::requested) {
                 return Err(std::io::Error::new(
@@ -156,18 +170,7 @@ impl Permit {
                 };
                 return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, message));
             }
-            let category = match kind {
-                Kind::Command => counts.commands < COMMANDS,
-                Kind::Cpu => counts.cpu < CPU,
-                Kind::File => counts.files < FILES,
-            };
-            if counts.total < TOTAL && category {
-                counts.total += 1;
-                match kind {
-                    Kind::Command => counts.commands += 1,
-                    Kind::Cpu => counts.cpu += 1,
-                    Kind::File => counts.files += 1,
-                }
+            if counts.try_acquire(kind) {
                 drop(counts);
                 return Ok(Self {
                     governor: governor.clone(),
@@ -192,47 +195,22 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut counts = self
-            .governor
-            .counts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut counts = self.governor.counts();
         counts.total -= 1;
         match self.kind {
             Kind::Command => counts.commands -= 1,
             Kind::Cpu => counts.cpu -= 1,
             Kind::File => counts.files -= 1,
         }
-        let waiters = counts
-            .waiters
-            .iter()
-            .map(|(_, waker)| waker.clone())
-            .collect::<Vec<_>>();
-        drop(counts);
-        self.governor.changed.notify_all();
-        for waker in waiters {
-            waker.wake();
-        }
+        self.governor.notify(counts);
     }
 }
 
 pub(crate) fn signal_stop(stopped: &AtomicBool) {
     let governor = GOVERNOR.get_or_init(|| Arc::new(Governor::default()));
-    let counts = governor
-        .counts
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let counts = governor.counts();
     stopped.store(true, Ordering::Release);
-    let waiters = counts
-        .waiters
-        .iter()
-        .map(|(_, waker)| waker.clone())
-        .collect::<Vec<_>>();
-    drop(counts);
-    governor.changed.notify_all();
-    for waker in waiters {
-        waker.wake();
-    }
+    governor.notify(counts);
 }
 
 // Cancellation and worker startup race to take the queued work and its permit.

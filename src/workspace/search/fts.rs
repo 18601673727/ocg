@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -287,71 +287,68 @@ struct ParsedQuery {
     subtokens: Vec<String>,
 }
 
-fn tokenize(text: &str, sink: &mut impl FnMut(&str, u32, u32)) {
-    tokenize_while(text, sink, &mut || true);
-}
-
 fn tokenize_while(
     text: &str,
-    sink: &mut impl FnMut(&str, u32, u32),
+    sink: &mut impl FnMut(&str, u32),
     keep_going: &mut impl FnMut() -> bool,
 ) {
-    let mut word_start = None;
+    let mut lowercase = String::new();
+    let mut emit = |start: usize, end: usize, normalize: bool| {
+        if start == end || end - start > MAX_TOKEN_BYTES {
+            return;
+        }
+        let token = &text[start..end];
+        if normalize {
+            lowercase.clear();
+            if token.is_ascii() {
+                lowercase.push_str(token);
+                lowercase.make_ascii_lowercase();
+            } else {
+                lowercase.extend(token.chars().flat_map(char::to_lowercase));
+            }
+            sink(&lowercase, start as u32);
+        } else {
+            sink(token, start as u32);
+        }
+    };
+
+    let mut start = 0;
+    let mut normalize = false;
     let mut checked = 0;
-    for (offset, character) in text.char_indices() {
+    let mut previous = '\0';
+    let mut chars = text.char_indices();
+    while let Some((offset, character)) = chars.next() {
         if offset >= checked {
             if !keep_going() {
                 return;
             }
             checked = offset + 4096;
         }
-        if character.is_alphanumeric() {
-            word_start.get_or_insert(offset);
-        } else if let Some(start) = word_start.take() {
-            split_word(&text[start..offset], start as u32, sink);
-        }
-    }
-    if let Some(start) = word_start {
-        split_word(&text[start..], start as u32, sink);
-    }
-}
-
-fn split_word(word: &str, base: u32, sink: &mut impl FnMut(&str, u32, u32)) {
-    let mut chars = word.char_indices().peekable();
-    let Some((_, mut previous)) = chars.next() else {
-        return;
-    };
-    let mut start = 0;
-    while let Some((offset, character)) = chars.next() {
-        let next = chars.peek().map(|(_, character)| *character);
-        let boundary = character.is_uppercase()
-            && (previous.is_lowercase()
-                || previous.is_numeric()
-                || (previous.is_uppercase() && next.is_some_and(char::is_lowercase)));
-        if boundary {
-            emit(&word[start..offset], base + start as u32, sink);
-            start = offset;
+        match character {
+            'a'..='z' | '0'..='9' => {}
+            c if c.is_alphanumeric() => {
+                // Look ahead only for an acronym followed by a word, as in HTTPServer.
+                if offset > start
+                    && c.is_uppercase()
+                    && (previous.is_lowercase()
+                        || previous.is_numeric()
+                        || (previous.is_uppercase()
+                            && chars.as_str().starts_with(char::is_lowercase)))
+                {
+                    emit(start, offset, normalize);
+                    start = offset;
+                }
+                normalize = true;
+            }
+            _ => {
+                emit(start, offset, normalize);
+                start = offset + character.len_utf8();
+                normalize = false;
+            }
         }
         previous = character;
     }
-    emit(&word[start..], base + start as u32, sink);
-}
-
-fn emit(subtoken: &str, start: u32, sink: &mut impl FnMut(&str, u32, u32)) {
-    if subtoken.is_empty() || subtoken.len() > MAX_TOKEN_BYTES {
-        return;
-    }
-    if subtoken.is_ascii() && !subtoken.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        sink(subtoken, start, start + subtoken.len() as u32);
-        return;
-    }
-    let mut buffer = String::with_capacity(subtoken.len());
-    for character in subtoken.chars() {
-        for lower in character.to_lowercase() {
-            buffer.push(lower);
-        }
-    }
-    sink(&buffer, start, start + subtoken.len() as u32);
+    emit(start, text.len(), normalize);
 }
 
 fn parse(query: &str) -> Result<ParsedQuery, QueryRefusal> {
@@ -427,9 +424,11 @@ fn add_clause(
     clauses: &mut Vec<Clause>,
 ) -> Result<(), QueryRefusal> {
     let mut subtokens = Vec::new();
-    tokenize(&query[start..end], &mut |lower, _, _| {
-        subtokens.push(lower.to_owned());
-    });
+    tokenize_while(
+        &query[start..end],
+        &mut |lower, _| subtokens.push(lower.to_owned()),
+        &mut || true,
+    );
     if subtokens.is_empty() || subtokens.len() > MAX_CLAUSE_TOKENS {
         return Err(QueryRefusal::Invalid);
     }
@@ -746,12 +745,12 @@ impl Build<'_> {
             return Err(Stopped);
         }
 
-        let mut positions: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut positions: HashMap<String, Vec<u32>> = HashMap::new();
         let mut byte_starts = Vec::new();
         let mut interrupted = false;
         tokenize_while(
             &text,
-            &mut |lower, start, _| {
+            &mut |lower, start| {
                 if interrupted {
                     return;
                 }
@@ -912,34 +911,8 @@ impl QueryLimit {
     }
 }
 
-struct Hit {
-    path: String,
-    line: u32,
-    excerpt: String,
-    excerpt_truncated: bool,
-    excerpt_offset: usize,
-    terms: Vec<String>,
-    offset: u32,
-    score: f64,
-}
-
-impl Hit {
-    fn to_json(&self) -> Value {
-        json!({
-            "path": self.path,
-            "line": self.line,
-            "excerpt": self.excerpt,
-            "excerpt_truncated": self.excerpt_truncated,
-            "excerpt_offset": self.excerpt_offset,
-            "terms": self.terms,
-            "offset": self.offset,
-            "score": (self.score * 10_000.0).round() / 10_000.0,
-        })
-    }
-}
-
 struct Answer {
-    hits: Vec<Hit>,
+    hits: Vec<Value>,
     files_matched: usize,
     limit: Option<QueryLimit>,
 }
@@ -1070,19 +1043,17 @@ fn search_index(
         suppressed_lines |= lines.len() > limits.matches_per_file;
         for (_matches, line, offset, matched) in lines.into_iter().take(limits.matches_per_file) {
             let (excerpt, excerpt_truncated, excerpt_offset) = excerpt_of(document, line, offset);
-            let hit = Hit {
-                path: document.path.clone(),
-                line: line + 1,
-                excerpt,
-                excerpt_truncated,
-                excerpt_offset,
-                terms: matched,
-                offset,
-                score: *score,
-            };
-            let cost = crate::db::serialized_len(&hit.to_json())
-                .map_err(|_| SearchRefusal::ResultBytes)?
-                + 1;
+            let hit = json!({
+                "path": document.path,
+                "line": line + 1,
+                "excerpt": excerpt,
+                "excerpt_truncated": excerpt_truncated,
+                "excerpt_offset": excerpt_offset,
+                "terms": matched,
+                "offset": offset,
+                "score": (score * 10_000.0).round() / 10_000.0,
+            });
+            let cost = crate::db::serialized_len(&hit).map_err(|_| SearchRefusal::ResultBytes)? + 1;
             if answer.hits.len() == limits.results {
                 answer.limit = Some(QueryLimit::Results);
                 break;
@@ -1443,13 +1414,15 @@ fn envelope(index: &Index, answer: Answer) -> Value {
     let age = SystemTime::now()
         .duration_since(index.built_at)
         .unwrap_or(Duration::ZERO);
-    json!({
-        "results": answer.hits.iter().map(Hit::to_json).collect::<Vec<_>>(),
+    let mut value = json!({
+        "results": null,
         "files_matched": answer.files_matched,
         "complete": answer.limit.is_none(),
         "limit": answer.limit.map(QueryLimit::name),
-        "index": index_block(index, age),
-    })
+    });
+    value["results"] = Value::Array(answer.hits);
+    value["index"] = index_block(index, age);
+    value
 }
 
 fn index_block(index: &Index, age: Duration) -> Value {
