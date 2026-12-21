@@ -240,6 +240,28 @@ export function createProfilesApi(
       return answer.input as Api.ActiveSystemSettings;
     },
 
+    async readProxySettings(signal?: AbortSignal) {
+      const answer = await send("GET", "/api/v1/settings/proxy", { signal });
+      return answer.input as Api.ProxySettings;
+    },
+
+    async testProxySettings(settings: Api.ProxySettingsInput, signal?: AbortSignal) {
+      const answer = await send("POST", "/api/v1/settings/proxy/test", {
+        body: settings,
+        sign: true,
+        signal,
+      });
+      return answer.input as Api.ProxyTestResult;
+    },
+
+    async saveProxySettings(settings: Api.ProxySettingsInput) {
+      const answer = await send("POST", "/api/v1/settings/proxy", {
+        body: settings,
+        sign: true,
+      });
+      return answer.input as Api.ProxySettings;
+    },
+
     async readGlobalCompactionSettings(signal?: AbortSignal) {
       const answer = await send("GET", "/api/v1/settings/compaction", {
         signal,

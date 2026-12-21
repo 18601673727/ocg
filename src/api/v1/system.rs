@@ -1,8 +1,111 @@
 use super::contracts::envelope;
-use super::{DatabaseHandle, DatabaseStatus, Value};
+use super::{DatabaseHandle, DatabaseStatus, INTERNAL, Refusal, Reply, StatusCode, Value};
+use crate::db::entities::CredentialSecret;
 use crate::host::data_directory::DataDirectory;
 use crate::host::metrics::{database_disk_usage, process_memory};
-use crate::host::policy::SystemPolicy;
+use crate::host::policy::{ProxySettings, SystemPolicy};
+use crate::network::http::{self, ProxySettingsError};
+
+#[derive(serde::Deserialize, ts_rs::TS)]
+pub(crate) struct ProxySettingsInput {
+    #[serde(flatten)]
+    settings: ProxySettings,
+    #[ts(optional)]
+    password: Option<String>,
+}
+
+pub(super) fn proxy_settings() -> Result<Reply, Refusal> {
+    let settings = http::proxy_settings().ok_or(INTERNAL)?;
+    Ok(Reply::ok(envelope(serde_json::json!(settings))))
+}
+
+fn parse_proxy_settings(
+    mut body: Vec<u8>,
+) -> Result<(ProxySettings, Option<CredentialSecret>), Refusal> {
+    let input = serde_json::from_slice::<ProxySettingsInput>(&body);
+    crate::support::secrets::wipe_vec(&mut body);
+    let ProxySettingsInput { settings, password } = input.map_err(|_| INVALID_PROXY)?;
+    let password = password
+        .map(CredentialSecret::new)
+        .transpose()
+        .map_err(|_| INVALID_CREDENTIALS)?;
+    Ok((settings, password))
+}
+
+const INVALID_PROXY: Refusal = Refusal::new(
+    StatusCode::UNPROCESSABLE_ENTITY,
+    "invalid_proxy",
+    "select system, custom with an HTTP or SOCKS5 URL, or none",
+);
+const INVALID_CREDENTIALS: Refusal = Refusal::new(
+    StatusCode::UNPROCESSABLE_ENTITY,
+    "invalid_proxy_credentials",
+    "check the username and password for this proxy",
+);
+
+fn proxy_refusal(error: ProxySettingsError) -> Refusal {
+    match error {
+        ProxySettingsError::Invalid(message) => INVALID_PROXY.with_reason(message),
+        ProxySettingsError::Credentials => INVALID_CREDENTIALS,
+        ProxySettingsError::Storage(error) => {
+            log::error!("failed to save proxy settings: {error}");
+            INTERNAL
+        }
+        ProxySettingsError::Authentication => Refusal::new(
+            StatusCode::BAD_GATEWAY,
+            "proxy_auth_failed",
+            "proxy authentication failed",
+        ),
+        ProxySettingsError::Timeout => Refusal::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "proxy_test_timeout",
+            "connection test timed out",
+        ),
+        ProxySettingsError::Connection => Refusal::new(
+            StatusCode::BAD_GATEWAY,
+            "proxy_test_failed",
+            "could not reach github.com over HTTPS",
+        ),
+    }
+}
+
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(crate) struct ProxyTestResult {
+    via_proxy: bool,
+    elapsed_ms: u64,
+}
+
+pub(super) async fn test_proxy_settings(body: Vec<u8>) -> Result<Reply, Refusal> {
+    let (settings, password) = parse_proxy_settings(body)?;
+    let start = std::time::Instant::now();
+    let via_proxy = http::test_proxy_settings(settings, password)
+        .await
+        .map_err(proxy_refusal)?;
+    Ok(Reply::ok(envelope(serde_json::json!(ProxyTestResult {
+        via_proxy,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    }))))
+}
+
+pub(super) async fn save_proxy_settings(
+    database: &DatabaseHandle,
+    body: Vec<u8>,
+) -> Result<Reply, Refusal> {
+    let (settings, password) = parse_proxy_settings(body)?;
+    let key = if settings.username().is_some() {
+        Some(database.ensure_credential_key().await?)
+    } else {
+        None
+    };
+    let directory = database.data_directory();
+    ntex::rt::spawn_blocking(move || {
+        http::save_proxy_settings(directory.root(), settings, password, key.as_deref())
+    })
+    .await
+    .map_err(|_| INTERNAL)?
+    .map_err(proxy_refusal)?;
+    proxy_settings()
+}
 
 #[derive(serde::Serialize, ts_rs::TS)]
 #[ts(rename = "ActiveSystemSettings")]

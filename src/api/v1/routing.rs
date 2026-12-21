@@ -80,6 +80,9 @@ pub(super) enum Route {
         limit: usize,
     },
     ActiveSystemSettings,
+    ProxySettings,
+    SaveProxySettings,
+    TestProxySettings,
     GlobalCompactionSettings,
     SaveGlobalCompactionSettings,
     GlobalOutboundHeaders,
@@ -215,6 +218,9 @@ pub(super) fn authorize(caller: &Caller, route: Route) -> Result<Route, Refusal>
             | Route::ProviderDelete(_)
             | Route::ProviderCredentialRotate(_)
             | Route::ActiveSystemSettings
+            | Route::ProxySettings
+            | Route::SaveProxySettings
+            | Route::TestProxySettings
             | Route::GlobalCompactionSettings
             | Route::SaveGlobalCompactionSettings
             | Route::GlobalOutboundHeaders
@@ -433,6 +439,14 @@ pub(super) fn route(
             .delete(&|| Ok(Route::SessionRevoke)),
         ),
         ["settings", "system"] => get(&|| no_query(query).map(|()| Route::ActiveSystemSettings)),
+        ["settings", "proxy"] => resolve(
+            endpoint
+                .get(&|| no_query(query).map(|()| Route::ProxySettings))
+                .post(MAX_SUBMISSION_BYTES, &|| Ok(Route::SaveProxySettings)),
+        ),
+        ["settings", "proxy", "test"] => {
+            post(MAX_SUBMISSION_BYTES, &|| Ok(Route::TestProxySettings))
+        }
         ["settings", "compaction"] => resolve(
             endpoint
                 .get(&|| no_query(query).map(|()| Route::GlobalCompactionSettings))
@@ -946,6 +960,12 @@ pub(super) async fn respond(
         Route::ActiveSystemSettings => Ok(Reply::ok(envelope(serde_json::json!(
             shared.active_system_settings
         )))),
+        Route::ProxySettings => super::system::proxy_settings(),
+        Route::SaveProxySettings => {
+            let body = payload.read().await?;
+            super::system::save_proxy_settings(database, body).await
+        }
+        Route::TestProxySettings => super::system::test_proxy_settings(payload.read().await?).await,
         Route::GlobalCompactionSettings => {
             profiles::global_compaction_settings(database, None).await
         }

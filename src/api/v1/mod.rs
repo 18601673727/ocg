@@ -84,7 +84,9 @@ pub(crate) use submissions::{
     AdmissionResponseView, AppendView, ApprovalDecisionView, CardsView, CompactionView, StopView,
 };
 use system::health;
-pub(crate) use system::{ActiveSystemSettingsView, HealthView};
+pub(crate) use system::{
+    ActiveSystemSettingsView, HealthView, ProxySettingsInput, ProxyTestResult,
+};
 pub(crate) use tools::ToolsView;
 pub(crate) use update::UpdateView;
 

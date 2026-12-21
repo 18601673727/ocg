@@ -13,6 +13,28 @@ use crate::host::logger::{LoggerConfig, LoggerConfigError};
 
 pub const SYSTEM_POLICY_FILE_NAME: &str = "ocg.conf";
 
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize, ts_rs::TS)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub(crate) enum ProxySettings {
+    System,
+    Custom {
+        url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        username: Option<String>,
+    },
+    None,
+}
+
+impl ProxySettings {
+    pub(crate) fn username(&self) -> Option<&str> {
+        match self {
+            Self::Custom { username, .. } => username.as_deref(),
+            Self::System | Self::None => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SystemPolicy {

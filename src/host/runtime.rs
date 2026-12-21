@@ -133,7 +133,7 @@ where
     F: Future<Output = ()> + 'static,
 {
     let mut report = HostReport::default();
-    if let Err(error) = crate::network::http::initialize() {
+    if let Err(error) = crate::network::http::initialize(data_directory.root()) {
         report.fail(Phase::Startup, error);
         return report;
     }

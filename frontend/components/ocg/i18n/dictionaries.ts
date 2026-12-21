@@ -961,7 +961,37 @@ export const en = {
   "settings.nav.decisions": "Decision",
   "settings.nav.projects": "Projects",
   "settings.nav.execution": "Execution pools",
+  "settings.nav.proxy": "Proxy",
   "settings.nav.system": "System",
+  "settings.proxy.description":
+    "Choose how OCG connects to model providers, websites, and update servers. Changes apply to new requests after saving.",
+  "settings.proxy.system": "System proxy (default)",
+  "settings.proxy.systemHint":
+    "Use OCG’s proxy environment variables, falling back to the macOS HTTPS proxy if available.",
+  "settings.proxy.custom": "Custom proxy",
+  "settings.proxy.customHint":
+    "Use HTTP CONNECT or SOCKS5 with optional username and password authentication.",
+  "settings.proxy.none": "No proxy",
+  "settings.proxy.noneHint": "Connect directly and ignore system proxy settings.",
+  "settings.proxy.protocol": "Protocol",
+  "settings.proxy.url": "Proxy address",
+  "settings.proxy.auth": "Use a username and password",
+  "settings.proxy.username": "Username",
+  "settings.proxy.password": "Password",
+  "settings.proxy.keepPassword": "Leave blank to keep saved password",
+  "settings.proxy.test": "Test connection",
+  "settings.proxy.testing": "Testing…",
+  "settings.proxy.testHint": "Tests github.com without saving changes.",
+  "settings.proxy.testProxied": "Connected to github.com via proxy · {ms} ms",
+  "settings.proxy.testDirect": "Connected directly to github.com · {ms} ms",
+  "settings.proxy.testFailed": "Could not reach github.com. Check your network and proxy settings.",
+  "settings.proxy.testTimeout":
+    "Connection to github.com timed out. Check your network and proxy settings.",
+  "settings.proxy.authFailed": "Proxy authentication failed. Check your username and password.",
+  "settings.proxy.invalid":
+    "Enter a valid proxy address such as 127.0.0.1:7890. Enter credentials separately.",
+  "settings.proxy.invalidCredentials":
+    "Check your credentials. HTTP usernames cannot contain a colon. SOCKS5 usernames and passwords are limited to 255 bytes each.",
   "settings.section.appearance": "Appearance",
   "settings.theme.light": "Light",
   "settings.theme.dark": "Dark",

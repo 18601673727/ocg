@@ -17,6 +17,7 @@ const RELEASES: &str = "https://github.com/18601673727/ocg/releases";
 #[derive(Clone)]
 pub(crate) struct Install {
     pub(crate) prefix: PathBuf,
+    pub(crate) data_directory: Option<PathBuf>,
     pub(crate) port: String,
     pub(crate) token: String,
 }
@@ -77,6 +78,8 @@ pub(crate) fn install() -> Result<Install> {
         }
         Some(Install {
             prefix,
+            data_directory: setting(&text, crate::host::data_directory::DATA_DIRECTORY_VARIABLE)
+                .map(PathBuf::from),
             port: setting(&text, PORT_VARIABLE)?.to_owned(),
             token: setting(&text, TOKEN_VARIABLE)?.to_owned(),
         })

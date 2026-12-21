@@ -173,7 +173,7 @@ async fn stage_release(install: &Install, version: &str, installer: &[u8]) -> Re
                 .arg(&version)
                 .arg("--prefix")
                 .arg(&prefix);
-            run_collecting(command)
+            run_installer_command(command)
         })();
         let _ = fs::remove_dir_all(&scripts);
         let (status, message) = result.map_err(|error| error.to_string())?;
@@ -266,6 +266,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     let install = install()?;
+    if let Some(directory) = &install.data_directory {
+        http::initialize(directory)?;
+    }
     let start = Instant::now();
     let _lock = loop {
         match update::lock(&install.prefix) {
@@ -422,10 +425,12 @@ fn run_installer(
     if !service.is_file() {
         command.arg("--no-service");
     }
-    run_collecting(command)
+    run_installer_command(command)
 }
 
-fn run_collecting(mut command: Command) -> Result<(ExitStatus, Option<String>)> {
+fn run_installer_command(mut command: Command) -> Result<(ExitStatus, Option<String>)> {
+    // The installer uses curl to download the release archive.
+    http::configure_installer_proxy(&mut command);
     command.stderr(Stdio::piped());
     let mut child = command.spawn()?;
     let stderr = child.stderr.take().ok_or("installer stderr unavailable")?;

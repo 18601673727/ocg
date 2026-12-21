@@ -49,6 +49,7 @@ import { PoolsSection } from "./pools-section";
 import { ProjectsSection } from "./projects-section";
 import { type LlmProtocol, ProtocolSelect } from "./protocol-select";
 import { ProviderModelImport } from "./provider-model-import";
+import { ProxySection } from "./proxy-section";
 import { SettingsNavigation } from "./settings-navigation";
 import { ApiKeyInput, describeError, Section } from "./settings-parts";
 import type { SettingsSection } from "./settings-sections";
@@ -1690,6 +1691,7 @@ export function SettingsSurface(props: {
               </SettingRow>
             </Section>
           )}
+          {props.section === "proxy" && props.client && <ProxySection client={props.client} />}
           {props.section === "system" && props.client && (
             <>
               <UpdatesSection client={props.client} />

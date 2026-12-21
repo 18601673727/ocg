@@ -73,6 +73,9 @@ pub fn typescript() -> String {
     declarations.visit::<crate::api::v1::HealthView>();
     declarations.visit::<crate::api::v1::UpdateView>();
     declarations.visit::<crate::api::v1::ActiveSystemSettingsView>();
+    declarations.visit::<crate::host::policy::ProxySettings>();
+    declarations.visit::<crate::api::v1::ProxySettingsInput>();
+    declarations.visit::<crate::api::v1::ProxyTestResult>();
     declarations.visit::<crate::api::v1::AttachmentView>();
     declarations.visit::<crate::api::v1::ProjectsView>();
     declarations.visit::<crate::api::v1::ProjectAnswerView>();

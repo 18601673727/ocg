@@ -6,6 +6,7 @@ export const SETTINGS_SECTIONS = [
   { id: "execution", label: "settings.nav.execution", group: "workspace" },
   { id: "appearance", label: "settings.section.appearance", group: "preferences" },
   { id: "session", label: "settings.session.title", group: "preferences" },
+  { id: "proxy", label: "settings.nav.proxy", group: "preferences" },
   { id: "system", label: "settings.nav.system", group: "preferences" },
 ] as const;
 

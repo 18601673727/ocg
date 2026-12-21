@@ -5,6 +5,7 @@ import {
   Folder,
   Layers,
   type LucideIcon,
+  Network,
   Palette,
   UserRound,
   Waypoints,
@@ -28,6 +29,7 @@ const icons: Record<SettingsSection, LucideIcon> = {
   execution: Layers,
   appearance: Palette,
   session: UserRound,
+  proxy: Network,
   system: Activity,
 };
 

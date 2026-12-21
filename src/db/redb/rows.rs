@@ -937,25 +937,7 @@ impl CredentialKey {
         reference: &str,
         secret: &CredentialSecret,
     ) -> DecodeResult<Vec<u8>> {
-        use aws_lc_rs::rand::SecureRandom;
-        let mut nonce = [0u8; 12];
-        aws_lc_rs::rand::SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| StorageError::corrupted("system random source unavailable"))?;
-        let aad = credential_aad(reference);
-        let mut ciphertext = secret.as_str().as_bytes().to_vec();
-        if self
-            .key
-            .seal_in_place_append_tag(
-                aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
-                aws_lc_rs::aead::Aad::from(&aad),
-                &mut ciphertext,
-            )
-            .is_err()
-        {
-            crate::support::secrets::wipe_vec(&mut ciphertext);
-            return Err(StorageError::corrupted("credential encryption failed"));
-        }
+        let (nonce, ciphertext) = self.seal_secret(&credential_aad(reference), secret)?;
         let mut encoded = Vec::with_capacity(2 + 8 + 12 + ciphertext.len());
         encoded.push(codec::TAG_CREDENTIAL);
         encoded.push(record_version_byte());
@@ -963,6 +945,32 @@ impl CredentialKey {
         encoded.extend_from_slice(&nonce);
         encoded.extend_from_slice(&ciphertext);
         Ok(encoded)
+    }
+
+    pub(crate) fn seal_secret(
+        &self,
+        aad: &[u8],
+        secret: &CredentialSecret,
+    ) -> DecodeResult<([u8; 12], Vec<u8>)> {
+        use aws_lc_rs::rand::SecureRandom;
+        let mut nonce = [0u8; 12];
+        aws_lc_rs::rand::SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| StorageError::corrupted("system random source unavailable"))?;
+        let mut ciphertext = secret.as_str().as_bytes().to_vec();
+        if self
+            .key
+            .seal_in_place_append_tag(
+                aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+                aws_lc_rs::aead::Aad::from(aad),
+                &mut ciphertext,
+            )
+            .is_err()
+        {
+            crate::support::secrets::wipe_vec(&mut ciphertext);
+            return Err(StorageError::corrupted("credential encryption failed"));
+        }
+        Ok((nonce, ciphertext))
     }
 
     pub(super) fn holds(&self, reference: &str, bytes: &[u8]) -> DecodeResult<bool> {
@@ -978,11 +986,19 @@ impl CredentialKey {
         if row.key_id != self.key_id {
             return Ok(None);
         }
-        let aad = credential_aad(reference);
-        let mut buffer = row.ciphertext.to_vec();
+        self.open_secret(&credential_aad(reference), row.nonce, row.ciphertext)
+    }
+
+    pub(crate) fn open_secret(
+        &self,
+        aad: &[u8],
+        nonce: [u8; 12],
+        ciphertext: &[u8],
+    ) -> DecodeResult<Option<CredentialSecret>> {
+        let mut buffer = ciphertext.to_vec();
         let Ok(plaintext) = self.key.open_in_place(
-            aws_lc_rs::aead::Nonce::assume_unique_for_key(row.nonce),
-            aws_lc_rs::aead::Aad::from(&aad),
+            aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+            aws_lc_rs::aead::Aad::from(aad),
             &mut buffer,
         ) else {
             crate::support::secrets::wipe_vec(&mut buffer);

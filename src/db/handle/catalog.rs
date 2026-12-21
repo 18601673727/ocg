@@ -647,7 +647,9 @@ impl DatabaseHandle {
         Ok(AttachmentContent { record, bytes })
     }
 
-    async fn ensure_credential_key(&self) -> Result<Arc<redb::CredentialKey>, DatabaseError> {
+    pub(crate) async fn ensure_credential_key(
+        &self,
+    ) -> Result<Arc<redb::CredentialKey>, DatabaseError> {
         if let Some(key) = self.shared.credential_key() {
             return Ok(key);
         }

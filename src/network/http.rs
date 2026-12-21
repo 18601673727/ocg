@@ -3,9 +3,10 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -16,6 +17,10 @@ use ntex::io::{Io, IoBoxed};
 use ntex::service::apply_fn;
 use ntex::time::{Millis, Seconds};
 use ntex::url::Url as Uri;
+
+use crate::db::CredentialKey;
+use crate::db::entities::CredentialSecret;
+use crate::host::policy::ProxySettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoopbackProxy(std::net::SocketAddr);
@@ -36,7 +41,13 @@ pub(crate) struct HttpError {
     pub(crate) message: String,
 }
 
-static PROXY: OnceLock<Result<Option<Proxy>, String>> = OnceLock::new();
+static PROXY: RwLock<Option<Arc<ActiveProxy>>> = RwLock::new(None);
+
+struct ActiveProxy {
+    settings: ProxySettings,
+    password: Option<Arc<CredentialSecret>>,
+    proxy: Option<Arc<Proxy>>,
+}
 
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -70,7 +81,7 @@ struct ApprovedDestination {
 #[derive(Default)]
 struct ProviderClients {
     http: Option<Client>,
-    https: Option<Client>,
+    https: Option<(Arc<ActiveProxy>, Client)>,
     approved: VecDeque<(ApprovedDestination, Client)>,
 }
 
@@ -107,24 +118,26 @@ fn worker_clients() -> Rc<RefCell<ProviderClients>> {
 }
 
 pub(crate) async fn standard_client(uri: &Uri) -> Result<Client, HttpError> {
-    let plain = uri.scheme_str() == Some("http");
     let clients = worker_clients();
+    // Plain HTTP provider endpoints are restricted to loopback.
+    if uri.scheme_str() == Some("http") {
+        let mut clients = clients.borrow_mut();
+        if let Some(client) = &clients.http {
+            return Ok(client.clone());
+        }
+        let client = provider_client(Client::builder(), "provider")?;
+        clients.http = Some(client.clone());
+        return Ok(client);
+    }
+    let active = active_proxy().await?;
     let mut clients = clients.borrow_mut();
-    let cache = if plain {
-        &mut clients.http
-    } else {
-        &mut clients.https
-    };
-    if let Some(client) = cache {
+    if let Some((cached, client)) = &clients.https
+        && Arc::ptr_eq(cached, &active)
+    {
         return Ok(client.clone());
     }
-    let builder = if plain {
-        Client::builder()
-    } else {
-        connector()?
-    };
-    let client = provider_client(builder, "provider")?;
-    *cache = Some(client.clone());
+    let client = provider_client(connector(active.proxy.clone())?, "provider")?;
+    clients.https = Some((active, client.clone()));
     Ok(client)
 }
 
@@ -178,7 +191,8 @@ pub(crate) async fn release_client() -> Result<Client, HttpError> {
         })?
         .set_response_timeout(Millis(30_000))
         .set_response_payload_timeout(Millis(30_000));
-    Ok(connector()?.build(ntex::SharedCfg::new("release").add(config)))
+    let proxy = active_proxy().await?.proxy.clone();
+    Ok(connector(proxy)?.build(ntex::SharedCfg::new("release").add(config)))
 }
 
 pub(crate) async fn web_client(
@@ -192,7 +206,8 @@ pub(crate) async fn web_client(
         })?
         .set_response_timeout(Millis(timeout.as_millis().min(u128::from(u32::MAX)) as u32))
         .set_response_payload_timeout(Millis::ZERO);
-    Ok(web_connector(non_public)?.build(
+    let proxy = active_proxy().await?.proxy.clone();
+    Ok(web_connector(proxy, non_public)?.build(
         ntex::SharedCfg::new("web")
             .add(config)
             .add(ntex_h2::ServiceConfig::new().set_ping_timeout(Seconds::ZERO)),
@@ -201,8 +216,18 @@ pub(crate) async fn web_client(
 
 struct Proxy {
     uri: Uri,
-    authorization: Option<HeaderValue>,
+    protocol: ProxyProtocol,
     exclusions: Vec<Exclusion>,
+}
+
+enum ProxyProtocol {
+    Http(Option<HeaderValue>),
+    Socks5(Option<SocksLogin>),
+}
+
+struct SocksLogin {
+    username: String,
+    password: Arc<CredentialSecret>,
 }
 
 struct Exclusion {
@@ -213,18 +238,15 @@ struct Exclusion {
 impl Proxy {
     fn parse(url: &str, exclusions: &str) -> Result<Self, String> {
         let invalid =
-            || "provider proxy must be an http:// URL with a host and valid port".to_owned();
+            || "use an http:// or socks5:// proxy URL with a host and valid port".to_owned();
         let (scheme, rest) = url.split_once("://").ok_or_else(invalid)?;
-        if scheme != "http" {
-            return Err("provider proxy refused: only http:// proxies are supported (including HTTPS via CONNECT)".to_owned());
-        }
         let rest = rest.strip_suffix('/').unwrap_or(rest);
         let (credentials, authority) = rest
             .rsplit_once('@')
             .map_or((None, rest), |(credentials, host)| {
                 (Some(credentials), host)
             });
-        let uri: Uri = format!("http://{authority}")
+        let mut uri: Uri = format!("http://{authority}")
             .parse()
             .map_err(|_| invalid())?;
         if uri.host().is_none_or(str::is_empty)
@@ -235,26 +257,82 @@ impl Proxy {
         {
             return Err(invalid());
         }
-        let authorization = credentials
-            .map(|credentials| {
-                let decoded = decode_credentials(credentials).ok_or_else(invalid)?;
-                let decoded = if decoded.contains(':') {
-                    decoded
-                } else {
-                    format!("{decoded}:")
-                };
-                let mut header =
-                    HeaderValue::try_from(format!("Basic {}", STANDARD.encode(decoded)))
+        let protocol = match scheme {
+            "http" => ProxyProtocol::Http(None),
+            "socks5" | "socks5h" => {
+                if uri.port().is_none() {
+                    uri = format!("http://{authority}:1080")
+                        .parse()
                         .map_err(|_| invalid())?;
-                header.set_sensitive(true);
-                Ok::<_, String>(header)
-            })
-            .transpose()?;
-        Ok(Self {
+                }
+                ProxyProtocol::Socks5(None)
+            }
+            _ => return Err(invalid()),
+        };
+        let mut proxy = Self {
             uri,
-            authorization,
+            protocol,
             exclusions: exclusions.split(',').filter_map(parse_exclusion).collect(),
-        })
+        };
+        if let Some(credentials) = credentials {
+            let (username, password) = credentials.split_once(':').unwrap_or((credentials, ""));
+            let username = decode_credentials(username).ok_or_else(invalid)?;
+            let password = decode_credentials(password).ok_or_else(invalid)?;
+            if matches!(proxy.protocol, ProxyProtocol::Http(_)) {
+                proxy.protocol =
+                    ProxyProtocol::Http(Some(basic_authorization(&username, &password)?));
+            } else {
+                let password = CredentialSecret::new(password).map_err(|_| invalid())?;
+                proxy.authenticate(&username, Arc::new(password))?;
+            }
+        }
+        Ok(proxy)
+    }
+
+    fn authenticate(
+        &mut self,
+        username: &str,
+        password: Arc<CredentialSecret>,
+    ) -> Result<(), String> {
+        if username.is_empty()
+            || username.chars().any(char::is_control)
+            || password.as_str().chars().any(char::is_control)
+        {
+            return Err("invalid proxy credentials".to_owned());
+        }
+        match &mut self.protocol {
+            ProxyProtocol::Http(authorization) => {
+                if username.contains(':') {
+                    return Err("HTTP proxy usernames cannot contain a colon".to_owned());
+                }
+                *authorization = Some(basic_authorization(username, password.as_str())?);
+            }
+            ProxyProtocol::Socks5(login) => {
+                if username.len() > 255 || password.as_str().len() > 255 {
+                    return Err("SOCKS5 credentials must be at most 255 bytes each".to_owned());
+                }
+                *login = Some(SocksLogin {
+                    username: username.to_owned(),
+                    password,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn connect(&self, io: &Io, host: &str, port: u16) -> io::Result<()> {
+        match &self.protocol {
+            ProxyProtocol::Http(authorization) => {
+                connect_tunnel_with_timeout(io, host, port, authorization.as_ref(), TUNNEL_TIMEOUT)
+                    .await
+            }
+            ProxyProtocol::Socks5(login) => ntex::time::timeout(
+                TUNNEL_TIMEOUT,
+                socks5_connect(io, host, port, login.as_ref()),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 CONNECT timed out"))?,
+        }
     }
 
     fn bypasses(&self, host: &str, port: u16) -> bool {
@@ -268,6 +346,16 @@ impl Proxy {
                         .is_some_and(|prefix| prefix.ends_with('.')))
         })
     }
+}
+
+fn basic_authorization(username: &str, password: &str) -> Result<HeaderValue, String> {
+    let mut credentials = format!("{username}:{password}");
+    let encoded = STANDARD.encode(&credentials);
+    crate::support::secrets::wipe_string(&mut credentials);
+    let mut header = HeaderValue::try_from(format!("Basic {encoded}"))
+        .map_err(|_| "invalid HTTP proxy credentials".to_owned())?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 fn parse_exclusion(value: &str) -> Option<Exclusion> {
@@ -307,18 +395,26 @@ pub(crate) fn bare_host(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn tunnel_tls() -> Arc<rustls::ClientConfig> {
-    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+fn tunnel_tls() -> Result<Arc<rustls::ClientConfig>, HttpError> {
+    static TLS: OnceLock<Result<Arc<rustls::ClientConfig>, rustls::Error>> = OnceLock::new();
     TLS.get_or_init(|| {
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut tls = rustls::ClientConfig::builder()
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Arc::new(tls)
+        Ok(Arc::new(tls))
     })
-    .clone()
+    .as_ref()
+    .cloned()
+    .map_err(|error| HttpError {
+        message: format!("failed to configure TLS: {error}"),
+    })
 }
 
 fn decode_credentials(value: &str) -> Option<String> {
@@ -336,8 +432,84 @@ fn decode_credentials(value: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-fn load() -> Result<Option<Proxy>, String> {
-    load_from(|name| std::env::var_os(name), system_proxy)
+impl ActiveProxy {
+    fn from_draft(
+        settings: ProxySettings,
+        password: Option<CredentialSecret>,
+    ) -> Result<Self, ProxySettingsError> {
+        let password = match password {
+            Some(password) => Some(Arc::new(password)),
+            None if settings.username().is_some() => current_proxy()
+                .filter(|current| current.settings == settings)
+                .and_then(|current| current.password.clone()),
+            None => None,
+        };
+        Self::resolve(settings, password)
+    }
+
+    fn resolve(
+        settings: ProxySettings,
+        password: Option<Arc<CredentialSecret>>,
+    ) -> Result<Self, ProxySettingsError> {
+        if settings.username().is_some() != password.is_some() {
+            return Err(ProxySettingsError::Credentials);
+        }
+        let proxy = match &settings {
+            ProxySettings::System => load_from(|name| std::env::var_os(name), system_proxy)
+                .map_err(ProxySettingsError::Invalid)?,
+            ProxySettings::Custom { url, username } => {
+                if url.len() > 512 || url.contains('@') {
+                    return Err(ProxySettingsError::Invalid(
+                        "enter the proxy address and credentials separately".to_owned(),
+                    ));
+                }
+                let mut proxy = Proxy::parse(url, "").map_err(ProxySettingsError::Invalid)?;
+                if let (Some(username), Some(password)) = (username, &password) {
+                    proxy
+                        .authenticate(username, password.clone())
+                        .map_err(|_| ProxySettingsError::Credentials)?;
+                }
+                Some(proxy)
+            }
+            ProxySettings::None => None,
+        };
+        Ok(Self {
+            settings,
+            password,
+            proxy: proxy.map(Arc::new),
+        })
+    }
+
+    fn activate(self) {
+        *PROXY.write().unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(self));
+    }
+}
+
+fn current_proxy() -> Option<Arc<ActiveProxy>> {
+    PROXY
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+async fn active_proxy() -> Result<Arc<ActiveProxy>, HttpError> {
+    if let Some(active) = current_proxy() {
+        return Ok(active);
+    }
+    // Standalone clients can run without host startup.
+    let active = ntex::rt::spawn_blocking(|| ActiveProxy::resolve(ProxySettings::System, None))
+        .await
+        .map_err(|_| HttpError {
+            message: "could not read system proxy settings".to_owned(),
+        })?
+        .map_err(|error| HttpError {
+            message: error.to_string(),
+        })?;
+    Ok(PROXY
+        .write()
+        .unwrap_or_else(|error| error.into_inner())
+        .get_or_insert_with(|| Arc::new(active))
+        .clone())
 }
 
 fn load_from(
@@ -396,18 +568,142 @@ fn system_proxy() -> Result<Option<String>, String> {
     Ok(None)
 }
 
-pub(crate) fn initialize() -> Result<(), String> {
-    match PROXY.get_or_init(load) {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            eprintln!("{error}");
-            Err(error.clone())
+pub(crate) fn initialize(directory: &Path) -> Result<(), String> {
+    let (settings, password) = ProxySettings::load(directory)
+        .map_err(|error| format!("failed to load proxy settings: {error}"))?;
+    ActiveProxy::resolve(settings, password.map(Arc::new))
+        .map_err(|e| e.to_string())?
+        .activate();
+    Ok(())
+}
+
+pub(crate) fn proxy_settings() -> Option<ProxySettings> {
+    current_proxy().map(|active| active.settings.clone())
+}
+
+#[cfg(unix)]
+pub(crate) fn configure_installer_proxy(command: &mut std::process::Command) {
+    use crate::support::secrets::{percent_encode, wipe_string};
+
+    let Some(active) = current_proxy() else {
+        return;
+    };
+    match &active.settings {
+        ProxySettings::System => {}
+        ProxySettings::None => {
+            command.env("no_proxy", "*");
+        }
+        ProxySettings::Custom { username, .. } => {
+            let Some(proxy) = &active.proxy else { return };
+            let scheme = match proxy.protocol {
+                ProxyProtocol::Http(_) => "http",
+                ProxyProtocol::Socks5(_) => "socks5h",
+            };
+            let mut url = format!("{scheme}://");
+            if let (Some(user), Some(password)) = (username, &active.password) {
+                url.push_str(&percent_encode(user, false));
+                url.push(':');
+                let mut encoded = percent_encode(password.as_str(), false);
+                url.push_str(&encoded);
+                wipe_string(&mut encoded);
+                url.push('@');
+            }
+            url.push_str(proxy.uri.host().unwrap_or_default());
+            url.push(':');
+            url.push_str(&proxy.uri.port_u16().unwrap_or(80).to_string());
+            command
+                .env("https_proxy", &url)
+                .env("http_proxy", &url)
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy");
+            wipe_string(&mut url);
         }
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProxySettingsError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("invalid or missing proxy credentials")]
+    Credentials,
+    #[error("{0}")]
+    Storage(io::Error),
+    #[error("proxy authentication failed")]
+    Authentication,
+    #[error("connection test timed out")]
+    Timeout,
+    #[error("connection test failed")]
+    Connection,
+}
+
+pub(crate) fn save_proxy_settings(
+    directory: &Path,
+    settings: ProxySettings,
+    password: Option<CredentialSecret>,
+    key: Option<&CredentialKey>,
+) -> Result<(), ProxySettingsError> {
+    static SAVE: Mutex<()> = Mutex::new(());
+    // Keep file replacement and activation in the same order across API workers.
+    let _guard = SAVE.lock().unwrap_or_else(|error| error.into_inner());
+    let active = ActiveProxy::from_draft(settings, password)?;
+    active
+        .settings
+        .save(directory, active.password.as_deref(), key)
+        .map_err(ProxySettingsError::Storage)?;
+    active.activate();
+    log_configuration();
+    Ok(())
+}
+
+pub(crate) async fn test_proxy_settings(
+    settings: ProxySettings,
+    password: Option<CredentialSecret>,
+) -> Result<bool, ProxySettingsError> {
+    use ProxySettingsError::{Authentication, Connection, Timeout};
+    use ntex::client::error::{ClientError, ConnectError as ClientConnectError};
+
+    const HOST: &str = "github.com";
+    ntex::time::timeout(Duration::from_secs(10), async move {
+        let draft = ntex::rt::spawn_blocking(move || ActiveProxy::from_draft(settings, password))
+            .await
+            .map_err(|_| Connection)??;
+        let via_proxy = draft
+            .proxy
+            .as_ref()
+            .is_some_and(|proxy| !proxy.bypasses(HOST, 443));
+        // A fresh pool makes the probe exercise the draft, including its own tunnel and TLS.
+        let builder = connector(draft.proxy).map_err(|_| Connection)?;
+        let client = provider_client(builder, "proxy-test").map_err(|_| Connection)?;
+        let response = client
+            .head(format!("https://{HOST}/"))
+            .send()
+            .await
+            .map_err(|error| match &*error {
+                ClientError::Connect(ClientConnectError::Disconnected(Some(error))) => {
+                    match error.kind() {
+                        io::ErrorKind::PermissionDenied if via_proxy => Authentication,
+                        io::ErrorKind::TimedOut => Timeout,
+                        _ => Connection,
+                    }
+                }
+                ClientError::Timeout => Timeout,
+                _ => Connection,
+            })?;
+        if response.status().is_success() || response.status().is_redirection() {
+            Ok(via_proxy)
+        } else {
+            Err(Connection)
+        }
+    })
+    .await
+    .map_err(|_| Timeout)?
+}
+
 pub(crate) fn log_configuration() {
-    if let Some(Ok(Some(proxy))) = PROXY.get() {
+    if let Some(active) = current_proxy()
+        && let Some(proxy) = &active.proxy
+    {
         log::info!(
             "provider HTTPS proxy: {}:{}",
             proxy.uri.host().unwrap_or_default(),
@@ -446,35 +742,24 @@ async fn open_proxy_io(
     })
     .await?;
     if tunnel {
-        connect_tunnel_with_timeout(
-            &io,
-            &host,
-            port,
-            proxy.authorization.as_ref(),
-            TUNNEL_TIMEOUT,
-        )
-        .await?;
+        proxy.connect(&io, &host, port).await?;
     }
     Ok((io, host))
 }
 
-fn connector() -> Result<ClientBuilder, HttpError> {
-    let proxy = PROXY
-        .get_or_init(load)
-        .as_ref()
-        .map_err(|message| HttpError {
-            message: message.clone(),
-        })?;
+fn connector(proxy: Option<Arc<Proxy>>) -> Result<ClientBuilder, HttpError> {
+    let tls = tunnel_tls()?;
     let Some(proxy) = proxy else {
-        return Ok(Client::builder()
-            .secure_connector(ntex::connect::rustls::TlsConnector::from(tunnel_tls())));
+        return Ok(
+            Client::builder().secure_connector(ntex::connect::rustls::TlsConnector::from(tls))
+        );
     };
-    let tls = tunnel_tls();
+    let http_proxy = proxy.clone();
     Ok(Client::builder()
         .connector(apply_fn(
             TcpConnector::<Uri>::new(),
             async move |request: Connect<Uri>, service| {
-                open_proxy_io(proxy, request, 80, |req| async {
+                open_proxy_io(&http_proxy, request, 80, |req| async {
                     service.call(req).await.map_err(|error| error.into_error())
                 })
                 .await
@@ -486,7 +771,7 @@ fn connector() -> Result<ClientBuilder, HttpError> {
             TcpConnector::<Uri>::new(),
             async move |request: Connect<Uri>, service| {
                 let result: Result<IoBoxed, ConnectError> = async {
-                    let (io, host) = open_proxy_io(proxy, request, 443, |req| async {
+                    let (io, host) = open_proxy_io(&proxy, request, 443, |req| async {
                         service.call(req).await.map_err(|error| error.into_error())
                     })
                     .await?;
@@ -503,7 +788,7 @@ fn approved_connector(
     port: u16,
     proxy: SocketAddr,
 ) -> Result<ClientBuilder, HttpError> {
-    let tls = tunnel_tls();
+    let tls = tunnel_tls()?;
     let approved = Arc::new((bare_host(host), port));
     let addr = proxy;
     let proxy: Uri = format!("http://{addr}").parse().map_err(|_| HttpError {
@@ -553,14 +838,7 @@ async fn open_web_io(
     let io = if let (true, Some(proxy)) = (tunnel, proxy) {
         check_proxied_web_target(&host, port, non_public).await?;
         let io = call(Connect::new(proxy.uri.clone())).await?;
-        connect_tunnel_with_timeout(
-            &io,
-            &host,
-            port,
-            proxy.authorization.as_ref(),
-            TUNNEL_TIMEOUT,
-        )
-        .await?;
+        proxy.connect(&io, &host, port).await?;
         io
     } else {
         let addrs = resolve_direct_web_target(&host, port, non_public).await?;
@@ -569,22 +847,24 @@ async fn open_web_io(
     Ok((io, host))
 }
 
-fn web_connector(non_public: Arc<AtomicBool>) -> Result<ClientBuilder, HttpError> {
-    let proxy = PROXY
-        .get_or_init(load)
-        .as_ref()
-        .map_err(|message| HttpError {
-            message: message.clone(),
-        })?;
-    let tls = tunnel_tls();
+fn web_connector(
+    proxy: Option<Arc<Proxy>>,
+    non_public: Arc<AtomicBool>,
+) -> Result<ClientBuilder, HttpError> {
+    let http_proxy = proxy.clone();
+    let tls = tunnel_tls()?;
     let http_non_public = non_public.clone();
     Ok(Client::builder()
         .connector(apply_fn(
             TcpConnector::<Uri>::new(),
             async move |request: Connect<Uri>, service| {
-                open_web_io(proxy.as_ref(), request, 80, &http_non_public, |req| async {
-                    service.call(req).await.map_err(|error| error.into_error())
-                })
+                open_web_io(
+                    http_proxy.as_deref(),
+                    request,
+                    80,
+                    &http_non_public,
+                    |req| async { service.call(req).await.map_err(|error| error.into_error()) },
+                )
                 .await
                 .map(|(io, _)| io)
                 .map_err(ntex::Error::from_err)
@@ -595,7 +875,7 @@ fn web_connector(non_public: Arc<AtomicBool>) -> Result<ClientBuilder, HttpError
             async move |request: Connect<Uri>, service| {
                 let result: Result<IoBoxed, ConnectError> = async {
                     let (io, host) =
-                        open_web_io(proxy.as_ref(), request, 443, &non_public, |req| async {
+                        open_web_io(proxy.as_deref(), request, 443, &non_public, |req| async {
                             service.call(req).await.map_err(|error| error.into_error())
                         })
                         .await?;
@@ -788,6 +1068,85 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         || (s[0] == 0x2001 && (s[1] & 0xfe00) == 0))
 }
 
+async fn socks5_connect(
+    io: &Io,
+    host: &str,
+    port: u16,
+    login: Option<&SocksLogin>,
+) -> io::Result<()> {
+    // Offer exactly one method so an authenticated proxy cannot silently fall back.
+    let method = if login.is_some() { 2 } else { 0 };
+    io.with_write_src(|buffer| buffer.extend_from_slice(&[5, 1, method]))?;
+    io.flush(true).await?;
+    let mut reply = [0; 2];
+    io.read_exact(&mut reply).await?;
+    if reply == [5, 0xff] {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SOCKS5 authentication method refused",
+        ));
+    }
+    if reply != [5, method] {
+        return Err(io::Error::other("SOCKS5 authentication method refused"));
+    }
+    if let Some(login) = login {
+        let user = login.username.as_bytes();
+        let password = login.password.as_str().as_bytes();
+        io.with_write_src(|buffer| {
+            buffer.extend_from_slice(&[1, user.len() as u8]);
+            buffer.extend_from_slice(user);
+            buffer.extend_from_slice(&[password.len() as u8]);
+            buffer.extend_from_slice(password);
+        })?;
+        io.flush(true).await?;
+        io.read_exact(&mut reply).await?;
+        if reply != [1, 0] {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS5 authentication failed",
+            ));
+        }
+    }
+
+    let host = host.trim_matches(['[', ']']);
+    let mut request = vec![5, 1, 0];
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            request.push(1);
+            request.extend_from_slice(&ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            request.push(4);
+            request.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            let length = u8::try_from(host.len())
+                .map_err(|_| io::Error::other("SOCKS5 hostname too long"))?;
+            request.extend_from_slice(&[3, length]);
+            request.extend_from_slice(host.as_bytes());
+        }
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    io.with_write_src(|buffer| buffer.extend_from_slice(&request))?;
+    io.flush(true).await?;
+
+    let mut response = [0; 4];
+    io.read_exact(&mut response).await?;
+    let address_length = match response {
+        [5, 0, 0, 1] => 4,
+        [5, 0, 0, 4] => 16,
+        [5, 0, 0, 3] => {
+            let mut length = [0];
+            io.read_exact(&mut length).await?;
+            usize::from(length[0])
+        }
+        _ => return Err(io::Error::other("SOCKS5 proxy refused CONNECT")),
+    };
+    // Consume only BND.ADDR and BND.PORT, preserving any bytes already in the tunnel.
+    let mut bound = [0; 255 + 2];
+    io.read_exact(&mut bound[..address_length + 2]).await
+}
+
 async fn connect_tunnel_with_timeout(
     io: &Io,
     host: &str,
@@ -834,10 +1193,13 @@ async fn connect_tunnel(
                 matches!(words.next()?, "HTTP/1.1" | "HTTP/1.0").then_some(())?;
                 words.next()?.parse::<u16>().ok()
             });
-            return if status.is_some_and(|status| (200..300).contains(&status)) {
-                Ok(())
-            } else {
-                Err(io::Error::other("provider proxy refused CONNECT"))
+            return match status {
+                Some(200..=299) => Ok(()),
+                Some(407) => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "HTTP proxy authentication failed",
+                )),
+                _ => Err(io::Error::other("provider proxy refused CONNECT")),
             };
         }
     }

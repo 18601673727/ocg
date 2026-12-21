@@ -266,7 +266,7 @@ impl std::fmt::Debug for Spellings {
     }
 }
 
-fn percent_encode(text: &str, lower: bool) -> String {
+pub(crate) fn percent_encode(text: &str, lower: bool) -> String {
     let mut encoded = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
