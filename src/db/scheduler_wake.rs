@@ -54,8 +54,7 @@ pub(super) fn affects_scheduling(kind: OperationKind) -> bool {
         | OperationKind::ArchiveExecutor
         | OperationKind::ArchivePool
         | OperationKind::CreateProfile
-        | OperationKind::UpdateProfile
-        | OperationKind::RecordToolOutcome => true,
+        | OperationKind::UpdateProfile => true,
         OperationKind::ClaimExecution
         | OperationKind::SaveJobInput
         | OperationKind::CreateProject
@@ -68,6 +67,7 @@ pub(super) fn affects_scheduling(kind: OperationKind) -> bool {
         | OperationKind::ReleaseCapacity
         | OperationKind::RecordCommandGroup
         | OperationKind::RecordToolDecision
+        | OperationKind::RecordToolOutcome
         | OperationKind::CreateAttachment => false,
     }
 }

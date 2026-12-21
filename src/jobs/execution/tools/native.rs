@@ -55,11 +55,13 @@ impl<'a> NativeTooling<'a> {
         if !workspace && !jobs {
             return Ok(None);
         }
+        let unattended = project.is_some_and(|project| project.decision_policy().is_unattended());
         let project = project.filter(|_| workspace);
         let ask = context.decider && context.nested && tools;
         let wiring = Wiring {
             ask,
             decider: context.decider,
+            unattended,
             jobs,
             nested: context.nested,
             plan: !context.plan_step,
@@ -98,12 +100,12 @@ impl ToolHandler for AwaitsUser {
     }
 }
 
-fn register_request_command(registry: &ToolRegistry) -> Result<(), ToolRegistryError> {
+fn register_request_command(registry: &mut ToolRegistry) -> Result<(), ToolRegistryError> {
     register_static!(
         registry,
         REQUEST_COMMAND_TOOL_NAME,
         Some(
-            "Request a new named command before running it. Supply the exact literal argv and a task-specific reason. The user approves or declines; an approved command joins the Project's commands but does not run. Then call workspace_run_command by name."
+            "Request a new named command before running it. Supply the exact literal argv and a task-specific reason. An automatic approval at 0% applies to the current turn. A user approval adds the command to the Project. To execute the approved command, call workspace_run_command by name."
         ),
         serde_json::json!({"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z][a-z0-9_]{0,63}$"},"argv":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string","minLength":1,"maxLength":4096}},"reason":{"type":"string","minLength":1,"maxLength":4096}},"required":["name","argv","reason"]}),
         std::sync::Arc::new(AwaitsUser("workspace_request_command-1")),
@@ -111,11 +113,13 @@ fn register_request_command(registry: &ToolRegistry) -> Result<(), ToolRegistryE
     registry.authorize(REQUEST_COMMAND_TOOL_NAME)
 }
 
-fn register_ask_user(registry: &ToolRegistry) -> Result<(), ToolRegistryError> {
+fn register_ask_user(registry: &mut ToolRegistry) -> Result<(), ToolRegistryError> {
     register_static!(
         registry,
         ASK_USER_TOOL_NAME,
-        Some("Ask the deciding user a question and wait for their answer."),
+        Some(
+            "Ask the deciding user a question. In unattended mode the tool returns without waiting for an answer."
+        ),
         serde_json::json!({"type":"object","additionalProperties":false,"properties":{"question":{"type":"string","minLength":1}},"required":["question"]}),
         std::sync::Arc::new(AwaitsUser("ask_user-1")),
     )?;
@@ -173,10 +177,7 @@ async fn build(
         log::warn!("the tools cannot be offered: {error}");
         "tools_unavailable"
     })?;
-    let wires = execution.offer.wires().map_err(|error| {
-        log::warn!("the tools cannot be offered: {error}");
-        "tools_unavailable"
-    })?;
+    let wires = execution.offer.wires();
     Ok((
         execution,
         DevelopmentToolOffer {
@@ -201,6 +202,7 @@ async fn build(
 struct Wiring {
     ask: bool,
     decider: bool,
+    unattended: bool,
     jobs: bool,
     nested: bool,
     plan: bool,
@@ -212,21 +214,22 @@ fn tools_of(
     wiring: Wiring,
     stops: crate::db::NativeStops,
 ) -> Result<ToolExecution, ToolRegistryError> {
-    let registry = ToolRegistry::default();
+    let mut registry = ToolRegistry::default();
     let limits = if workspace.is_some() {
         super::workspace::command::coding_limits(crate::workspace::command::COMMAND_TIMEOUT)
     } else {
         ToolLoopLimits::default()
     };
     let mut names = Vec::new();
+    let mut command_runner = None;
     let captured_workspace = workspace.as_ref().map(|(workspace, _)| workspace.clone());
     if let Some((workspace, commands)) = workspace {
-        super::workspace::files::register_read(&registry, workspace.clone())?;
-        super::workspace::files::register_discovery(&registry, workspace.clone())?;
-        super::workspace::search::register_fts(&registry, workspace.clone())?;
+        super::workspace::files::register_read(&mut registry, workspace.clone())?;
+        super::workspace::files::register_discovery(&mut registry, workspace.clone())?;
+        super::workspace::search::register_fts(&mut registry, workspace.clone())?;
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         super::workspace::search::register_lsp(
-            &registry,
+            &mut registry,
             workspace.clone(),
             limits.handler_timeout,
         )?;
@@ -239,20 +242,19 @@ fn tools_of(
         ]);
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         names.push(crate::workspace::search::lsp::TOOL_NAME);
-        super::web::register(&registry)?;
+        super::web::register(&mut registry)?;
         names.extend(super::web::NAMES);
-        super::workspace::files::register_write(&registry, workspace.clone())?;
+        super::workspace::files::register_write(&mut registry, workspace.clone())?;
         names.push(crate::workspace::files::write::TOOL_NAME);
-        super::workspace::command::register(
-            &registry,
+        command_runner = Some(super::workspace::command::register(
+            &mut registry,
             workspace,
             commands,
-            crate::workspace::command::CommandEnvironment::of_process(),
-            crate::workspace::command::COMMAND_TIMEOUT,
-        )?;
+            wiring.unattended,
+        )?);
         names.push(crate::workspace::command::TOOL_NAME);
         if wiring.decider {
-            register_request_command(&registry)?;
+            register_request_command(&mut registry)?;
             names.push(REQUEST_COMMAND_TOOL_NAME);
         }
         for name in &names {
@@ -261,22 +263,24 @@ fn tools_of(
     }
     if wiring.jobs {
         names.extend(super::jobs::register(
-            &registry,
+            &mut registry,
             wiring.decider,
             wiring.plan,
             wiring.nested,
         )?);
     }
     if wiring.ask {
-        register_ask_user(&registry)?;
+        register_ask_user(&mut registry)?;
         names.push(ASK_USER_TOOL_NAME);
     }
     Ok(ToolExecution {
         decider: wiring.decider,
+        unattended: wiring.unattended,
         offer: registry.offer(&names)?,
         limits,
         stops,
         workspace: captured_workspace,
+        command_runner,
     })
 }
 

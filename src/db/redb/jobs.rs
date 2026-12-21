@@ -35,6 +35,49 @@ pub(super) fn mutable_priority(priority: crate::db::entities::JobQueuePriority) 
     }
 }
 
+fn update_ready_entry(
+    tx: &::redb::WriteTransaction,
+    job: &crate::db::entities::MutableJob,
+    replacement: Option<(crate::db::entities::JobQueuePriority, u16)>,
+) -> Result<bool, StorageError> {
+    let submitted = job
+        .submitted_at
+        .ok_or_else(|| StorageError::corrupted("queued Job has no submission time"))?
+        .as_unix_micros();
+    let priority = mutable_priority(job.input.priority);
+    let id = job.id.get();
+    let mut ready = tx.open_table(MUTABLE_READY)?;
+    let key = {
+        let mut entries =
+            ready.range((priority, submitted, id, 0)..=(priority, submitted, id, u16::MAX))?;
+        let first = entries.next().transpose()?.map(|(key, _)| key.value());
+        if entries.next().transpose()?.is_some() {
+            return Err(StorageError::corrupted(
+                "queued Job has duplicate ready entries",
+            ));
+        }
+        first
+    };
+    let Some(key) = key else {
+        if replacement.is_some()
+            && state::pending(tx, job.id)?.is_none_or(|(waiting, _)| waiting == 0)
+        {
+            return Err(StorageError::corrupted(
+                "queued Job has invalid ready entries",
+            ));
+        }
+        return Ok(false);
+    };
+    let next = replacement.map(|(priority, tag)| (mutable_priority(priority), submitted, id, tag));
+    if Some(key) != next {
+        ready.remove(key)?;
+        if let Some(next) = next {
+            ready.insert(next, ())?;
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn encode_mutable_job(job: &crate::db::entities::MutableJob) -> Vec<u8> {
     encode_job_with_prerequisite_context(job, job.prerequisite_context.as_deref())
 }
@@ -1077,16 +1120,6 @@ impl Batch {
             if let Err(reason) = request.validate(&frozen.capabilities()) {
                 return self.reject(Violation::InvalidValue("decision", reason));
             }
-            if matches!(
-                &frozen,
-                FrozenDecisionConfig::Generative(generative, _)
-                    if generative.llm.provider.transport.execution_refusal().is_some()
-            ) {
-                return self.reject(Violation::InvalidValue(
-                    "decision",
-                    "the configured transport does not support generative Decision execution",
-                ));
-            }
             if frozen.references().collect::<Vec<_>>() != *references {
                 return self.reject(Violation::InvalidValue(
                     "decision",
@@ -1466,48 +1499,10 @@ impl Batch {
             self.step(|tx| {
                 indexes::update_mutable_turn_search(tx, job.parent_id, id, Some(&job.input), &input)
             })?;
-            let submitted = job.submitted_at.ok_or_else(|| {
-                BatchError(Failure::Storage(StorageError::corrupted(
-                    "queued Job has no submission time",
-                )))
-            })?;
-            let new_key = (
-                mutable_priority(input.priority),
-                submitted.as_unix_micros(),
-                id.get(),
-                mutable_configuration_requirement(&new),
-            );
-            self.step(|tx| {
-                let mut ready = tx.open_table(MUTABLE_READY)?;
-                let prefix = (
-                    mutable_priority(job.input.priority),
-                    submitted.as_unix_micros(),
-                    id.get(),
-                );
-                let keys = ready
-                    .range(
-                        (prefix.0, prefix.1, prefix.2, 0)
-                            ..=(prefix.0, prefix.1, prefix.2, u16::MAX),
-                    )?
-                    .map(|entry| Ok(entry?.0.value()))
-                    .collect::<Result<Vec<_>, StorageError>>()?;
-                if keys.len() > 1 {
-                    return Err(StorageError::corrupted(
-                        "queued Job has duplicate ready entries",
-                    ));
-                }
-                if let Some(key) = keys.first() {
-                    ready.remove(*key)?;
-                    ready.insert(new_key, ())?;
-                } else if state::pending(tx, id)?.is_some_and(|counts| counts.0 > 0) {
-                    // Waiting on dependencies; it will enter MUTABLE_READY when dependencies settle.
-                } else {
-                    return Err(StorageError::corrupted(
-                        "queued Job has invalid ready entries",
-                    ));
-                }
-                Ok(())
-            })?;
+            let replacement = (input.priority, mutable_configuration_requirement(&new));
+            if self.step(|tx| update_ready_entry(tx, &job, Some(replacement)))? {
+                self.wake_scheduler();
+            }
         }
         job.input = input;
         job.context_selection = next_context;
@@ -1623,32 +1618,8 @@ impl Batch {
         if state.outcome.is_some() {
             return Ok(());
         }
-        let submitted = job.submitted_at.ok_or_else(|| {
-            BatchError(Failure::Storage(StorageError::corrupted(
-                "queued Job has no submission time",
-            )))
-        })?;
         self.step(|tx| {
-            let mut ready = tx.open_table(MUTABLE_READY)?;
-            let prefix = (
-                mutable_priority(job.input.priority),
-                submitted.as_unix_micros(),
-                id.get(),
-            );
-            let keys = ready
-                .range(
-                    (prefix.0, prefix.1, prefix.2, 0)..=(prefix.0, prefix.1, prefix.2, u16::MAX),
-                )?
-                .map(|entry| Ok(entry?.0.value()))
-                .collect::<Result<Vec<_>, StorageError>>()?;
-            if keys.len() > 1 {
-                return Err(StorageError::corrupted(
-                    "queued Job has duplicate ready entries",
-                ));
-            }
-            if let Some(key) = keys.first() {
-                ready.remove(*key)?;
-            }
+            update_ready_entry(tx, job, None)?;
             tx.open_table(PENDING)?.remove(id.get())?;
             if !matches!(state::pending(tx, id)?, Some((_, 0))) {
                 return Err(StorageError::corrupted(
@@ -1672,12 +1643,45 @@ impl Batch {
         Ok(())
     }
 
+    pub(super) fn new_queued_job(
+        &mut self,
+        id: JobId,
+        parent_id: JobId,
+        submitted_by: Actor,
+        input: crate::db::entities::MutableJobInput,
+        frozen: crate::db::entities::MutableFrozenConfiguration,
+    ) -> Result<crate::db::entities::MutableJob, BatchError> {
+        use crate::db::entities::{
+            ComposerContextId, MutableContextSelection, MutableJob, MutableJobPhase,
+        };
+        Ok(MutableJob {
+            id,
+            parent_id,
+            submitted_by,
+            previous: None,
+            retry: None,
+            composer_context: ComposerContextId::new(self.next_id()?),
+            created_at: self.now,
+            submitted_at: Some(self.now),
+            revision: 1,
+            phase: MutableJobPhase::Queued,
+            input,
+            context_selection: MutableContextSelection::FullHistory,
+            summary_source: None,
+            frozen: Some(frozen),
+            child_results: Vec::new(),
+            child_notice: None,
+            prerequisite_context: None,
+            speech: None,
+        })
+    }
+
     pub(super) fn enqueue_mutable_job(
         &mut self,
         job: &crate::db::entities::MutableJob,
         req_tag: u16,
         membership: TurnMembership,
-        planning_wait: bool,
+        unsettled_deps: u32,
         create_state: bool,
     ) -> Result<(), BatchError> {
         let submitted_micros = job.submitted_at.unwrap_or(self.now).as_unix_micros();
@@ -1686,7 +1690,7 @@ impl Batch {
             self.put_job_state(job.id, &JobState::new(job.id))?;
         }
         self.step(|tx| {
-            if !planning_wait {
+            if unsettled_deps == 0 {
                 tx.open_table(MUTABLE_READY)?.insert(
                     (
                         mutable_priority(job.input.priority),
@@ -1704,7 +1708,7 @@ impl Batch {
             }
             tx.open_table(CHILDREN)?
                 .insert((job.parent_id.get(), job.id.get()), ())?;
-            state::set_pending(tx, job.id, Some((u32::from(planning_wait), 0)))?;
+            state::set_pending(tx, job.id, Some((unsettled_deps, 0)))?;
             if let Some(previous) = job.previous {
                 tx.open_table(SUCCESSORS)?.insert(previous.get(), ())?;
             }
@@ -1908,7 +1912,13 @@ impl Batch {
         let planning_wait =
             speech.is_none() && self.maybe_attach_planning_decision(&parent, &job, &frozen)?;
         let req_tag = mutable_configuration_requirement(&frozen);
-        self.enqueue_mutable_job(&job, req_tag, TurnMembership::Turn, planning_wait, false)?;
+        self.enqueue_mutable_job(
+            &job,
+            req_tag,
+            TurnMembership::Turn,
+            u32::from(planning_wait),
+            false,
+        )?;
         self.step(|tx| {
             indexes::update_mutable_turn_search(tx, job.parent_id, id, None, &job.input)
         })?;
@@ -1932,8 +1942,7 @@ impl Batch {
         has_capability: impl FnOnce(ExecutionOperation, Option<LlmTransport>) -> bool,
     ) -> Result<(JobId, Appended), BatchError> {
         use crate::db::entities::{
-            AgentCapability, ComposerContextId, JobQueuePriority, MutableContextSelection,
-            MutableJob, MutableJobContent, MutableJobInput, MutableJobPhase,
+            AgentCapability, JobQueuePriority, MutableJobContent, MutableJobInput,
         };
         self.require_allocation_durability()?;
         if let Some(sub) = submission
@@ -1961,16 +1970,6 @@ impl Batch {
             };
         if let Err(reason) = frozen.validate() {
             return self.reject(Violation::InvalidValue("decision", reason));
-        }
-        if matches!(
-            &frozen,
-            FrozenDecisionConfig::Generative(generative, _)
-                if generative.llm.provider.transport.execution_refusal().is_some()
-        ) {
-            return self.reject(Violation::InvalidValue(
-                "decision",
-                "the configured transport does not support generative Decision execution",
-            ));
         }
         if let Err(reason) = request.validate(&frozen.capabilities()) {
             return self.reject(Violation::InvalidValue("decision", reason));
@@ -2027,31 +2026,11 @@ impl Batch {
                 references: frozen.references().collect(),
             },
         };
-        let submitted = self.now;
-        let job = MutableJob {
-            id: job_id,
-            parent_id: conversation_id,
-            submitted_by: Actor::User,
-            previous: None,
-            retry: None,
-            composer_context: ComposerContextId::new(self.next_id()?),
-            created_at: submitted,
-            submitted_at: Some(submitted),
-            revision: 1,
-            phase: MutableJobPhase::Queued,
-            input: input.clone(),
-            context_selection: MutableContextSelection::FullHistory,
-            summary_source: None,
-            frozen: Some(storable),
-            child_results: Vec::new(),
-            child_notice: None,
-            prerequisite_context: None,
-            speech: None,
-        };
+        let job = self.new_queued_job(job_id, conversation_id, Actor::User, input, storable)?;
         let req_tag = mutable_configuration_requirement(&FrozenConfiguration::Decision(frozen));
-        self.enqueue_mutable_job(&job, req_tag, TurnMembership::Turn, false, true)?;
+        self.enqueue_mutable_job(&job, req_tag, TurnMembership::Turn, 0, true)?;
         self.step(|tx| {
-            indexes::update_mutable_turn_search(tx, conversation_id, job_id, None, &input)
+            indexes::update_mutable_turn_search(tx, conversation_id, job_id, None, &job.input)
         })?;
         if let Some(sub) = submission {
             self.record_mutable_submission(&SubmissionRecord {

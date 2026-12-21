@@ -88,11 +88,12 @@ export const zh: Dictionary = {
   "chat.composer.approvalThreshold": "自动审批阈值",
   "chat.composer.decisionAgent": "决策 Agent",
   "chat.composer.defaultDecisionAgent": "默认",
+  "chat.composer.decisionsUnattended": "0% · 不中断",
   "chat.composer.decisionsOff": "100% · 已关闭",
   "chat.composer.selectDecisionProject": "选择项目后可调整自动审批阈值。",
   "commands.cutoff": "自动审批阈值（%）",
   "commands.cutoffHelp":
-    "阈值越高，自动审批越严格。100% 关闭项目自动决策。置信度低于阈值、缺失或无法识别时，命令等待人工批准。服务商报告的置信度并非经过校准的安全概率。",
+    "设为 0% 时，项目处理请求无需等待人工。100% 关闭项目自动决策。其余阈值下，置信度低于阈值、缺失或无法识别时，命令等待人工批准。服务商报告的置信度并非经过校准的安全概率。",
   "commands.manage": "项目决策",
   "commands.assist": "启用决策模型辅助",
   "commands.description":
@@ -191,7 +192,7 @@ export const zh: Dictionary = {
   "context.hourlyTokens": "每小时摘要令牌上限（输入和输出）",
   "context.manual": "立即压缩",
   "context.noSettledSource": "目前没有已完成的对话轮次可供压缩。",
-  "context.sourceTools": "对话包含工具活动，当前压缩功能尚不支持；原始对话记录未改变。",
+  "context.sourceTools": "这段历史还有待处理的工具审批或待确认的执行结果。原始对话记录已保留。",
   "context.sourceAttachment": "源对话的附件已不可用，未压缩对话记录。",
   "context.sourceLimit": "对话超过压缩验证的大小上限，未压缩对话记录。",
   "context.sourceExecution": "某个对话轮次无法验证为受支持的已完成执行，未压缩对话记录。",

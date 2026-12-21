@@ -1,8 +1,9 @@
 use super::contracts::envelope;
 use super::{
-    INVALID_REQUEST, JobId, OUTPUT_TOO_LARGE, Refusal, RequestNumber, Shared, Value, dashboard,
-    routing,
+    API_VERSION, HttpResponse, INVALID_REQUEST, JobId, NOT_FOUND, OUTPUT_TOO_LARGE, Refusal,
+    RequestNumber, Shared, StatusCode, Value, catalog, dashboard, routing, wire,
 };
+use serde_json::value::RawValue;
 
 #[derive(serde::Serialize, ts_rs::TS)]
 #[ts(rename = "ProviderResponse")]
@@ -23,6 +24,42 @@ pub(crate) struct ProviderResponsesView {
     next_after: Option<u32>,
     next_text_offset: Option<u32>,
     has_more: bool,
+}
+
+pub(super) async fn provider_request(
+    shared: &Shared,
+    job: JobId,
+    request: RequestNumber,
+) -> Result<HttpResponse, Refusal> {
+    #[derive(serde::Serialize)]
+    struct ProviderRequestView {
+        api_version: u32,
+        dropped_turns: u32,
+        job: String,
+        messages: Vec<Box<RawValue>>,
+        parameters: Box<RawValue>,
+        request: u32,
+        response: Option<Box<RawValue>>,
+        tools: Option<Box<RawValue>>,
+    }
+
+    let record = shared
+        .database
+        .provider_request_as(job, request)
+        .await?
+        .ok_or(NOT_FOUND)?;
+    let view = ProviderRequestView {
+        api_version: API_VERSION,
+        dropped_turns: record.dropped_turns,
+        job: job.to_string(),
+        messages: record.messages,
+        parameters: record.parameters,
+        request: request.get(),
+        response: record.response,
+        tools: record.tools,
+    };
+    let bytes = wire::bounded_json(&view, shared.response_bytes)?;
+    Ok(wire::json_bytes_response(StatusCode::OK, bytes))
 }
 
 pub(super) async fn provider_responses(
@@ -135,38 +172,31 @@ fn provider_response_page(
 }
 
 pub(super) fn responses_query(query: &str) -> Result<(Option<RequestNumber>, usize, u32), Refusal> {
-    let (mut after, mut limit, mut offset) = (None, None, None);
-    if !query.is_empty() {
-        for pair in query.split('&') {
-            let (key, value) = pair.split_once('=').ok_or(INVALID_REQUEST)?;
-            match key {
-                "after" if after.is_none() => {
-                    after = Some(
-                        routing::decimal::<u32>(value)
-                            .and_then(RequestNumber::new)
-                            .ok_or(INVALID_REQUEST)?,
-                    );
-                }
-                "limit" if limit.is_none() => {
-                    limit = Some(
-                        routing::decimal::<usize>(value)
-                            .filter(|limit| (1..=100).contains(limit))
-                            .ok_or(INVALID_REQUEST)?,
-                    );
-                }
-                "text_offset" if offset.is_none() => {
-                    offset = Some(
-                        routing::decimal::<u32>(value)
-                            .filter(|offset| *offset > 0)
-                            .ok_or(INVALID_REQUEST)?,
-                    );
-                }
-                _ => return Err(INVALID_REQUEST),
+    let mut offset = None;
+    let (after, limit) = catalog::page_query_with(
+        query,
+        "after",
+        |value| {
+            routing::decimal::<u32>(value)
+                .and_then(RequestNumber::new)
+                .ok_or(INVALID_REQUEST)
+        },
+        super::DEFAULT_OUTPUT_PAGE,
+        super::MAX_OUTPUT_PAGE,
+        |key, value| {
+            if key != "text_offset" || offset.is_some() {
+                return Err(INVALID_REQUEST);
             }
-        }
-    }
+            offset = Some(
+                routing::decimal::<u32>(value)
+                    .filter(|offset| *offset > 0)
+                    .ok_or(INVALID_REQUEST)?,
+            );
+            Ok(())
+        },
+    )?;
     if offset.is_some() && after.is_none() {
         return Err(INVALID_REQUEST);
     }
-    Ok((after, limit.unwrap_or(50), offset.unwrap_or(0)))
+    Ok((after, limit, offset.unwrap_or(0)))
 }

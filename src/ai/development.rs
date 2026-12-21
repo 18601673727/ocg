@@ -7,8 +7,8 @@ use crate::ai::providers::{
     openai_compatible::{ChatConversation, ChatMessage, ContentPartWire, MessageContentWire},
 };
 use crate::db::entities::{
-    self, AttachmentId, DevelopmentCandidate, DevelopmentDecisionContext,
-    DevelopmentExecutionContext, Metrics, ProviderAnswer, RequestNumber, Timestamp, UnstartedCause,
+    self, AnswerUsage, DevelopmentCandidate, DevelopmentDecisionContext,
+    DevelopmentExecutionContext, ProviderAnswer, RequestNumber, Timestamp, UnstartedCause,
     Violation,
 };
 use crate::db::{
@@ -19,6 +19,7 @@ use crate::db::{
 pub(crate) struct PreparedDevelopmentExecution {
     pub(crate) evidence: PreparedDevelopmentHandoff,
     pub(crate) conversation: Option<ChatConversation>,
+    pub(crate) recorder: RequestRecorder,
 }
 
 #[derive(Default)]
@@ -73,16 +74,19 @@ impl ContextTokenProbeCounts {
 }
 
 impl PreparedDevelopmentExecution {
-    fn new(
+    fn without_tools(
         candidate: DevelopmentCandidate,
-        image_ids: Vec<AttachmentId>,
         request: serde_json::Value,
         conversation: Option<ChatConversation>,
-        offers_tools: bool,
     ) -> Self {
+        let evidence = PreparedDevelopmentHandoff::new(candidate, Vec::new(), request, false);
+        let transport = evidence
+            .generative_configuration()
+            .map(|c| c.llm.provider.transport);
         Self {
-            evidence: PreparedDevelopmentHandoff::new(candidate, image_ids, request, offers_tools),
+            evidence,
             conversation,
+            recorder: RequestRecorder::for_transport(transport),
         }
     }
 }
@@ -94,15 +98,32 @@ pub(crate) struct DevelopmentExecution {
 }
 
 impl DevelopmentExecution {
-    pub(crate) fn new(handoff: DevelopmentHandoff, conversation: Option<ChatConversation>) -> Self {
-        let transport = handoff
-            .generative_inputs()
-            .map(|(frozen, _, _)| frozen.llm.provider.transport);
+    pub(crate) fn new(
+        handoff: DevelopmentHandoff,
+        conversation: Option<ChatConversation>,
+        recorder: RequestRecorder,
+    ) -> Self {
         Self {
             handoff,
             conversation,
-            recorder: Mutex::new(RequestRecorder::for_transport(transport)),
+            recorder: Mutex::new(recorder),
         }
+    }
+
+    fn recorder(&self) -> std::sync::MutexGuard<'_, RequestRecorder> {
+        self.recorder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn chat_tool_bytes(&self) -> Option<usize> {
+        let (frozen, request, _) = self.handoff.generative_inputs()?;
+        if frozen.llm.provider.transport != entities::LlmTransport::OpenAiChatCompletions {
+            return None;
+        }
+        let tools = request.get("tools")?;
+        let bytes = self.recorder().cached_tools(tools)?.byte_length();
+        bytes.checked_sub(tools.as_array()?.len().saturating_sub(1) + 2)
     }
 
     pub(crate) async fn record_request(
@@ -145,10 +166,7 @@ impl DevelopmentExecution {
                             required_messages: Vec::new(),
                         }
                     } else {
-                        let recorder = self
-                            .recorder
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let recorder = self.recorder();
                         let conversation = conversation.ok_or(DatabaseError::Rejected(
                             Violation::InvalidValue("request", "prepared conversation missing"),
                         ))?;
@@ -168,10 +186,7 @@ impl DevelopmentExecution {
                 },
                 |state| {
                     if let Some(state) = state {
-                        self.recorder
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .remember_sent(state);
+                        self.recorder().remember_sent(state);
                     }
                 },
             )
@@ -182,14 +197,11 @@ impl DevelopmentExecution {
         &self,
         database: &DatabaseHandle,
         answer: ProviderAnswer,
-        usages: Vec<(u32, Metrics)>,
+        usage: Option<AnswerUsage>,
     ) -> Result<(), DatabaseError> {
         database
-            .record_development_provider_answer(&self.handoff, answer, usages, |digest| {
-                self.recorder
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remember_response(digest);
+            .record_development_provider_answer(&self.handoff, answer, usage, |digest| {
+                self.recorder().remember_response(digest);
             })
             .await
     }
@@ -303,12 +315,10 @@ pub(crate) async fn prepare_development_handoff(
             let (request, conversation) =
                 crate::ai::decisive_model::prepare_request(&context.configuration, request)
                     .map_err(|_| classify_unstarted(unavailable()))?;
-            Ok(PreparedDevelopmentExecution::new(
+            Ok(PreparedDevelopmentExecution::without_tools(
                 DevelopmentCandidate::Decision(context),
-                Vec::new(),
                 request,
                 conversation,
-                false,
             ))
         }
         DevelopmentResolvedCandidate::Generative(context) => {
@@ -317,12 +327,10 @@ pub(crate) async fn prepare_development_handoff(
             if let Some(speech) = snapshot.job.speech {
                 let request =
                     super::providers::speech_request(frozen, snapshot.job.input.text(), speech);
-                return Ok(PreparedDevelopmentExecution::new(
+                return Ok(PreparedDevelopmentExecution::without_tools(
                     DevelopmentCandidate::Generative(context.snapshot),
-                    Vec::new(),
                     request,
                     None,
-                    false,
                 ));
             }
             let responses =
@@ -356,12 +364,10 @@ pub(crate) async fn prepare_development_handoff(
                 if responses {
                     request["text"] = serde_json::json!({"format": {"type": "json_object"}});
                 }
-                return Ok(PreparedDevelopmentExecution::new(
+                return Ok(PreparedDevelopmentExecution::without_tools(
                     DevelopmentCandidate::Generative(context.snapshot),
-                    Vec::new(),
                     request,
                     Some(conversation),
-                    false,
                 ));
             }
             // Keep the provider count requests out of the scheduler task's inline future.
@@ -397,7 +403,7 @@ async fn prepare_context_selection(
         mut snapshot,
         mut images,
     } = context;
-    let (request, conversation) =
+    let (request, mut selected) =
         assemble_development_request(&snapshot, &images, offer).map_err(classify_unstarted)?;
     let limits = ContextLimits::for_profile(&snapshot.configuration.llm);
     let provider = snapshot.configuration.llm.provider.clone();
@@ -407,8 +413,6 @@ async fn prepare_context_selection(
     let token = snapshot.allocation.token;
     let mut considered = vec![snapshot.context_selection];
     let mut candidates = VecDeque::from(std::mem::take(&mut snapshot.compaction_candidates));
-    let estimated_before =
-        estimated_input_tokens(&snapshot, &request, &conversation).map_err(classify_unstarted)?;
     let image_ids = snapshot
         .request_attachments()
         .map(|image| image.id)
@@ -418,13 +422,20 @@ async fn prepare_context_selection(
             input.saturating_add(u64::from(limits.max_tokens)) <= u64::from(window)
         })
     };
-    let mut prepared = PreparedDevelopmentExecution::new(
+    let mut evidence = PreparedDevelopmentHandoff::new(
         DevelopmentCandidate::Generative(snapshot),
         image_ids,
         request,
-        Some(conversation),
         offer.is_some(),
     );
+    let mut recorder = RequestRecorder::for_transport(Some(provider.transport));
+    recorder
+        .cache_tools(evidence.shared_request())
+        .map_err(|_| classify_unstarted(unavailable()))?;
+    let estimate = |job, request: &serde_json::Value, conversation: &ChatConversation| {
+        estimated_input_tokens(&recorder, job, request, conversation).map_err(classify_unstarted)
+    };
+    let estimated_before = estimate(token.job, evidence.request(), &selected)?;
     let mut token_counts = ContextTokenProbeCounts::default();
     let probe = match token_probe {
         Some(cancellation)
@@ -434,7 +445,7 @@ async fn prepare_context_selection(
         {
             if let Some(endpoint) = input_token_count_endpoint(&provider)
                 && database
-                    .load_handoff_credentials(&mut prepared.evidence)
+                    .load_handoff_credentials(&mut evidence)
                     .await
                     .is_ok()
             {
@@ -452,12 +463,7 @@ async fn prepare_context_selection(
     let mut selected_tokens = estimated_before;
     if baseline_unavailable && let Some(probe) = &probe {
         let count = token_counts
-            .count(
-                probe,
-                &provider,
-                &prepared.evidence,
-                prepared.evidence.request(),
-            )
+            .count(probe, &provider, &evidence, evidence.request())
             .await
             .map_err(classify_unstarted)?;
         selected_tokens = token_counts.remember(count).unwrap_or(estimated_before);
@@ -481,8 +487,7 @@ async fn prepare_context_selection(
             let DevelopmentCandidate::Generative(mut fresh) = fresh else {
                 return Err(classify_unstarted(unavailable()));
             };
-            prepared
-                .evidence
+            evidence
                 .check_fallback_context(&fresh)
                 .map_err(classify_unstarted)?;
             let additional = std::mem::take(&mut fresh.compaction_candidates);
@@ -507,13 +512,8 @@ async fn prepare_context_selection(
         let counted_after = match &probe {
             Some(probe) if !tried_comparison => {
                 let (before, after) = ntex::util::join(
-                    token_counts.count(
-                        probe,
-                        &provider,
-                        &prepared.evidence,
-                        prepared.evidence.request(),
-                    ),
-                    token_counts.count(probe, &provider, &prepared.evidence, &request),
+                    token_counts.count(probe, &provider, &evidence, evidence.request()),
+                    token_counts.count(probe, &provider, &evidence, &request),
                 )
                 .await;
                 counted_before = token_counts.remember(before.map_err(classify_unstarted)?);
@@ -522,7 +522,7 @@ async fn prepare_context_selection(
             }
             Some(probe) if baseline_unavailable || counted_before.is_some() => {
                 let count = token_counts
-                    .count(probe, &provider, &prepared.evidence, &request)
+                    .count(probe, &provider, &evidence, &request)
                     .await
                     .map_err(classify_unstarted)?;
                 token_counts.remember(count)
@@ -533,16 +533,13 @@ async fn prepare_context_selection(
         if baseline_unavailable {
             let after = match counted_after {
                 Some(tokens) => tokens,
-                None => estimated_input_tokens(&candidate, &request, &conversation)
-                    .map_err(classify_unstarted)?,
+                None => estimate(candidate.job.id, &request, &conversation)?,
             };
             if fits(after) {
                 selected_tokens = after;
                 // The baseline could not be assembled, so there is no before count to record.
-                prepared
-                    .evidence
-                    .replace_generative_context(candidate, request, None);
-                prepared.conversation = Some(conversation);
+                evidence.replace_generative_context(candidate, request, None);
+                selected = conversation;
                 break;
             }
             continue;
@@ -555,8 +552,7 @@ async fn prepare_context_selection(
             ),
             None => (
                 estimated_before,
-                estimated_input_tokens(&candidate, &request, &conversation)
-                    .map_err(classify_unstarted)?,
+                estimate(candidate.job.id, &request, &conversation)?,
                 entities::CompactionTokenMethod::LocalEstimate,
             ),
         };
@@ -568,10 +564,9 @@ async fn prepare_context_selection(
             match check_summary_adoption(&candidate, limits, producer, before, after, method) {
                 Ok(check) => check,
                 Err(rejection) => {
-                    if prepared.evidence.compaction_rejection.is_none() {
-                        prepared.evidence.compaction_rejection = Some(rejection);
-                        prepared
-                            .evidence
+                    if evidence.compaction_rejection.is_none() {
+                        evidence.compaction_rejection = Some(rejection);
+                        evidence
                             .compared_contexts
                             .push(DevelopmentCandidate::Generative(candidate));
                     }
@@ -582,10 +577,8 @@ async fn prepare_context_selection(
                 }
             };
         selected_tokens = after;
-        prepared
-            .evidence
-            .replace_generative_context(candidate, request, Some(check));
-        prepared.conversation = Some(conversation);
+        evidence.replace_generative_context(candidate, request, Some(check));
+        selected = conversation;
         break;
     }
     let fits = fits(selected_tokens);
@@ -594,8 +587,19 @@ async fn prepare_context_selection(
             Violation::InvalidValue("context", UnstartedCause::CONTEXT_BUDGET_DETAIL),
         )));
     }
-    prepared.evidence.fits_context_window = fits;
-    Ok(prepared)
+    if let Some(tools) = evidence.request().get("tools")
+        && recorder.cached_tools(tools).is_none()
+    {
+        recorder
+            .cache_tools(evidence.shared_request())
+            .map_err(|_| classify_unstarted(unavailable()))?;
+    }
+    evidence.fits_context_window = fits;
+    Ok(PreparedDevelopmentExecution {
+        evidence,
+        conversation: Some(selected),
+        recorder,
+    })
 }
 
 fn check_summary_adoption(
@@ -662,20 +666,14 @@ fn check_summary_adoption(
 }
 
 fn estimated_input_tokens(
-    snapshot: &DevelopmentExecutionContext,
+    recorder: &RequestRecorder,
+    job: entities::JobId,
     request: &serde_json::Value,
     conversation: &ChatConversation,
 ) -> Result<u64, DatabaseError> {
-    let (sent, _) =
-        RequestRecorder::for_transport(Some(snapshot.configuration.llm.provider.transport))
-            .prepare(
-                snapshot.job.id,
-                RequestNumber::FIRST,
-                request,
-                conversation,
-                0,
-            )
-            .map_err(|_| unavailable())?;
+    let (sent, _) = recorder
+        .prepare(job, RequestNumber::FIRST, request, conversation, 0)
+        .map_err(|_| unavailable())?;
     let bodies: std::collections::BTreeMap<_, _> = sent
         .bodies
         .iter()
@@ -702,63 +700,62 @@ fn assemble_development_request(
     images: &[ResolvedImage],
     offer: Option<&DevelopmentToolOffer>,
 ) -> Result<(serde_json::Value, ChatConversation), DatabaseError> {
-    use crate::ai::compact::{ContextLimits, ContextNotices, fit_with_notices};
-    use crate::ai::providers::openai_compatible::ImageInput;
     let frozen = &snapshot.configuration;
-    let images_for =
-        |records: &[entities::AttachmentRecord]| -> Result<Vec<ImageInput>, DatabaseError> {
-            records
-                .iter()
-                .map(|record| {
-                    images
-                        .iter()
-                        .find(|image| image.record == *record)
-                        .map(|image| image.image.clone())
-                        .ok_or_else(unavailable)
-                })
-                .collect()
-        };
-    let mut prior = Vec::new();
+    let image_for = |record: &entities::AttachmentRecord| {
+        images
+            .iter()
+            .find(|image| image.record == *record)
+            .map(|image| &image.image)
+            .ok_or_else(unavailable)
+    };
+    let user_message = |text: &str, records: &[entities::AttachmentRecord]| {
+        records
+            .iter()
+            .map(image_for)
+            .collect::<Result<Vec<_>, _>>()
+            .map(|inputs| super::generative_model::objective_message(text, inputs))
+    };
+    // The comparison includes all selected messages, even when a version is too large to send.
+    let tools = offer.map(|offer| offer.wires.clone()).unwrap_or_default();
+    let mut messages = super::compact::system_messages(
+        frozen,
+        snapshot.project.as_ref(),
+        offer.and_then(|offer| offer.grant),
+        offer.and_then(|offer| offer.agents_md.as_deref()),
+        &tools,
+    );
     if let Some(summary) = &snapshot.adopted_summary {
-        prior.push((
-            Some(format!(
-                "{}{}",
-                super::compact::ADOPTED_SUMMARY_NOTICE,
-                summary.summary.context_text()
-            )),
-            Vec::new(),
-            Vec::new(),
-        ));
+        messages.push(ChatMessage::user(format!(
+            "{}{}",
+            super::compact::ADOPTED_SUMMARY_NOTICE,
+            summary.summary.context_text()
+        )));
     }
     for input in &snapshot.covered_inputs {
-        if !snapshot.includes_turn_input(input.job) {
-            continue;
+        if snapshot.includes_turn_input(input.job) {
+            messages.push(user_message(&input.text, &input.attachments)?);
         }
-        prior.push((
-            Some(input.text.clone()),
-            images_for(&input.attachments)?,
-            Vec::new(),
-        ));
     }
     for turn in &snapshot.history {
         if !snapshot.includes_turn_input(turn.record.job.id) {
             continue;
         }
-        let mut replay = Vec::new();
+        messages.push(user_message(&turn.input_text, &turn.attachments)?);
+        let replay_start = messages.len();
         for message in &turn.response_replay {
             if frozen.llm.provider.transport == entities::LlmTransport::AnthropicMessages {
-                super::providers::anthropic::replay(message, &mut replay)
+                super::providers::anthropic::replay(message, &mut messages)
                     .map_err(|_| unavailable())?;
             } else if let Some(items) = message["output"]
                 .as_array()
                 .filter(|items| !items.is_empty())
             {
-                replay.push(ChatMessage::responses(items.clone()));
+                messages.push(ChatMessage::responses(items.clone()));
             } else if message["type"] == "function_call_output"
                 && let (Some(id), Some(output)) =
                     (message["call_id"].as_str(), message["output"].as_str())
             {
-                replay.push(ChatMessage::tool(id, output));
+                messages.push(ChatMessage::tool(id, output));
             } else {
                 return Err(unavailable());
             }
@@ -769,7 +766,7 @@ fn assemble_development_request(
             .as_ref()
             .is_some_and(|outcome| outcome.kind == entities::OutcomeKind::Cancelled)
             || turn.record.job.phase != entities::MutableJobPhase::Executing
-            || (!replay.is_empty() && turn.awaiting_batch.is_empty())
+            || (messages.len() > replay_start && turn.awaiting_batch.is_empty())
         {
             None
         } else {
@@ -791,33 +788,15 @@ fn assemble_development_request(
             answer.push_str(&context);
         }
         if let Some(answer) = answer {
-            replay.push(ChatMessage::assistant(Some(answer), Vec::new()));
+            messages.push(ChatMessage::assistant(Some(answer), Vec::new()));
         }
-        prior.push((
-            Some(turn.input_text.clone()),
-            images_for(&turn.attachments)?,
-            replay,
-        ));
     }
-    let current_images = images_for(&snapshot.attachments)?;
-    // The comparison includes all selected messages, even when a version is too large to send.
-    let limits = ContextLimits {
-        context_window: None,
-        max_tokens: 0,
+    messages.push(user_message(&snapshot.input_text, &snapshot.attachments)?);
+    let mut conversation = ChatConversation {
+        messages,
+        tools,
+        ..Default::default()
     };
-    let mut conversation = fit_with_notices(
-        frozen,
-        prior,
-        Some(&snapshot.input_text),
-        &current_images,
-        snapshot.project.as_ref(),
-        offer.and_then(|offer| offer.grant),
-        offer.and_then(|offer| offer.agents_md.as_deref()),
-        offer.map(|offer| offer.wires.clone()).unwrap_or_default(),
-        limits,
-        ContextNotices::default(),
-    )
-    .ok_or_else(unavailable)?;
     let request = crate::ai::generative_model::request_body(&frozen.llm, &conversation)
         .map_err(|_| unavailable())?;
     let mut verified = snapshot.request_attachments();
@@ -829,11 +808,7 @@ fn assemble_development_request(
                     continue;
                 };
                 let record = verified.next().ok_or_else(unavailable)?;
-                let image = images
-                    .iter()
-                    .find(|image| image.record == *record)
-                    .map(|image| &image.image)
-                    .ok_or_else(unavailable)?;
+                let image = image_for(record)?;
                 if !matches!(image.part(), ContentPartWire::ImageUrl { image_url: expected } if expected == *image_url)
                 {
                     return Err(unavailable());

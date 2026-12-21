@@ -4,8 +4,8 @@ use crate::db::entities::{
     DependencyCondition, DependencyState, FrozenDecisionConfig, FrozenExecutionConfig,
     GlobalCompactionSettings, JobClosing, JobLifecycle, JobOutputRecord, JobSpec,
     MutableContextSelection, MutableJob, MutableJobPhase, MutableJobRecord, NativeSummaryManifest,
-    OutcomeRecord, PoolAllocation, ProjectRecord, RequestNumber, StopProof, SummarizationResult,
-    Timestamp, ToolCallRef,
+    OutcomeKind, OutcomeRecord, PoolAllocation, ProjectRecord, RequestNumber, StopProof,
+    SummarizationResult, Timestamp, ToolCallRef,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +139,13 @@ pub(crate) trait DevelopmentContextRequirements: Send + Sync {
         selected_bytes: usize,
         image_count: usize,
     ) -> bool;
+}
+
+pub(crate) struct TrialJob {
+    pub allocation: PoolAllocation,
+    pub revision: u64,
+    pub outcome: Option<OutcomeKind>,
+    pub needs_settlement: bool,
 }
 
 pub(crate) struct DevelopmentExecutionContext {

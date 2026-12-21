@@ -8,7 +8,7 @@ use crate::db::entities::{
     MutableJobPhase, OutcomeKind, ProfileId, RequestFingerprint, SpeechPace, SpeechParameters,
     SpeechVoice, Submission, SubmissionKey, Violation,
 };
-use crate::db::{DatabaseError, DatabaseHandle};
+use crate::db::{ChatCatalog, DatabaseError, DatabaseHandle};
 
 pub(super) const MAX_BODY: usize = 32 * 1024;
 pub(super) const INVALID_BODY: Refusal = Refusal::new(
@@ -50,7 +50,9 @@ pub(super) async fn models(
     database: &DatabaseHandle,
     before: Option<ConfigId>,
 ) -> Result<Value, Refusal> {
-    let page = database.speech_models(before).await?;
+    let page = database
+        .available_models(ChatCatalog::Speech, before)
+        .await?;
     let models: Vec<_> = page
         .records
         .into_iter()

@@ -1,8 +1,10 @@
 use super::codec::TAG_APPROVAL;
 use super::{StorageError, TxRead, approvals};
 use crate::db::entities::{
-    Actor, Appended, ApprovalDecision, ApprovalRecord, ChildNoticeDrop, ChildNoticeKind, JobId,
-    Origin, OutcomeKind, ToolCallRefusal, ToolEffect, ToolEvidenceRecord,
+    Actor, Appended, ApprovalDecision, ApprovalRecord, AutomaticToolAnswer, ChildNoticeDrop,
+    ChildNoticeKind, CommandOwner, CommandStatus, JobId, Origin, OutcomeKind, ProjectCommand,
+    ProjectRecord, ToolCallRefusal, ToolEffect, ToolEvidenceRecord, ToolPayload,
+    validate_project_command, validate_project_commands,
 };
 use crate::db::entities::{
     ExecutionEventKind, MessageBody, Recorded, ToolCallRef, ToolDecision, ToolOutcome, Violation,
@@ -327,7 +329,7 @@ impl Batch {
     fn command_project(
         &mut self,
         conversation: JobId,
-    ) -> Result<Option<crate::db::entities::ProjectRecord>, BatchError> {
+    ) -> Result<Option<ProjectRecord>, BatchError> {
         let row = self.require_mutable_conversation(conversation)?;
         match row.project {
             Some(project) => self.require_project_record(project).map(Some),
@@ -335,15 +337,34 @@ impl Batch {
         }
     }
 
+    fn unattended_project(
+        &mut self,
+        mut conversation: JobId,
+        name: &str,
+    ) -> Result<Option<ProjectRecord>, BatchError> {
+        for _ in 0..=crate::db::entities::MAX_JOB_DEPTH {
+            let row = self.require_mutable_conversation(conversation)?;
+            if let Some(project) = row.project {
+                let project = self.require_project_record(project)?;
+                return Ok(project.decision_policy().is_unattended().then_some(project));
+            }
+            if name == "workspace_request_command" {
+                return Ok(None);
+            }
+            match row.parent_id {
+                Some(parent) => conversation = parent,
+                None => return Ok(None),
+            }
+        }
+        self.corrupted("conversation ancestry exceeds the hard depth limit".into())
+    }
+
     fn command_input(
         &mut self,
         call: &crate::db::entities::ToolEvidenceRecord,
         project: &crate::db::entities::ProjectRecord,
     ) -> Result<Option<crate::db::entities::CommandGrantInput>, BatchError> {
-        use crate::db::entities::{
-            CommandGrantInput, CommandOwner, CommandStatus, ProjectCommand,
-            validate_project_commands,
-        };
+        use crate::db::entities::CommandGrantInput;
         let Some(admission) = call.decision.fact.stored_admission() else {
             return Ok(None);
         };
@@ -357,9 +378,7 @@ impl Batch {
             ) else {
                 return Ok(None);
             };
-            if validate_project_commands(std::slice::from_ref(&input.command)).is_err()
-                || input.reason.len() > 4096
-            {
+            if validate_project_command(&input.command).is_err() || input.reason.len() > 4096 {
                 return Ok(None);
             }
             return Ok(Some(input));
@@ -417,38 +436,44 @@ impl Batch {
         call: &crate::db::entities::ToolEvidenceRecord,
         conversation: JobId,
     ) -> Result<Option<String>, BatchError> {
-        use crate::db::entities::{CommandOwner, Violation, validate_project_commands};
         let Some(mut project) = self.command_project(conversation)? else {
             return Ok(None);
         };
         let Some(input) = self.command_input(call, &project)? else {
             return Ok(None);
         };
-        let registered = if call.name == "workspace_request_command" {
-            let mut command = input.command;
-            command.owner = CommandOwner::User;
-            command.proposal = None;
-            let name = command.name.clone();
-            if let Some(index) = project
-                .commands
-                .iter()
-                .position(|prior| prior.name == command.name)
-            {
-                project.commands[index] = command;
-            } else {
-                project.commands.push(command);
-            }
-            Some(name)
-        } else if let Some(command) = project
+        if call.name == "workspace_request_command" {
+            let name = input.command.name.clone();
+            self.register_project_command(project, input.command)?;
+            return Ok(Some(name));
+        }
+        if let Some(command) = project
             .commands
             .iter_mut()
             .find(|command| command.name == input.command.name)
         {
             command.owner = CommandOwner::User;
-            None
+            self.save_project_update(project)?;
+        }
+        Ok(None)
+    }
+
+    fn register_project_command(
+        &mut self,
+        mut project: ProjectRecord,
+        mut command: ProjectCommand,
+    ) -> Result<(), BatchError> {
+        command.owner = CommandOwner::User;
+        command.proposal = None;
+        if let Some(prior) = project
+            .commands
+            .iter_mut()
+            .find(|prior| prior.name == command.name)
+        {
+            *prior = command;
         } else {
-            return Ok(None);
-        };
+            project.commands.push(command);
+        }
         if let Err(reason) = validate_project_commands(&project.commands) {
             return self.reject(Violation::InvalidValue(
                 match reason {
@@ -460,7 +485,7 @@ impl Batch {
             ));
         }
         self.save_project_update(project)?;
-        Ok(registered)
+        Ok(())
     }
 
     pub(crate) fn void_approvals(
@@ -519,16 +544,94 @@ impl Batch {
 }
 
 impl Batch {
+    fn answer_unattended_tool(
+        &mut self,
+        proof: &crate::db::handoff::DevelopmentWriteProof,
+        conversation: JobId,
+        record: &ToolEvidenceRecord,
+        project: ProjectRecord,
+    ) -> Result<AutomaticToolAnswer, BatchError> {
+        if matches!(
+            record.decision.fact,
+            ToolDecision::Refused(ToolCallRefusal::NoDecider)
+        ) {
+            let reason = match record.name.as_str() {
+                "job_dispatch" => {
+                    "This request needs a target selection. Use job_plan or an existing worker to continue without waiting."
+                }
+                _ => {
+                    "This request needs an answer. Continue with the available information or report what is missing."
+                }
+            };
+            return Ok(AutomaticToolAnswer {
+                value: serde_json::json!({"refused": "no_decider", "reason": reason}).to_string(),
+                temporary_command: None,
+            });
+        }
+        let answer = if record.name == "workspace_request_command" {
+            let Some(input) = self.command_input(record, &project)? else {
+                return self.reject(Violation::InvalidValue(
+                    "command",
+                    "invalid project command",
+                ));
+            };
+            let mut command = input.command;
+            if project.commands.iter().any(|prior| {
+                prior.name == command.name
+                    && (prior.status != CommandStatus::Allowed || prior.argv != command.argv)
+            }) {
+                return self.reject(Violation::InvalidValue(
+                    "command",
+                    "the request conflicts with an existing project command",
+                ));
+            }
+            command.owner = CommandOwner::Decision;
+            AutomaticToolAnswer {
+                value: serde_json::json!({
+                    "approved": command.name,
+                    "next": "Call workspace_run_command with this name and no extra arguments in the current turn."
+                })
+                .to_string(),
+                temporary_command: Some(command),
+            }
+        } else {
+            let Some(message) = self.perform_decided_job_call(
+                record.call,
+                conversation,
+                record,
+                &ApprovalDecision::Approved,
+            )?
+            else {
+                return self.reject(Violation::InvalidValue(
+                    "tool",
+                    "no automatic approval is available",
+                ));
+            };
+            AutomaticToolAnswer {
+                value: serde_json::json!({"approved": true, "message": message}).to_string(),
+                temporary_command: None,
+            }
+        };
+        self.tool_outcome(
+            proof,
+            record.call,
+            ToolOutcome::Completed {
+                result: ToolPayload::new(answer.value.clone()),
+            },
+        )?;
+        Ok(answer)
+    }
+
     pub(crate) fn tool_decide(
         &mut self,
         proof: &crate::db::handoff::DevelopmentWriteProof,
         evidence: crate::db::entities::ToolEvidence,
-    ) -> Result<(), BatchError> {
+    ) -> Result<Option<AutomaticToolAnswer>, BatchError> {
         let crate::db::entities::ToolEvidence {
             call,
             tool_call_id,
             name,
-            decision,
+            mut decision,
             spawns,
         } = evidence;
         let (tool_call_id, name) = (tool_call_id.as_str(), name.as_str());
@@ -543,10 +646,30 @@ impl Batch {
             self.require_planning_decision_satisfied(call)?;
         }
         let conversation = self.turn_conversation(call.job)?;
+        let unattended = if matches!(
+            decision,
+            ToolDecision::AwaitingApproval(_) | ToolDecision::AwaitingAnswer(_)
+        ) {
+            self.unattended_project(conversation, name)?
+        } else {
+            None
+        };
         if name == "job_plan"
             && let ToolDecision::AwaitingAnswer(admission) = &decision
         {
             self.check_routed_plan(call, admission.arguments.as_str())?;
+        }
+        if unattended.is_some() {
+            decision = match decision {
+                ToolDecision::AwaitingApproval(admission) => ToolDecision::Admitted(admission),
+                ToolDecision::AwaitingAnswer(admission) if name == "job_plan" => {
+                    ToolDecision::Admitted(admission)
+                }
+                ToolDecision::AwaitingAnswer(_) => {
+                    ToolDecision::Refused(ToolCallRefusal::NoDecider)
+                }
+                ToolDecision::Admitted(_) | ToolDecision::Refused(_) => decision,
+            };
         }
         if name == "job_ask_parent"
             && let ToolDecision::AwaitingAnswer(admission) = &decision
@@ -674,6 +797,12 @@ impl Batch {
                 completed: false,
             },
         )?;
+        self.probe = Some(Probe::ToolCall(call));
+        if let Some(project) = unattended {
+            return self
+                .answer_unattended_tool(proof, conversation, &record, project)
+                .map(Some);
+        }
         if matches!(
             record.decision.fact,
             ToolDecision::AwaitingApproval(_) | ToolDecision::AwaitingAnswer(_)
@@ -684,8 +813,7 @@ impl Batch {
                 self.insert(OPEN_APPROVALS, approvals::open_key(conversation, call), 0)?;
             }
         }
-        self.probe = Some(Probe::ToolCall(call));
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) fn record_command_group(

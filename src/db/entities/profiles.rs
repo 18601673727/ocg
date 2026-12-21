@@ -38,12 +38,6 @@ impl LlmTransport {
         }
     }
 
-    pub(crate) const fn execution_refusal(self) -> Option<&'static str> {
-        match self {
-            Self::OpenAiChatCompletions | Self::OpenAiResponses | Self::AnthropicMessages => None,
-        }
-    }
-
     pub(crate) fn effective_endpoint(self, configured: Option<&str>) -> &str {
         configured.unwrap_or(match self {
             Self::OpenAiChatCompletions | Self::OpenAiResponses => "https://api.openai.com/v1",
@@ -231,7 +225,8 @@ pub struct DiscoveredModel {
     pub reasoning_efforts: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, ts_rs::TS)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(default, deny_unknown_fields)]
 pub struct LlmParameters {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
@@ -358,8 +353,10 @@ impl Default for AgentConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS,
+)]
+#[serde(default, deny_unknown_fields)]
 pub struct DecisionLimits {
     pub max_input_tokens_per_request: Option<u32>,
     pub max_output_tokens_per_request: Option<u32>,
@@ -582,9 +579,6 @@ impl FrozenExecutionConfig {
     }
 
     pub fn provider_refusal(&self) -> Option<&'static str> {
-        if let Some(reason) = self.llm.provider.transport.execution_refusal() {
-            return Some(reason);
-        }
         if self.llm.config.context_window.is_none() {
             return Some("native execution requires the Model to declare a context window");
         }

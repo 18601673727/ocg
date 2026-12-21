@@ -21,6 +21,35 @@ pub trait ProviderOutputSink {
         text: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), OutputSinkError>> + 'a>>;
 
+    fn append_observed<'a>(
+        &'a mut self,
+        observation: ProviderObservation,
+        kind: IntermediateOutputKind,
+        part: (u32, u32),
+        text: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OutputSinkError>> + 'a>> {
+        Box::pin(async move {
+            self.observe(observation).await;
+            self.append(kind, part, text).await
+        })
+    }
+
+    fn finish_stream<'a>(
+        &'a mut self,
+        observation: ProviderObservation,
+        kind: IntermediateOutputKind,
+        part: (u32, u32),
+        text: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OutputSinkError>> + 'a>> {
+        if !text.is_empty() {
+            return self.append_observed(observation, kind, part, text);
+        }
+        Box::pin(async move {
+            self.observe(observation).await;
+            Ok(())
+        })
+    }
+
     fn sending<'a>(
         &'a mut self,
         _body: &'a Value,

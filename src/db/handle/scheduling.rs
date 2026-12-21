@@ -196,35 +196,20 @@ impl DatabaseHandle {
         context: entities::ComposerContextId,
         job: entities::JobId,
     ) -> Result<entities::NativeStopRequest, DatabaseError> {
-        let stops = self.native_stops();
-        self.submit(|reply| {
-            Command::custom(
-                (context, job),
-                reply,
-                |_| 8192,
-                move |(context, job), reply, database, operation, commit| {
-                    let (outcome, declined) =
-                        redb::run_batch_declinable(database, operation.epoch, commit, |batch| {
-                            batch.native_stops = Some(stops);
-                            batch.require_mutable_job_context(context, job)?;
-                            let result = batch.request_native_stop(job)?;
-                            Ok(match result {
-                                entities::NativeStopRequest::AlreadyRequested(_) => Break(result),
-                                entities::NativeStopRequest::EndedBeforeStart { .. }
-                                | entities::NativeStopRequest::Requested(_) => Continue(result),
-                            })
-                        });
-                    settle(
-                        operation,
-                        commit,
-                        OperationKind::StopTurn,
-                        reply,
-                        outcome,
-                        declined,
-                    )
-                },
-            )
-        })
+        self.write_declinable(
+            (context, job),
+            |_| 8192,
+            OperationKind::StopTurn,
+            |batch, (context, job)| {
+                batch.require_mutable_job_context(context, job)?;
+                let result = batch.request_native_stop(job)?;
+                Ok(match result {
+                    entities::NativeStopRequest::AlreadyRequested(_) => Break(result),
+                    entities::NativeStopRequest::EndedBeforeStart { .. }
+                    | entities::NativeStopRequest::Requested(_) => Continue(result),
+                })
+            },
+        )
         .await
     }
 
@@ -250,7 +235,16 @@ impl DatabaseHandle {
         before: Option<ExecutorId>,
         limit: usize,
     ) -> Result<CursorPage<AllocationExecutor, ExecutorId>, DatabaseError> {
-        self.read(move |database| redb::read_executors(database, before, limit))
+        self.read(move |database| redb::read_executors(database, before, limit, false))
+            .await
+    }
+
+    pub(crate) async fn dispatch_executors(
+        &self,
+        before: Option<ExecutorId>,
+        limit: usize,
+    ) -> Result<CursorPage<AllocationExecutor, ExecutorId>, DatabaseError> {
+        self.read(move |database| redb::read_executors(database, before, limit, true))
             .await
     }
 
@@ -432,13 +426,13 @@ impl DatabaseHandle {
         Ok(Some(policy))
     }
 
-    pub(crate) async fn claim_due_recurrences(
+    pub(crate) async fn prepare_dispatch(
         &self,
         limit: usize,
-    ) -> Result<Option<std::time::Duration>, DatabaseError> {
-        let next = self.preflight_write(redb::read_recurrence_delay).await?;
+    ) -> Result<(Option<std::time::Duration>, usize), DatabaseError> {
+        let (next, ready) = self.preflight_write(redb::read_dispatch_state).await?;
         if next != Some(std::time::Duration::ZERO) || limit == 0 {
-            return Ok(next);
+            return Ok((next, ready));
         }
         let stops = self.native_stops();
         self.submit(|reply| {
@@ -461,5 +455,7 @@ impl DatabaseHandle {
             )
         })
         .await
+        // The claim may have queued work after the read snapshot.
+        .map(|next| (next, limit))
     }
 }

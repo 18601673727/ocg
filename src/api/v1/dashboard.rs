@@ -124,10 +124,11 @@ pub(super) struct ObservationQuery {
 }
 
 impl ObservationQuery {
-    pub(super) fn page(&self, after: Option<String>) -> Result<Self, Refusal> {
-        let mut page = self.clone();
-        page.after = after.map(|value| cursor(&value)).transpose()?;
-        Ok(page)
+    pub(super) fn page(&self, after: Option<ObservationCursor>) -> Self {
+        Self {
+            after,
+            ..self.clone()
+        }
     }
 
     pub(super) fn parse(query: &str) -> Result<Self, Refusal> {
@@ -198,18 +199,22 @@ pub(crate) struct UsageView {
     next_after: Option<String>,
 }
 
-pub(super) async fn usage(shared: &Shared, query: ObservationQuery) -> Result<Reply, Refusal> {
+pub(super) async fn usage(
+    shared: &Shared,
+    query: ObservationQuery,
+) -> Result<(Reply, Option<ObservationCursor>), Refusal> {
     let page = shared
         .database
         .metrics(query.filter, query.after, query.limit)
         .await?;
-    bounded(
+    let reply = bounded(
         shared,
         envelope(serde_json::json!(UsageView {
             observations: page.records.iter().map(usage_record).collect(),
             next_after: next_cursor(page.next)?,
         })),
-    )
+    )?;
+    Ok((reply, page.next))
 }
 
 fn usage_record(record: &MetricsRecord) -> UsageObservationView {
@@ -695,18 +700,19 @@ pub(crate) struct AvailabilityView {
 pub(super) async fn availability(
     shared: &Shared,
     query: ObservationQuery,
-) -> Result<Reply, Refusal> {
+) -> Result<(Reply, Option<ObservationCursor>), Refusal> {
     let page = shared
         .database
         .availability_stats(query.filter, query.after, query.limit)
         .await?;
-    bounded(
+    let reply = bounded(
         shared,
         envelope(serde_json::json!(AvailabilityView {
             observations: page.records.iter().map(availability_record).collect(),
             next_after: next_cursor(page.next)?,
         })),
-    )
+    )?;
+    Ok((reply, page.next))
 }
 
 fn availability_record(record: &AvailabilityStatRecord) -> AvailabilityObservationView {

@@ -17,8 +17,8 @@ use super::validation::{
 use super::wire::ProfileRequest;
 use crate::db::entities::{
     AgentCapability, AgentConfig, Config, ConfigBody, ConfigId, ConfigKind, ConfigRecord,
-    DecisionAgentConfig, DecisionCapability, DecisionLimits, DecisionProtocol, LlmParameters,
-    LlmTransport, ModelCapability, ProfileId, Violation,
+    DecisionAgentConfig, DecisionCapability, DecisionProtocol, LlmTransport, ModelCapability,
+    ProfileId, Violation,
 };
 use crate::db::mutations::{ModelProfileDefinition, ModelProfileSave, ProfileCredentialRef};
 use crate::db::{DatabaseError, DatabaseHandle};
@@ -271,15 +271,7 @@ pub(crate) async fn save_profile(
                     protocol,
                     model,
                     context_window,
-                    parameters: LlmParameters {
-                        temperature: parameters.temperature,
-                        top_p: parameters.top_p,
-                        max_tokens: parameters.max_tokens,
-                        reasoning_effort: parameters.reasoning_effort,
-                        max_completion_tokens: parameters.max_completion_tokens,
-                        presence_penalty: parameters.presence_penalty,
-                        frequency_penalty: parameters.frequency_penalty,
-                    },
+                    parameters,
                     declared_capabilities: capabilities,
                 },
             )
@@ -370,17 +362,11 @@ pub(crate) async fn save_profile(
                 DecisionCapability::parse,
                 INVALID_DECISION_CAPABILITIES,
             )?;
-            let decision_limits = DecisionLimits {
-                max_input_tokens_per_request: limits.max_input_tokens_per_request,
-                max_output_tokens_per_request: limits.max_output_tokens_per_request,
-                max_input_tokens_per_question: limits.max_input_tokens_per_question,
-                max_output_tokens_per_question: limits.max_output_tokens_per_question,
-            };
             for value in [
-                decision_limits.max_input_tokens_per_request,
-                decision_limits.max_output_tokens_per_request,
-                decision_limits.max_input_tokens_per_question,
-                decision_limits.max_output_tokens_per_question,
+                limits.max_input_tokens_per_request,
+                limits.max_output_tokens_per_request,
+                limits.max_input_tokens_per_question,
+                limits.max_output_tokens_per_question,
             ] {
                 if value.is_some_and(|value| value == 0 || value > 1_000_000) {
                     return Err(INVALID_DECISION_LIMITS);
@@ -388,12 +374,12 @@ pub(crate) async fn save_profile(
             }
             for (question, request) in [
                 (
-                    decision_limits.max_input_tokens_per_question,
-                    decision_limits.max_input_tokens_per_request,
+                    limits.max_input_tokens_per_question,
+                    limits.max_input_tokens_per_request,
                 ),
                 (
-                    decision_limits.max_output_tokens_per_question,
-                    decision_limits.max_output_tokens_per_request,
+                    limits.max_output_tokens_per_question,
+                    limits.max_output_tokens_per_request,
                 ),
             ] {
                 if question
@@ -422,7 +408,7 @@ pub(crate) async fn save_profile(
                 |model| ModelProfileDefinition::Decision {
                     protocol: decision_protocol,
                     model,
-                    limits: decision_limits,
+                    limits,
                     declared_capabilities: capabilities,
                 },
             )

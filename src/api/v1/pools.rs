@@ -310,35 +310,20 @@ const ALLOCATION_INDEX_INCONSISTENT: Refusal = Refusal::new(
 );
 
 pub(super) fn allocations_query(query: &str) -> Result<(Option<(u128, u128)>, usize), Refusal> {
-    let (mut after, mut limit) = (None, None);
-    if !query.is_empty() {
-        for pair in query.split('&') {
-            let (key, value) = pair.split_once('=').ok_or(INVALID_REQUEST)?;
-            match key {
-                "after" if after.is_none() => {
-                    let cursor = value
-                        .split_once('.')
-                        .and_then(|(executor, job)| {
-                            Some((
-                                crate::db::entities::parse_entity_id(executor)?,
-                                crate::db::entities::parse_entity_id(job)?,
-                            ))
-                        })
-                        .ok_or(INVALID_CURSOR)?;
-                    after = Some(cursor);
-                }
-                "limit" if limit.is_none() => {
-                    limit = Some(
-                        super::decimal::<usize>(value)
-                            .filter(|limit| (1..=catalog::MAX_CONVERSATION_PAGE).contains(limit))
-                            .ok_or(INVALID_REQUEST)?,
-                    );
-                }
-                _ => return Err(INVALID_REQUEST),
-            }
-        }
-    }
-    Ok((after, limit.unwrap_or(ALLOCATIONS_DEFAULT_PAGE)))
+    catalog::page_query_with(
+        query,
+        "after",
+        |value| {
+            let (executor, job) = value.split_once('.').ok_or(INVALID_CURSOR)?;
+            Ok((
+                crate::db::entities::parse_entity_id(executor).ok_or(INVALID_CURSOR)?,
+                crate::db::entities::parse_entity_id(job).ok_or(INVALID_CURSOR)?,
+            ))
+        },
+        ALLOCATIONS_DEFAULT_PAGE,
+        catalog::MAX_CONVERSATION_PAGE,
+        |_, _| Err(INVALID_REQUEST),
+    )
 }
 
 const ALLOCATIONS_DEFAULT_PAGE: usize = 20;

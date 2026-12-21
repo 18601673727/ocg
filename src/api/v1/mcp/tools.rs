@@ -1,15 +1,14 @@
 use std::time::Duration;
 
-use ntex::util::{Either, select};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::super::{Shared, mutable_jobs, speech, submissions};
-use crate::db::DatabaseError;
 use crate::db::entities::{
     AllocationPhase, ConfigId, ContentDigest, JobId, OutcomeKind, ProfileId, RequestFingerprint,
     Submission, SubmissionKey,
 };
+use crate::db::{ChatCatalog, DatabaseError, JobChange};
 
 pub(super) enum ToolCallError {
     UnknownTool,
@@ -203,7 +202,10 @@ fn content(value: Value) -> Value {
 }
 
 async fn list_models(shared: &Shared, before: Option<ConfigId>) -> Result<Value, ToolCallError> {
-    let page = shared.database.mcp_chat_models(before).await?;
+    let page = shared
+        .database
+        .available_models(ChatCatalog::Mcp, before)
+        .await?;
     let models: Vec<_> = page
         .records
         .into_iter()
@@ -271,8 +273,7 @@ async fn result(
     offset: usize,
 ) -> Result<Value, ToolCallError> {
     let database = &shared.database;
-    let outputs = database.subscribe_outputs(job);
-    let catalog = database.subscribe_catalog();
+    let changes = database.subscribe_job(job);
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     loop {
         let item = database
@@ -317,9 +318,11 @@ async fn result(
         if remaining.is_zero() {
             return Ok(content(json!({"request_id": request_id, "state": state})));
         }
-        if let Ok(Either::Left(Err(_)) | Either::Right(Err(_))) =
-            ntex::time::timeout(remaining, select(outputs.changed(), catalog.changed())).await
-        {
+        let refresh = async {
+            while let JobChange::Sequence(_) = changes.changed().await? {}
+            Ok::<_, flume::RecvError>(())
+        };
+        if let Ok(Err(_)) = ntex::time::timeout(remaining, refresh).await {
             return Err(ToolCallError::Execution(
                 "Model job updates are unavailable".to_owned(),
             ));

@@ -1,6 +1,7 @@
 use crate::db::entities::identity::{JobId, RequestEventId};
 use crate::db::entities::{
-    AvailabilityStat, Measurements, RequestEligibility, RequestNumber, Timestamp, UsageFinality,
+    AvailabilityStat, JobOutput, Measurements, Metrics, RequestEligibility, RequestNumber,
+    Timestamp, UsageFinality,
 };
 use serde_json::Value;
 use std::fmt;
@@ -43,6 +44,26 @@ pub struct SentRequest {
     pub(crate) required_messages: Vec<ContentDigest>,
 }
 
+#[derive(Clone)]
+pub(crate) struct StreamUsage {
+    pub metrics: Metrics,
+    pub output: Option<(u32, JobOutput)>,
+}
+
+pub(crate) enum AnswerUsage {
+    Stream(StreamUsage),
+    Decision { metrics: Metrics, expected_seq: u32 },
+}
+
+impl AnswerUsage {
+    pub(crate) fn metrics(&self) -> &Metrics {
+        match self {
+            Self::Stream(usage) => &usage.metrics,
+            Self::Decision { metrics, .. } => metrics,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProviderAnswer {
     pub stat: AvailabilityStat,
@@ -51,12 +72,12 @@ pub struct ProviderAnswer {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub struct ProviderRequestRecord {
-    pub messages: Vec<Value>,
-    pub tools: Option<Value>,
-    pub parameters: Value,
+pub struct ProviderRequestRecord<T = Value> {
+    pub messages: Vec<T>,
+    pub tools: Option<T>,
+    pub parameters: T,
     pub dropped_turns: u32,
-    pub response: Option<Value>,
+    pub response: Option<T>,
 }
 
 #[derive(

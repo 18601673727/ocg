@@ -1,26 +1,7 @@
 use super::super::contracts::{CompactionPolicyInput, OutboundHeaderInput, OutboundHeaderView};
-use crate::db::entities::{AgentCapability, LlmParameters};
+use crate::db::entities::{AgentCapability, DecisionLimits, LlmParameters};
 use serde::Deserialize;
 use std::collections::BTreeSet;
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ParametersInput {
-    #[serde(default)]
-    pub(super) temperature: Option<f64>,
-    #[serde(default)]
-    pub(super) top_p: Option<f64>,
-    #[serde(default)]
-    pub(super) max_tokens: Option<u32>,
-    #[serde(default)]
-    pub(super) reasoning_effort: Option<String>,
-    #[serde(default)]
-    pub(super) max_completion_tokens: Option<u32>,
-    #[serde(default)]
-    pub(super) presence_penalty: Option<f64>,
-    #[serde(default)]
-    pub(super) frequency_penalty: Option<f64>,
-}
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -43,7 +24,7 @@ pub(super) enum ProfileRequest {
         #[serde(default)]
         declared_capabilities: Vec<String>,
         #[serde(default)]
-        parameters: ParametersInput,
+        parameters: LlmParameters,
         #[serde(default)]
         headers: Option<Vec<OutboundHeaderInput>>,
         #[serde(default)]
@@ -78,7 +59,7 @@ pub(super) enum ProfileRequest {
         #[serde(default)]
         declared_capabilities: Vec<String>,
         #[serde(default)]
-        limits: DecisionLimitInput,
+        limits: DecisionLimits,
         #[serde(default)]
         headers: Option<Vec<OutboundHeaderInput>>,
         #[serde(default)]
@@ -95,19 +76,6 @@ pub(super) enum ProfileRequest {
         #[serde(default)]
         expected_edit_seq: Option<u32>,
     },
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub(super) struct DecisionLimitInput {
-    #[serde(default)]
-    pub(super) max_input_tokens_per_request: Option<u32>,
-    #[serde(default)]
-    pub(super) max_output_tokens_per_request: Option<u32>,
-    #[serde(default)]
-    pub(super) max_input_tokens_per_question: Option<u32>,
-    #[serde(default)]
-    pub(super) max_output_tokens_per_question: Option<u32>,
 }
 
 pub(crate) fn optional_value<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -168,15 +136,6 @@ pub(crate) struct ManagedAgentView {
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
-#[ts(rename = "DecisionLimits")]
-pub(crate) struct DecisionLimitsView {
-    pub(super) max_input_tokens_per_request: Option<u32>,
-    pub(super) max_output_tokens_per_request: Option<u32>,
-    pub(super) max_input_tokens_per_question: Option<u32>,
-    pub(super) max_output_tokens_per_question: Option<u32>,
-}
-
-#[derive(serde::Serialize, ts_rs::TS)]
 #[ts(rename = "DecisionProfile")]
 pub(crate) struct DecisionProfileView {
     pub(super) id: String,
@@ -189,7 +148,7 @@ pub(crate) struct DecisionProfileView {
     pub(super) has_credential: bool,
     pub(super) headers: Vec<OutboundHeaderView>,
     pub(super) declared_capabilities: Vec<String>,
-    pub(super) limits: DecisionLimitsView,
+    pub(super) limits: DecisionLimits,
     pub(super) editable: bool,
     pub(super) created_at_us: i64,
     pub(super) updated_at_us: i64,

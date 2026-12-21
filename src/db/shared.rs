@@ -1,7 +1,7 @@
 use super::ObservationChange;
 use crate::db::attachments::{AttachmentStore, Reclamation, StoreError};
 use crate::db::commands::{Maintenance, Message};
-use crate::db::entities::{ContentDigest, OperationId};
+use crate::db::entities::{ContentDigest, JobId, OperationId};
 use crate::db::errors::{DatabaseError, MaintenanceError};
 use crate::db::protection::{ProtectionCell, ProtectionLock};
 use crate::db::redb;
@@ -64,7 +64,8 @@ pub(super) fn admitted(admission: &Admission) -> Result<(), DatabaseError> {
 
 pub(super) struct Shared {
     pub(super) data_directory: DataDirectory,
-    pub(super) output_changes: crate::support::notification::KeyedNotifications<u128>,
+    pub(super) job_changes:
+        crate::support::notification::KeyedNotifications<JobId, crate::db::JobChange>,
     pub(super) generative_config_changes: crate::support::notification::Notifications,
     pub(super) catalog_changes: crate::support::notification::Notifications,
     pub(super) observation_changes: crate::support::notification::Journal<ObservationChange>,
@@ -75,6 +76,7 @@ pub(super) struct Shared {
     pub(super) update_pauses: AtomicUsize,
     pub(super) database: RwLock<Option<Opened>>,
     pub(super) staging: RwLock<()>,
+    pub(super) read_activity: AtomicBool,
     pub(super) epoch: AtomicU64,
     pub(super) next_operation: AtomicU64,
     pub(super) durable_commits: AtomicU64,
@@ -283,6 +285,7 @@ impl Drop for ReadWorkerExit {
 
 pub(super) fn serve_reads(shared: &Shared, receiver: &flume::Receiver<ReadMessage>) {
     while let Ok(ReadMessage::Run(read)) = receiver.recv() {
+        shared.read_activity.store(true, Ordering::Relaxed);
         let _staging = shared
             .staging
             .read()

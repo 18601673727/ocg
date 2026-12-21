@@ -536,7 +536,9 @@ pub(super) fn route(
         }
         ["jobs", job, "history"] => get(&|| {
             let job = job_id(job)?;
-            let (after, limit) = jobs::history_query(query)?;
+            let (after, limit) = output_query(query, "after", |value| {
+                decimal::<u64>(value).ok_or(INVALID_REQUEST)
+            })?;
             Ok(Route::JobHistory { job, after, limit })
         }),
         ["jobs", job, "state"] => get(&|| {
@@ -606,7 +608,9 @@ pub(super) fn route(
         }
         ["jobs", job, "outputs"] => get(&|| {
             let job = job_id(job)?;
-            let (after_seq, limit) = output_query(query)?;
+            let (after_seq, limit) = output_query(query, "after_seq", |value| {
+                decimal::<i64>(value).ok_or(INVALID_REQUEST)
+            })?;
             Ok(Route::Outputs {
                 job,
                 after_seq,
@@ -615,7 +619,7 @@ pub(super) fn route(
         }),
         ["jobs", job, "tools"] => get(&|| {
             let job = job_id(job)?;
-            let (after, limit) = tools::tools_query(query)?;
+            let (after, limit) = output_query(query, "after", tools::parse_tool_cursor)?;
             Ok(Route::Tools { job, after, limit })
         }),
         ["jobs", job, "tools", request, index] if query.is_empty() => get(&|| {
@@ -786,27 +790,19 @@ pub(super) fn job_id(text: &str) -> Result<JobId, Refusal> {
         .ok_or(INVALID_REQUEST)
 }
 
-pub(super) fn output_query(query: &str) -> Result<(Option<i64>, usize), Refusal> {
-    let (mut after_seq, mut limit) = (None, None);
-    if !query.is_empty() {
-        for pair in query.split('&') {
-            let (key, value) = pair.split_once('=').ok_or(INVALID_REQUEST)?;
-            let slot = match key {
-                "after_seq" if after_seq.is_none() => {
-                    after_seq = Some(decimal::<i64>(value).ok_or(INVALID_REQUEST)?);
-                    continue;
-                }
-                "limit" if limit.is_none() => &mut limit,
-                _ => return Err(INVALID_REQUEST),
-            };
-            *slot = Some(
-                decimal::<usize>(value)
-                    .filter(|limit| (1..=MAX_OUTPUT_PAGE).contains(limit))
-                    .ok_or(INVALID_REQUEST)?,
-            );
-        }
-    }
-    Ok((after_seq, limit.unwrap_or(DEFAULT_OUTPUT_PAGE)))
+fn output_query<T>(
+    query: &str,
+    cursor_key: &str,
+    parse_cursor: impl Fn(&str) -> Result<T, Refusal>,
+) -> Result<(Option<T>, usize), Refusal> {
+    catalog::page_query_with(
+        query,
+        cursor_key,
+        parse_cursor,
+        DEFAULT_OUTPUT_PAGE,
+        MAX_OUTPUT_PAGE,
+        |_, _| Err(INVALID_REQUEST),
+    )
 }
 
 pub(super) async fn respond(
@@ -857,11 +853,15 @@ pub(super) async fn respond(
             catalog::search_conversations(database, page.scope, page.terms, page.before, page.limit)
                 .await
         }
-        Route::Usage(query) => dashboard::usage(shared, query).await,
+        Route::Usage(query) => dashboard::usage(shared, query)
+            .await
+            .map(|(reply, _)| reply),
         Route::UsageSummary(query) => dashboard::usage_summary(shared, query).await,
         Route::UsageRetries(query) => dashboard::usage_retries(shared, query).await,
         Route::ToolStats => dashboard::tool_stats(shared).await,
-        Route::Availability(query) => dashboard::availability(shared, query).await,
+        Route::Availability(query) => dashboard::availability(shared, query)
+            .await
+            .map(|(reply, _)| reply),
         Route::Logs(query) => dashboard::logs(shared, query).await,
         Route::Job(job) => {
             let context = mutable_jobs::optional_context(request)?;
@@ -919,21 +919,6 @@ pub(super) async fn respond(
         } => {
             let reply = catalog::conversation_turns(database, conversation, before, limit).await?;
             catalog::bound_conversation_turns(shared, reply.body)
-        }
-        Route::ProviderRequest(job, request) => {
-            let record = database
-                .provider_request(job, request)
-                .await?
-                .ok_or(NOT_FOUND)?;
-            Ok(Reply::ok(envelope(serde_json::json!({
-                "job": job.to_string(),
-                "request": request.get(),
-                "messages": record.messages,
-                "tools": record.tools,
-                "parameters": record.parameters,
-                "dropped_turns": record.dropped_turns,
-                "response": record.response,
-            }))))
         }
         Route::ProviderResponses {
             job,
@@ -1114,6 +1099,9 @@ pub(super) async fn respond(
         },
         Route::Events { .. } | Route::Subscription(_) => Err(INTERNAL),
         Route::GatewayModels(before) => super::gateway::catalog::models(shared, before).await,
-        Route::AttachmentContent(_) | Route::Mcp | Route::GatewayResponse => Err(INTERNAL),
+        Route::ProviderRequest(..)
+        | Route::AttachmentContent(_)
+        | Route::Mcp
+        | Route::GatewayResponse => Err(INTERNAL),
     }
 }

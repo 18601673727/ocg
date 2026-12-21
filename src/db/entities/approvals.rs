@@ -156,6 +156,11 @@ pub struct ToolEvidence {
     pub spawns: bool,
 }
 
+pub(crate) struct AutomaticToolAnswer {
+    pub(crate) value: String,
+    pub(crate) temporary_command: Option<super::ProjectCommand>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WithheldReason {
     Unserializable,

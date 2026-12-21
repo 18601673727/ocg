@@ -29,17 +29,28 @@ pub(super) struct ChildTurnSettlement {
     changed: bool,
 }
 
+pub(super) fn is_settleable_turn(turn: &MutableJob, spec: &JobSpec) -> bool {
+    !spec.is_chunk_group() && turn.summary_source.is_none()
+}
+
 fn settled_turn(tx: &impl TxRead, id: JobId) -> Result<Option<(JobSpec, OutcomeKind)>, BatchError> {
     let Some(turn) = jobs::mutable_job_in(tx, id)? else {
         return Ok(None);
     };
     let spec = read_conversation_row(tx, turn.parent_id)?
         .ok_or(Violation::NotFound(RecordRef::Job(turn.parent_id)))?;
-    if spec.is_chunk_group() || turn.summary_source.is_some() {
+    if !is_settleable_turn(&turn, &spec) {
         return Ok(None);
     }
     let runtime = state::read(tx, id)?.ok_or(Violation::NotFound(RecordRef::Job(id)))?;
     Ok(runtime.state.outcome.map(|outcome| (spec, outcome.kind)))
+}
+
+pub(super) fn conversation_needs_settlement(
+    tx: &impl TxRead,
+    spec: &JobSpec,
+) -> Result<bool, StorageError> {
+    Ok(spec.parent_id.is_some() || state::require(tx, spec.id)?.lifecycle.closing.is_some())
 }
 
 pub(crate) fn read_child_turns_need_settlement(
@@ -55,7 +66,7 @@ pub(crate) fn read_child_turns_need_settlement(
             // Let the writer return the violation against its authoritative snapshot.
             Err(BatchError(Failure::Rejected(_))) => return Ok(true),
         };
-        if spec.parent_id.is_some() || state::require(&tx, spec.id)?.lifecycle.closing.is_some() {
+        if conversation_needs_settlement(&tx, &spec)? {
             return Ok(true);
         }
     }

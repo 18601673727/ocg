@@ -21,13 +21,21 @@ use serde_json::Value;
 use super::{
     INVALID_REQUEST, JOB_NOT_FOUND, OUTPUT_TOO_LARGE, Refusal, SHUTTING_DOWN, Shared, decimal,
 };
-use crate::db::entities::NativeJobItem;
-use crate::db::entities::{JobId, JobOutputRecord};
+use crate::db::JobChange;
+use crate::db::entities::{JobId, JobOutputRecord, NativeJobItem};
 
 #[derive(serde::Serialize, ts_rs::TS)]
 #[ts(rename = "JobEvent")]
 pub(crate) struct JobEventView {
-    job: super::jobs::JobView,
+    job: JobView,
+}
+
+impl From<NativeJobItem> for JobEventView {
+    fn from(item: NativeJobItem) -> Self {
+        Self {
+            job: mutable_job_view(&item.record, item.allocation.as_ref(), item.updated_at_us),
+        }
+    }
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
@@ -124,27 +132,25 @@ pub(super) async fn open(
     }
     let slot = Slot::take(shared)?;
     let database = &shared.database;
-    let changes = database.subscribe_catalog();
-    let outputs = database.subscribe_outputs(job);
-    let record = database.native_job(job).await?.ok_or(JOB_NOT_FOUND)?;
-    let (page, pieces) = database
-        .job_outputs_with_pieces(job, after_seq, PAGE, Default::default())
-        .await?;
+    let changes = database.subscribe_job(job);
+    let page = database
+        .job_event_page(job, after_seq, PAGE, Default::default())
+        .await?
+        .ok_or(JOB_NOT_FOUND)?;
 
-    if let Some(first) = page.first() {
+    if let Some(first) = page.outputs.first() {
         output_event(shared, job, first)?;
     }
     let now = Instant::now();
     let feed = Feed {
         shared: shared.clone(),
         changes,
-        outputs,
         job,
         cursor: after_seq,
-        drained: page.len() < PAGE,
-        pending: page.into(),
-        pieces,
-        record,
+        drained: page.outputs.len() < PAGE,
+        pending: page.outputs.into(),
+        pieces: page.pieces,
+        view: page.job.into(),
         announced: None,
         ended: false,
         opened: now,
@@ -307,11 +313,10 @@ impl<F: Unpin, N: Future<Output = Option<(Bytes, F)>>> Stream for Body<F, N> {
 
 struct Feed {
     shared: Arc<Shared>,
-    changes: crate::support::notification::Subscription,
-    outputs: crate::support::notification::Subscription,
+    changes: crate::support::notification::Subscription<JobChange>,
     job: JobId,
     cursor: Option<i64>,
-    record: NativeJobItem,
+    view: JobEventView,
     pending: VecDeque<JobOutputRecord>,
     pieces: crate::db::PieceReader,
     drained: bool,
@@ -326,7 +331,6 @@ type Lifecycle = (String, [Option<i64>; 4]);
 
 impl Feed {
     async fn next(mut self) -> Option<(Bytes, Self)> {
-        let database = self.shared.database.clone();
         let limits = self.shared.stream_limits;
         loop {
             if self.ended
@@ -347,44 +351,39 @@ impl Feed {
                     Err(refusal) => self.fail(refusal),
                 };
             }
-            if !self.drained {
-                let pieces = std::mem::take(&mut self.pieces);
-                match database
-                    .job_outputs_with_pieces(self.job, self.cursor, PAGE, pieces)
-                    .await
-                {
-                    Ok((page, pieces)) => {
-                        self.pieces = pieces;
-                        self.drained = page.len() < PAGE;
-                        self.pending = page.into();
+            if self.drained {
+                if self.announced != Some(self.view.job.lifecycle()) {
+                    return self.announce();
+                }
+                if self.view.job.concluded() {
+                    return self.settle();
+                }
+                if self.written.elapsed() >= limits.heartbeat {
+                    return self.send(Bytes::from_static(b": heartbeat\n\n"));
+                }
+                match ntex::time::timeout(limits.heartbeat, self.changes.changed()).await {
+                    Ok(Ok(JobChange::Sequence(seq))) => {
+                        self.view.job.advance_event_seq(seq);
                         continue;
                     }
-                    Err(error) => return self.fail(Refusal::from(error)),
+                    Ok(Ok(JobChange::Refresh)) => {}
+                    Ok(Err(_)) => return None,
+                    Err(_) => return self.send(Bytes::from_static(b": heartbeat\n\n")),
                 }
-            } else if self.announced != Some(self.view().lifecycle()) {
-                return self.announce();
-            } else if self.view().concluded() {
-                return self.settle();
             }
-            if self.written.elapsed() >= limits.heartbeat {
-                return self.send(Bytes::from_static(b": heartbeat\n\n"));
-            }
-            match ntex::time::timeout(
-                limits.heartbeat,
-                ntex::util::select(self.changes.changed(), self.outputs.changed()),
-            )
-            .await
+            self.changes.clear();
+            let pieces = std::mem::take(&mut self.pieces);
+            match self
+                .shared
+                .database
+                .job_event_page(self.job, self.cursor, PAGE, pieces)
+                .await
             {
-                Ok(ntex::util::Either::Left(Ok(())) | ntex::util::Either::Right(Ok(()))) => {}
-                Ok(ntex::util::Either::Left(Err(_)) | ntex::util::Either::Right(Err(_))) => {
-                    return None;
-                }
-                Err(_) => return self.send(Bytes::from_static(b": heartbeat\n\n")),
-            }
-            match database.native_job(self.job).await {
-                Ok(Some(record)) => {
-                    self.record = record;
-                    self.drained = false;
+                Ok(Some(page)) => {
+                    self.pieces = page.pieces;
+                    self.drained = page.outputs.len() < PAGE;
+                    self.pending = page.outputs.into();
+                    self.view = page.job.into();
                 }
                 Ok(None) => return self.fail(JOB_NOT_FOUND),
                 Err(error) => return self.fail(Refusal::from(error)),
@@ -397,23 +396,14 @@ impl Feed {
         Some((event, self))
     }
 
-    fn view(&self) -> JobView {
-        mutable_job_view(
-            &self.record.record,
-            self.record.allocation.as_ref(),
-            self.record.updated_at_us,
-        )
-    }
-
     fn announce(mut self) -> Option<(Bytes, Self)> {
-        let described = self.view();
-        self.announced = Some(described.lifecycle());
-        let data = envelope(serde_json::json!(JobEventView { job: described }));
+        self.announced = Some(self.view.job.lifecycle());
+        let data = envelope(serde_json::json!(&self.view));
         self.send(event("job", &data))
     }
 
     fn settle(mut self) -> Option<(Bytes, Self)> {
-        let described = self.view();
+        let described = &self.view.job;
         self.ended = true;
         let data = envelope(serde_json::json!(SettlementEventView {
             job: self.job.to_string(),

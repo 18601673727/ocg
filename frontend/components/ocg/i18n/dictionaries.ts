@@ -97,11 +97,12 @@ export const en = {
   "chat.composer.approvalThreshold": "Auto-approval threshold",
   "chat.composer.decisionAgent": "Decision agent",
   "chat.composer.defaultDecisionAgent": "Default",
+  "chat.composer.decisionsUnattended": "0% · Unattended",
   "chat.composer.decisionsOff": "100% · Off",
   "chat.composer.selectDecisionProject": "Select a project to adjust auto-approval.",
   "commands.cutoff": "Auto-approval threshold (%)",
   "commands.cutoffHelp":
-    "Higher thresholds require more confidence for automatic approval. At 100%, automatic project decisions are off. Commands with low, missing or unrecognized confidence wait for manual approval. Provider-reported confidence is not a calibrated safety probability.",
+    "At 0%, the project handles requests without waiting for a person. At 100%, automatic project decisions are off. With intermediate thresholds, commands with low, missing or unrecognized confidence wait for manual approval. Provider-reported confidence is not a calibrated safety probability.",
   "commands.manage": "Project decisions",
   "commands.assist": "Enable decision model assistance",
   "commands.description":
@@ -217,7 +218,7 @@ export const en = {
   "context.manual": "Compact now",
   "context.noSettledSource": "No completed conversation turn is available to compact yet.",
   "context.sourceTools":
-    "This conversation contains tool activity that compaction does not yet support. Its original history is unchanged.",
+    "This history has a pending tool approval or an unresolved tool outcome. The original conversation is preserved.",
   "context.sourceAttachment":
     "A source attachment is no longer available; the history was not compacted.",
   "context.sourceLimit":

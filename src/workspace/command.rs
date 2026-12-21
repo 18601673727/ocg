@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -157,7 +157,11 @@ impl Selected {
     }
 }
 
-fn parse(arguments: &Value, commands: &[ProjectCommand]) -> Result<Selected, Refusal> {
+fn parse(
+    arguments: &Value,
+    commands: &[ProjectCommand],
+    temporary_commands: &BTreeMap<String, ProjectCommand>,
+) -> Result<Selected, Refusal> {
     let object = arguments.as_object().ok_or(Refusal::InvalidArguments)?;
     if object
         .keys()
@@ -184,11 +188,11 @@ fn parse(arguments: &Value, commands: &[ProjectCommand]) -> Result<Selected, Ref
     if let Some(preset) = Preset::of(name) {
         return Ok(Selected::Preset(preset));
     }
-    commands
-        .iter()
-        .find(|command| {
-            command.name == name
-                && command.status == crate::db::entities::CommandStatus::Allowed
+    temporary_commands
+        .get(name)
+        .or_else(|| commands.iter().find(|command| command.name == name))
+        .filter(|command| {
+            command.status == crate::db::entities::CommandStatus::Allowed
                 && (command.owner == crate::db::entities::CommandOwner::User
                     || object
                         .get("arguments")
@@ -746,7 +750,7 @@ impl CargoTestCompactor {
     }
 }
 
-fn result(selected: &Selected, argv: &[String], ended: &Ended) -> Value {
+fn result(selected: &Selected, argv: &[String], ended: &Ended, timed_out: bool) -> Value {
     let mut compacted_capture = None;
     let mut compacted_omitted = false;
     if matches!(selected, Selected::Preset(_))
@@ -788,6 +792,12 @@ fn result(selected: &Selected, argv: &[String], ended: &Ended) -> Value {
         });
         if let Some(signal) = ended.finished.status.signal() {
             value["signal"] = json!(signal);
+        }
+        if timed_out {
+            value["timed_out"] = json!(true);
+            value["next"] = json!(
+                "The local command exited after reaching its time limit. Check actual state before retrying it or depending on its result. Continue independent work."
+            );
         }
         if budget == 0 || crate::db::serialized_len(&value).unwrap_or(usize::MAX) <= RESULT_BYTES {
             return value;
@@ -897,8 +907,10 @@ fn reader(
 pub(crate) struct RunCommand {
     workspace: Workspace,
     commands: Vec<ProjectCommand>,
+    temporary_commands: Mutex<BTreeMap<String, ProjectCommand>>,
     environment: CommandEnvironment,
     timeout: Duration,
+    unattended: bool,
 }
 
 impl RunCommand {
@@ -928,13 +940,30 @@ impl RunCommand {
         commands: &[ProjectCommand],
         environment: CommandEnvironment,
         timeout: Duration,
+        unattended: bool,
     ) -> Self {
         Self {
             workspace,
             commands: commands.to_vec(),
+            temporary_commands: Mutex::default(),
             environment,
             timeout,
+            unattended,
         }
+    }
+
+    pub(crate) fn add_temporary_commands(&self, commands: Vec<ProjectCommand>) -> bool {
+        let mut temporary = self
+            .temporary_commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let first = temporary.is_empty();
+        temporary.extend(
+            commands
+                .into_iter()
+                .map(|command| (command.name.clone(), command)),
+        );
+        first
     }
 
     pub(crate) fn stop(
@@ -995,7 +1024,13 @@ impl RunCommand {
 impl RunCommand {
     fn invoke(&self, call: CommandCall, arguments: Value, start: ToolStart) -> CommandFuture<'_> {
         Box::pin(async move {
-            let selected = parse(&arguments, &self.commands).map_err(Failure::from)?;
+            let selected = {
+                let temporary = self
+                    .temporary_commands
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                parse(&arguments, &self.commands, &temporary).map_err(Failure::from)?
+            };
             let mut invocation = self.prepare(&selected).map_err(Failure::from)?;
             invocation.arguments.extend(
                 arguments
@@ -1079,75 +1114,79 @@ impl RunCommand {
                     .remove(&active_id);
             }
             let ended = ended?;
-            if timed_out {
+            if timed_out && !self.unattended {
                 return Err(Failure::from(Uncertainty::TimedOut(self.timeout)).into());
             }
-            Ok(result(&selected, &argv, &ended))
+            Ok(result(&selected, &argv, &ended, timed_out))
         })
     }
 }
 
-pub(crate) fn parameters(commands: &[ProjectCommand]) -> Value {
-    let names = Preset::ALL
-        .map(Preset::name)
-        .into_iter()
-        .chain(
-            commands
-                .iter()
-                .filter(|command| command.status == crate::db::entities::CommandStatus::Allowed)
-                .map(|command| command.name.as_str()),
-        )
-        .collect::<Vec<_>>();
-    let description = Preset::ALL
-        .into_iter()
-        .map(Selected::Preset)
-        .chain(
-            commands
-                .iter()
-                .filter(|command| command.status == crate::db::entities::CommandStatus::Allowed)
-                .cloned()
-                .map(Selected::Project),
-        )
-        .map(|selected| {
-            let provenance = match &selected {
-                Selected::Project(command)
-                    if command.owner == crate::db::entities::CommandOwner::Decision =>
-                {
-                    format!(
-                        "; decision managed, no extra arguments; proposal {}",
-                        command
-                            .proposal
-                            .map(|job| job.to_string())
-                            .unwrap_or_default()
-                    )
-                }
-                Selected::Preset(_) | Selected::Project(_) => String::new(),
-            };
-            format!(
-                "{} runs `{}`{}",
-                selected.name(),
-                selected.argv().join(" "),
-                provenance
+impl RunCommand {
+    pub(crate) fn parameters(&self, allow_temporary: bool) -> Value {
+        let commands = &self.commands;
+        let names = Preset::ALL
+            .map(Preset::name)
+            .into_iter()
+            .chain(
+                commands
+                    .iter()
+                    .filter(|command| command.status == crate::db::entities::CommandStatus::Allowed)
+                    .map(|command| command.name.as_str()),
             )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    json!({
-        "type": "object",
-        "properties": {
-            "command": {
-                "type": "string",
-                "enum": names,
-                "description": description
+            .collect::<Vec<_>>();
+        let description = Preset::ALL
+            .into_iter()
+            .map(Selected::Preset)
+            .chain(
+                commands
+                    .iter()
+                    .filter(|command| command.status == crate::db::entities::CommandStatus::Allowed)
+                    .cloned()
+                    .map(Selected::Project),
+            )
+            .map(|selected| {
+                let provenance = match &selected {
+                    Selected::Project(command)
+                        if command.owner == crate::db::entities::CommandOwner::Decision =>
+                    {
+                        format!(
+                            "; decision managed, no extra arguments; proposal {}",
+                            command
+                                .proposal
+                                .map(|job| job.to_string())
+                                .unwrap_or_default()
+                        )
+                    }
+                    Selected::Preset(_) | Selected::Project(_) => String::new(),
+                };
+                format!(
+                    "{} runs `{}`{}",
+                    selected.name(),
+                    selected.argv().join(" "),
+                    provenance
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let name = if allow_temporary {
+            json!({"type":"string", "pattern":"^[a-z][a-z0-9_]{0,63}$", "description":description})
+        } else {
+            json!({"type":"string", "enum":names, "description":description})
+        };
+        json!({
+            "type": "object",
+            "properties": {
+                "command": name,
+                "arguments": {
+                    "type": "array",
+                    "items": { "type": "string", "maxLength": MAX_EXTRA_ARGUMENT_BYTES },
+                    "maxItems": MAX_EXTRA_ARGUMENTS,
+                    "description": "Extra argv entries appended after the command's configured arguments. Each item is one literal argument, including any spaces; shell syntax is not interpreted."
+                }
             },
-            "arguments": {
-                "type": "array",
-                "items": { "type": "string", "maxLength": MAX_EXTRA_ARGUMENT_BYTES },
-                "maxItems": MAX_EXTRA_ARGUMENTS,
-                "description": "Extra argv entries appended after the command's configured arguments. Each item is one literal argument, including any spaces; shell syntax is not interpreted."
-            }
-        },
-        "required": ["command"],
-        "additionalProperties": false
-    })
+            "required": ["command"],
+            "additionalProperties": false
+        })
+    }
 }

@@ -346,13 +346,6 @@ impl Batch {
                 "invalid Executor configuration",
             ));
         }
-        if let Some(reason) = executor
-            .capabilities
-            .iter()
-            .find_map(|(_, protocol)| protocol.and_then(LlmTransport::execution_refusal))
-        {
-            return self.reject(Violation::InvalidValue("executor.protocol", reason));
-        }
         let pool = self.get(POOLS, executor.pool.get(), |bytes| {
             decode_allocation_pool(executor.pool.get(), bytes)
         })?;
@@ -539,16 +532,6 @@ impl Batch {
                             "executor",
                             "invalid Executor configuration",
                         ));
-                    }
-                    // Allow stored capabilities to round-trip. New ones must be executable.
-                    if let Some(reason) =
-                        capabilities
-                            .difference(&executor.capabilities)
-                            .find_map(|(_, protocol)| {
-                                protocol.and_then(LlmTransport::execution_refusal)
-                            })
-                    {
-                        return batch.reject(Violation::InvalidValue("executor.protocol", reason));
                     }
                     executor.capabilities = capabilities;
                     Ok(())
@@ -748,9 +731,13 @@ pub(crate) fn read_executors(
     database: &Database,
     before: Option<ExecutorId>,
     limit: usize,
+    for_dispatch: bool,
 ) -> Result<CursorPage<AllocationExecutor, ExecutorId>, StorageError> {
     let tx = read(database)?;
     let pools = tx.open_table(POOLS)?;
+    let active = for_dispatch
+        .then(|| tx.open_table(ACTIVE_ALLOCATIONS))
+        .transpose()?;
     resource_page(
         &tx.open_table(EXECUTORS)?,
         before.map(ExecutorId::get),
@@ -761,7 +748,21 @@ pub(crate) fn read_executors(
             let pool = pools
                 .get(executor.pool.get())?
                 .ok_or_else(|| StorageError::corrupted("Executor references a missing Pool"))?;
-            decode_allocation_pool(executor.pool.get(), pool.value())?;
+            let pool = decode_allocation_pool(executor.pool.get(), pool.value())?;
+            if let Some(active) = &active {
+                let pool_id = pool.id.get();
+                if !executor.enabled
+                    || !pool.enabled
+                    || pool.archived
+                    || active
+                        .range((pool_id, id, 0)..=(pool_id, id, u128::MAX))?
+                        .next()
+                        .transpose()?
+                        .is_some()
+                {
+                    return Ok(None);
+                }
+            }
             Ok((!executor.archived).then_some(executor))
         },
     )
@@ -904,9 +905,6 @@ pub(crate) fn pools_offering_capability(
     operation: ExecutionOperation,
     protocol: Option<LlmTransport>,
 ) -> Result<Vec<ExecutorId>, StorageError> {
-    if protocol.and_then(LlmTransport::execution_refusal).is_some() {
-        return Ok(Vec::new());
-    }
     let pools = rx.table(POOLS)?;
     let table = rx.table(EXECUTORS)?;
     let mut executors = Vec::new();
@@ -943,11 +941,17 @@ struct NativeExecutorEntry {
 pub(crate) struct NativeResourceCatalog {
     pools: std::collections::HashMap<ExecutionPoolId, bool>,
     executors: std::collections::HashMap<ExecutorId, NativeExecutorEntry>,
+    pub(super) project_roots: Option<super::job_records::ProjectRootFilter>,
 }
 
 impl NativeResourceCatalog {
     pub(crate) fn apply(&mut self, delta: super::NativeResourceDelta) {
         match delta {
+            super::NativeResourceDelta::ProjectRoot(root) => {
+                if let Some(filter) = &mut self.project_roots {
+                    filter.observe(std::path::Path::new(&root));
+                }
+            }
             super::NativeResourceDelta::Pool(pool) => {
                 self.pools.insert(pool.id, pool.archived);
             }

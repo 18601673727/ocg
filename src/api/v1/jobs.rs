@@ -1,6 +1,6 @@
 use super::{
-    DEFAULT_OUTPUT_PAGE, HttpRequest, INVALID_REQUEST, JOB_NOT_FOUND, MAX_OUTPUT_PAGE, Refusal,
-    Reply, Shared, contracts::envelope, decimal,
+    HttpRequest, INVALID_REQUEST, JOB_NOT_FOUND, Refusal, Reply, Shared, contracts::envelope,
+    decimal,
 };
 use crate::db::entities::{JobId, MutableJobPhase, OutcomeKind, OutcomeRecord, PoolAllocation};
 
@@ -167,6 +167,17 @@ impl JobView {
         &self.event_seq
     }
 
+    pub(super) fn advance_event_seq(&mut self, seq: u64) {
+        // The initial snapshot may already include a queued notification.
+        if self
+            .event_seq
+            .parse::<u64>()
+            .is_ok_and(|current| current < seq)
+        {
+            self.event_seq = seq.to_string();
+        }
+    }
+
     pub(super) fn lifecycle(&self) -> (String, [Option<i64>; 4]) {
         (
             self.event_seq.clone(),
@@ -307,30 +318,6 @@ pub(super) fn mutable_job_view(
             .and_then(|allocation| allocation.stop_confirmed_at)
             .map(|time| time.as_unix_micros()),
     }
-}
-fn execution_page_query(query: &str, cursor_name: &str) -> Result<(Option<u64>, usize), Refusal> {
-    let (mut cursor, mut limit) = (None, None);
-    if !query.is_empty() {
-        for pair in query.split('&') {
-            let (key, value) = pair.split_once('=').ok_or(INVALID_REQUEST)?;
-            if key == cursor_name && cursor.is_none() {
-                cursor = Some(decimal::<u64>(value).ok_or(INVALID_REQUEST)?);
-            } else if key == "limit" && limit.is_none() {
-                limit = Some(
-                    decimal::<usize>(value)
-                        .filter(|limit| (1..=MAX_OUTPUT_PAGE).contains(limit))
-                        .ok_or(INVALID_REQUEST)?,
-                );
-            } else {
-                return Err(INVALID_REQUEST);
-            }
-        }
-    }
-    Ok((cursor, limit.unwrap_or(DEFAULT_OUTPUT_PAGE)))
-}
-
-pub(super) fn history_query(query: &str) -> Result<(Option<u64>, usize), Refusal> {
-    execution_page_query(query, "after")
 }
 
 pub(super) fn state_query(query: &str) -> Result<Option<u64>, Refusal> {

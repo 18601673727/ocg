@@ -6,9 +6,9 @@ use crate::db::entities::{
 use crate::db::entities::{
     AllocationToken, ConfigBody, ConfigKind, DispatchSelection, ExecutionConfiguration,
     FrozenConfiguration, FrozenExecutionConfig, JobDependency, JobPlanRoute, JobPlanStep, JobSpec,
-    JobToolCall, ModelCapability, MutableJob, MutableJobContent, ReasoningEffort, ToolAdmission,
-    ToolCallRef, ToolDecision, ToolEffect, ToolEvidenceRecord, ToolOutcome, ToolPayload,
-    UnstartedCause, Violation,
+    JobToolCall, ModelCapability, MutableJob, MutableJobContent, ReasoningEffort, ToolCallRef,
+    ToolDecision, ToolEffect, ToolEvidenceRecord, ToolOutcome, ToolPayload, UnstartedCause,
+    Violation,
 };
 use crate::db::redb::batch::{Batch, BatchError, Failure};
 use crate::db::redb::rows::{ConfigRow, decode_project};
@@ -517,7 +517,7 @@ impl Batch {
         let Some(admission) = evidence.admission() else {
             return self.reject(Violation::ToolCallNotAdmitted(call));
         };
-        if admission.handler_version != tool.handler_version()
+        if JobToolCall::handler_version(tool.name()).as_ref() != Some(&admission.handler_version)
             || evidence.name != tool.name()
             || (admission.effect == ToolEffect::ReadOnly
                 && matches!(&tool, JobToolCall::JobLimits { .. })
@@ -911,22 +911,22 @@ impl Batch {
         Ok(())
     }
 
-    fn awaiting_job_call(
+    fn decided_job_call(
         &mut self,
         evidence: &ToolEvidenceRecord,
     ) -> Result<Option<JobToolCall>, BatchError> {
-        let admission: &ToolAdmission = match &evidence.decision.fact {
-            ToolDecision::AwaitingApproval(admission) | ToolDecision::AwaitingAnswer(admission) => {
-                admission
-            }
-            ToolDecision::Admitted(_) | ToolDecision::Refused(_) => return Ok(None),
+        let Some(admission) = evidence.decision.fact.stored_admission() else {
+            return Ok(None);
         };
         if !JobToolCall::is_job_tool(&evidence.name) {
             return Ok(None);
         }
         match JobToolCall::parse(&evidence.name, admission.arguments.as_str()) {
             Some(call) => Ok(Some(call)),
-            None => self.corrupted("an awaiting job call no longer parses".into()),
+            None => self.reject(Violation::InvalidValue(
+                "tool",
+                "invalid job tool arguments",
+            )),
         }
     }
 
@@ -937,17 +937,22 @@ impl Batch {
         evidence: &ToolEvidenceRecord,
         decision: &ApprovalDecision,
     ) -> Result<Option<String>, BatchError> {
-        let Some(call) = self.awaiting_job_call(evidence)? else {
+        let Some(call) = self.decided_job_call(evidence)? else {
             return Ok(None);
         };
         match (call, decision) {
-            (JobToolCall::JobPlan { steps }, ApprovalDecision::Answered { text }) => {
+            (
+                JobToolCall::JobPlan { steps },
+                decision @ (ApprovalDecision::Answered { .. } | ApprovalDecision::Approved),
+            ) => {
                 let Some(job) = self.mutable_job(approval.job)? else {
                     return self.corrupted("a routed plan was proposed by a non-native Job".into());
                 };
                 let spec = self.require_mutable_conversation(conversation)?;
                 let plan = self.inspect(|tx| route_plan(tx, &job, &spec, &steps))?;
-                if plan.confirmation != *text {
+                if let ApprovalDecision::Answered { text } = decision
+                    && plan.confirmation != *text
+                {
                     return self.reject(Violation::InvalidValue(
                         "plan_routes_changed",
                         "the routing proposal changed; review the current targets",

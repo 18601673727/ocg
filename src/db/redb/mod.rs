@@ -27,7 +27,7 @@ mod rows;
 mod scheduled_external;
 mod schema;
 mod settlement;
-pub(crate) use settlement::{claim_due_recurrences, read_recurrence_delay};
+pub(crate) use settlement::{claim_due_recurrences, read_dispatch_state};
 mod state;
 
 pub(crate) use allocations::{
@@ -41,11 +41,11 @@ pub(crate) use batch::{
 };
 pub(crate) use reads::catalog::read_provider_model_kind;
 pub(crate) use reads::catalog::{
-    StoredCredential, credential_count, read_agent_model_configs, read_attachment, read_config,
-    read_configs, read_credential, read_credential_ref_origin_matches, read_gateway_model,
-    read_gateway_models, read_global_compaction_settings, read_global_outbound_headers,
-    read_handoff_credential, read_mcp_chat_models, read_profile_page, read_project, read_projects,
-    read_speech_models, read_submission,
+    ChatCatalog, StoredCredential, credential_count, read_agent_model_configs, read_attachment,
+    read_available_models, read_config, read_configs, read_credential,
+    read_credential_ref_origin_matches, read_gateway_model, read_global_compaction_settings,
+    read_global_outbound_headers, read_handoff_credential, read_profile_page, read_project,
+    read_projects, read_submission,
 };
 pub(crate) use reads::check_readable;
 pub(crate) use reads::conversations::{
@@ -54,9 +54,9 @@ pub(crate) use reads::conversations::{
 };
 pub(crate) use reads::execution_context::{read_development_execution_context, read_trial_job};
 pub(crate) use reads::jobs::{
-    read_job_search, read_job_tree, read_latest_output, read_mutable_job_details, read_native_job,
-    read_output_job_is_decision, read_outputs, read_outputs_with_pieces, read_tool_evidence,
-    read_tool_evidence_with_child_help,
+    JobEventPage, read_job_event_page, read_job_search, read_job_tree, read_latest_output,
+    read_mutable_job_details, read_native_job, read_output_job_is_decision, read_outputs,
+    read_tool_evidence, read_tool_evidence_with_child_help,
 };
 pub(crate) use reads::usage::{
     read_tool_stats, read_usage_buckets, read_usage_retries, read_usage_summary,
@@ -90,8 +90,8 @@ pub(crate) use scheduled_external::{
 };
 
 pub(crate) use observations::{
-    PieceReader, read_availability_stats, read_job_availability, read_job_metrics, read_metrics,
-    read_provider_request, read_provider_responses,
+    PieceReader, RequestJson, read_availability_stats, read_job_availability, read_job_metrics,
+    read_metrics, read_provider_request, read_provider_responses,
 };
 
 pub(crate) use rows::{CredentialKey, create_credential_key, load_credential_key};

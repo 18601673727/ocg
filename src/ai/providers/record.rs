@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
 
 use serde::{Serialize, Serializer};
 
@@ -13,6 +14,7 @@ use crate::db::entities::{
 pub struct RequestRecorder {
     messages: Vec<ContentDigest>,
     stored: BTreeSet<ContentDigest>,
+    tools: Option<Box<(Weak<Value>, MessageBody)>>,
     sent: bool,
     anthropic: bool,
 }
@@ -28,6 +30,21 @@ impl RequestRecorder {
             anthropic: transport == Some(crate::db::entities::LlmTransport::AnthropicMessages),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn cache_tools(&mut self, request: Arc<Value>) -> Result<(), OutputSinkError> {
+        self.tools = match request.get("tools") {
+            Some(tools) => Some(Box::new((Arc::downgrade(&request), message_body(tools)?))),
+            None => None,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn cached_tools(&self, tools: &Value) -> Option<&MessageBody> {
+        let (cached, body) = self.tools.as_deref()?;
+        let request = cached.upgrade()?;
+        let original = request.get("tools")?;
+        (std::ptr::eq(tools, original) || same_encoding(tools, original)).then_some(body)
     }
 
     pub fn prepare(
@@ -50,7 +67,7 @@ impl RequestRecorder {
         }
         let mut digests = Vec::with_capacity(conversation.messages.len());
         let mut keep_message = |message: MessageBody| {
-            digests.push(self.keep(message, &mut bodies, &mut pending));
+            digests.push(self.keep(Cow::Owned(message), &mut bodies, &mut pending));
         };
         if self.anthropic {
             record_anthropic_messages(messages, conversation, keep_message)?;
@@ -62,16 +79,20 @@ impl RequestRecorder {
                 "recorded request must preserve its input prefix",
             ));
         }
-        let tools = body
-            .get("tools")
-            .map(message_body)
-            .transpose()?
-            .map(|message| self.keep(message, &mut bodies, &mut pending));
+        let tools = if let Some(tools) = body.get("tools") {
+            let encoded = match self.cached_tools(tools) {
+                Some(message) => Cow::Borrowed(message),
+                None => Cow::Owned(message_body(tools)?),
+            };
+            Some(self.keep(encoded, &mut bodies, &mut pending))
+        } else {
+            None
+        };
         let parameters = body
             .as_object()
             .ok_or_else(|| record_error("request is not an object"))?;
         let parameters = self.keep(
-            message_body(&RequestParameters(parameters))?,
+            Cow::Owned(message_body(&RequestParameters(parameters))?),
             &mut bodies,
             &mut pending,
         );
@@ -110,13 +131,13 @@ impl RequestRecorder {
 
     fn keep(
         &self,
-        body: MessageBody,
+        body: Cow<'_, MessageBody>,
         bodies: &mut Vec<MessageBody>,
         pending: &mut BTreeSet<ContentDigest>,
     ) -> ContentDigest {
         let digest = body.digest();
         if !self.stored.contains(&digest) && pending.insert(digest) {
-            bodies.push(body);
+            bodies.push(body.into_owned());
         }
         digest
     }
@@ -124,6 +145,24 @@ impl RequestRecorder {
     pub fn remember_response(&mut self, digest: ContentDigest) {
         self.messages.push(digest);
         self.stored.insert(digest);
+    }
+}
+
+fn same_encoding(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((k, v), (key, value))| k == key && same_encoding(v, value))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_encoding(a, b))
+        }
+        (Value::Number(a), Value::Number(b)) if a.is_f64() || b.is_f64() => {
+            a.is_f64() && b.is_f64() && a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
+        }
+        _ => left == right,
     }
 }
 

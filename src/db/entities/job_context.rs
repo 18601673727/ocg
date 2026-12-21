@@ -44,7 +44,7 @@ impl JobLimits {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionPreset {
     Conservative,
@@ -52,8 +52,9 @@ pub enum CompactionPreset {
     Aggressive,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
+#[ts(rename = "CustomCompaction")]
 pub struct CustomPolicy {
     pub trigger_tokens: u32,
     pub target_tokens: u32,
@@ -112,7 +113,9 @@ pub struct PredictiveCompaction {
     pub max_requests_per_hour: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum PredictionMode {
     #[default]

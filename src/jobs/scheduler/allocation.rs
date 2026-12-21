@@ -120,7 +120,7 @@ fn configuration_is_eligible(
     summary_work: bool,
 ) -> bool {
     use crate::ai::providers::provider_uri;
-    use crate::db::entities::{FrozenConfiguration, FrozenDecisionConfig};
+    use crate::db::entities::FrozenConfiguration;
     let (endpoint, refusal) = match configuration {
         FrozenConfiguration::Generative(frozen) => (
             Some(frozen.llm.provider.effective_endpoint()),
@@ -130,13 +130,7 @@ fn configuration_is_eligible(
                 frozen.native_execution_refusal()
             },
         ),
-        FrozenConfiguration::Decision(FrozenDecisionConfig::Native(native)) => {
-            (native.endpoint.as_deref(), None)
-        }
-        FrozenConfiguration::Decision(FrozenDecisionConfig::Generative(frozen, _)) => (
-            Some(frozen.llm.provider.effective_endpoint()),
-            frozen.llm.provider.transport.execution_refusal(),
-        ),
+        FrozenConfiguration::Decision(frozen) => (frozen.endpoint(), None),
     };
     refusal.is_none() && endpoint.and_then(provider_uri).is_some()
 }
@@ -291,17 +285,8 @@ impl Allocator {
             }
             for (job, calls) in by_job {
                 match self.database.development_trial_job(job).await {
-                    Ok(None | Some((_, None)))
-                    | Ok(Some((
-                        _,
-                        Some(PoolAllocation {
-                            phase: AllocationPhase::Released,
-                            ..
-                        }),
-                    ))) => {
-                        process::forget_cleaned(&calls);
-                    }
-                    Ok(Some((_, Some(_)))) => {}
+                    Ok(Some(trial)) if trial.allocation.phase != AllocationPhase::Released => {}
+                    Ok(_) => process::forget_cleaned(&calls),
                     Err(error) => {
                         log::warn!("failed to check allocation for cleaned calls of {job}: {error}")
                     }
@@ -312,7 +297,18 @@ impl Allocator {
         if self.halted.get() || self.shutdown.is_cancelled() || available == 0 {
             return Ok(None);
         }
-        let recurrence_due = self.database.claim_due_recurrences(16).await?;
+        let (recurrence_due, ready) = self.database.prepare_dispatch(MAX_DISPATCHES).await?;
+        if ready == 0 {
+            self.resume.set([None; 16]);
+            self.rescan.set(0);
+            // Keep the rotation point, but give new work a full executor sweep.
+            self.discovery.set(Discovery {
+                next: self.discovery.get().next,
+                sweep: None,
+            });
+            return Ok(recurrence_due);
+        }
+        let available = available.min(ready);
         let discovery = self.discovery.get();
         let mut executors = Vec::new();
         let mut before = discovery.next;
@@ -323,7 +319,7 @@ impl Allocator {
             }
             let page = self
                 .database
-                .allocation_executors(before, EXECUTOR_PAGE)
+                .dispatch_executors(before, EXECUTOR_PAGE)
                 .await?;
             for executor in page.records {
                 let capabilities = [
@@ -337,7 +333,7 @@ impl Allocator {
                 .fold(0, |mask, (bit, capability)| {
                     mask | (usize::from(executor.capabilities.contains(&capability)) << bit)
                 });
-                if executor.enabled && capabilities != 0 {
+                if capabilities != 0 {
                     executors.push((executor.pool, executor.id, capabilities));
                 }
             }

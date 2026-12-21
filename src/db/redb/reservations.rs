@@ -1066,6 +1066,7 @@ impl Batch {
                 OutputKind::Evaluation,
                 None,
                 None,
+                None,
                 Some(SummaryRejection::CODE.to_owned()),
                 None,
                 Some(rejection),
@@ -1079,20 +1080,13 @@ impl Batch {
                 OutputKind::Evaluation,
                 None,
                 None,
+                None,
                 Some(SummaryAdoptionCheck::CODE.to_owned()),
                 None,
                 Some(check),
             )?;
         }
-        let last_output = self.step(|tx| {
-            Ok(tx
-                .open_table(JOB_OUTPUTS)?
-                .range((job.id.get(), 0)..=(job.id.get(), u32::MAX))?
-                .next_back()
-                .transpose()?
-                .map_or(0, |(key, _)| key.value().1))
-        })?;
-        let Some(first_output_sequence) = last_output.checked_add(1) else {
+        let Some(first_output_sequence) = self.next_output_sequence(job.id)? else {
             return self.reject(Violation::ValueOutOfRange("seq"));
         };
         let previous = self.allocation_for_token(allocation.token)?;

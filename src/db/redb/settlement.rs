@@ -20,7 +20,7 @@ use crate::db::redb::schema::{
     RECURRENCE_DUE, RECURRENCES, TURNS,
 };
 use crate::db::redb::{reads, state};
-use ::redb::{Database, ReadableTable};
+use ::redb::{Database, ReadableTable, ReadableTableMetadata};
 use std::ops::ControlFlow;
 use std::time::Duration;
 
@@ -39,11 +39,13 @@ fn recurrence_delay(tx: &impl TxRead, now: i64) -> Result<Option<Duration>, Stor
     Ok(due.map(|due| Duration::from_micros(due.saturating_sub(now).max(0) as u64)))
 }
 
-pub(crate) fn read_recurrence_delay(database: &Database) -> Result<Option<Duration>, StorageError> {
-    recurrence_delay(
-        &reads::read(database)?,
-        crate::db::entities::Timestamp::now().as_unix_micros(),
-    )
+pub(crate) fn read_dispatch_state(
+    database: &Database,
+) -> Result<(Option<Duration>, usize), StorageError> {
+    let rx = reads::read(database)?;
+    let next = recurrence_delay(&rx, crate::db::entities::Timestamp::now().as_unix_micros())?;
+    let ready = rx.open_table(MUTABLE_READY)?.len()?;
+    Ok((next, usize::try_from(ready).unwrap_or(usize::MAX)))
 }
 
 pub(crate) fn claim_due_recurrences(
@@ -299,34 +301,10 @@ impl Batch {
             let storable = self.storable_frozen(&wrapped)?;
             self.atomic(|batch| {
                 let pred_id = JobId::new(batch.next_id()?);
-                let pred_job = crate::db::entities::MutableJob {
-                    id: pred_id,
-                    parent_id: conversation,
-                    previous: None,
-                    submitted_by: crate::db::entities::Actor::Auto,
-                    retry: None,
-                    composer_context: crate::db::entities::ComposerContextId::new(batch.next_id()?),
-                    created_at: batch.now,
-                    submitted_at: Some(batch.now),
-                    revision: 1,
-                    phase: crate::db::entities::MutableJobPhase::Queued,
-                    input,
-                    context_selection: crate::db::entities::MutableContextSelection::FullHistory,
-                    summary_source: None,
-                    frozen: Some(storable),
-                    child_results: Vec::new(),
-                    child_notice: None,
-                    prerequisite_context: None,
-                    speech: None,
-                };
+                let pred_job =
+                    batch.new_queued_job(pred_id, conversation, Actor::Auto, input, storable)?;
                 let req_tag = mutable_configuration_requirement(&wrapped);
-                batch.enqueue_mutable_job(
-                    &pred_job,
-                    req_tag,
-                    TurnMembership::NonTurn,
-                    false,
-                    true,
-                )?;
+                batch.enqueue_mutable_job(&pred_job, req_tag, TurnMembership::NonTurn, 0, true)?;
                 batch.step(|tx| super::observations::index_compaction_activity(tx, &pred_job))?;
                 if pred.mode == PredictionMode::Shadow {
                     batch.step(|tx| super::observations::index_compaction_job(tx, pred_id))?;
@@ -353,6 +331,7 @@ impl Batch {
         let (seq, id) = self.write_output(
             job.id,
             OutputKind::Result,
+            None,
             None,
             result.summary,
             result.code,
@@ -600,7 +579,8 @@ impl Batch {
         }
         let project = self.require_project_record(project_id)?;
         let policy = project.decision_policy();
-        Ok(policy.is_enabled().then_some((project_id, project, policy)))
+        Ok((policy.is_enabled() && !policy.is_unattended())
+            .then_some((project_id, project, policy)))
     }
 
     fn planning_task_context(
@@ -649,9 +629,8 @@ impl Batch {
         frozen: &FrozenConfiguration,
     ) -> Result<bool, BatchError> {
         use crate::db::entities::{
-            ChoiceOption, ComposerContextId, DecisionQuestion, DecisionRequest,
-            FrozenDecisionConfig, JobQueuePriority, MutableContextSelection, MutableJob,
-            MutableJobContent, MutableJobInput, MutableJobPhase,
+            ChoiceOption, DecisionQuestion, DecisionRequest, FrozenDecisionConfig,
+            JobQueuePriority, MutableJobContent,
         };
         let FrozenConfiguration::Generative(generative) = frozen else {
             return Ok(false);
@@ -708,35 +687,17 @@ impl Batch {
             }),
         };
         let dec_id = JobId::new(self.next_id()?);
-        let dec_job = MutableJob {
-            id: dec_id,
-            parent_id: job.parent_id,
-            previous: None,
-            submitted_by: crate::db::entities::Actor::Auto,
-            retry: None,
-            composer_context: ComposerContextId::new(self.next_id()?),
-            created_at: self.now,
-            submitted_at: Some(self.now),
-            revision: 1,
-            phase: MutableJobPhase::Queued,
-            input: MutableJobInput {
-                priority: JobQueuePriority::Foreground,
-                content: MutableJobContent::Decision {
-                    profile: frozen_decision.profile_ref().id,
-                    references: frozen_decision.references().collect(),
-                    request,
-                },
+        let input = MutableJobInput {
+            priority: JobQueuePriority::Foreground,
+            content: MutableJobContent::Decision {
+                profile: frozen_decision.profile_ref().id,
+                references: frozen_decision.references().collect(),
+                request,
             },
-            context_selection: MutableContextSelection::FullHistory,
-            summary_source: None,
-            frozen: Some(storable),
-            child_results: Vec::new(),
-            child_notice: None,
-            prerequisite_context: None,
-            speech: None,
         };
+        let dec_job = self.new_queued_job(dec_id, job.parent_id, Actor::Auto, input, storable)?;
         let req_tag = mutable_configuration_requirement(&wrapped);
-        self.enqueue_mutable_job(&dec_job, req_tag, TurnMembership::Turn, false, true)?;
+        self.enqueue_mutable_job(&dec_job, req_tag, TurnMembership::Turn, 0, true)?;
         self.step(|tx| {
             tx.open_table(DEPENDENCY_WAITERS)?.insert(
                 (dec_id.get(), job.id.get()),

@@ -1,11 +1,12 @@
 use crate::db::entities::{
-    Actor, Attachment, AttachmentId, AttachmentOrigin, AttachmentRecord, CommandOwner, Config,
-    ConfigId, ContentDigest, DecisionCapability, DecisionLimits, DecisionProtocol, JobEdit, JobId,
-    LlmParameters, LlmTransport, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MIME_BYTES,
-    MAX_STORED_TOOL_ARGUMENTS_BYTES, MAX_TOOL_CALL_ID_BYTES, MAX_TOOL_DEFINITION_BYTES,
-    ModelCapability, ProfileId, Project, ProjectCommand, ProjectDecisionConfig, ProjectId,
-    ProjectRecord, RecordRef, Timestamp, ToolCallRef, ToolEvidence, ToolOutcome, Violation,
-    is_function_name, is_handler_version, sanitize_display_name, validate_project_commands,
+    Actor, Attachment, AttachmentId, AttachmentOrigin, AttachmentRecord, AutomaticToolAnswer,
+    CommandOwner, Config, ConfigId, ContentDigest, DecisionCapability, DecisionLimits,
+    DecisionProtocol, JobEdit, JobId, LlmParameters, LlmTransport, MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENT_MIME_BYTES, MAX_STORED_TOOL_ARGUMENTS_BYTES, MAX_TOOL_CALL_ID_BYTES,
+    MAX_TOOL_DEFINITION_BYTES, ModelCapability, ProfileId, Project, ProjectCommand,
+    ProjectDecisionConfig, ProjectId, ProjectRecord, RecordRef, Timestamp, ToolCallRef,
+    ToolEvidence, ToolOutcome, Violation, is_function_name, is_handler_version,
+    sanitize_display_name, validate_project_commands,
 };
 use crate::db::redb::{Batch, BatchError};
 
@@ -95,7 +96,7 @@ pub(crate) fn record_tool_decision(
     batch: &mut Batch,
     proof: &crate::db::handoff::DevelopmentWriteProof,
     evidence: ToolEvidence,
-) -> OpResult<()> {
+) -> OpResult<Option<AutomaticToolAnswer>> {
     let call = evidence.call;
     if evidence.tool_call_id.is_empty() || evidence.tool_call_id.len() > MAX_TOOL_CALL_ID_BYTES {
         return batch.reject(Violation::InvalidValue(
@@ -241,7 +242,11 @@ pub(crate) fn create_attachment(
     Ok(id)
 }
 
-pub(crate) fn create_project(batch: &mut Batch, mut project: Project) -> OpResult<ProjectId> {
+pub(crate) fn create_project(
+    batch: &mut Batch,
+    mut project: Project,
+    resources: &mut crate::db::redb::NativeResourceCatalog,
+) -> OpResult<ProjectId> {
     if let Err(reason) = validate_project_commands(&project.commands) {
         return batch.reject(Violation::InvalidValue("commands", reason));
     }
@@ -250,15 +255,12 @@ pub(crate) fn create_project(batch: &mut Batch, mut project: Project) -> OpResul
         command.proposal = None;
     }
     let root = std::path::Path::new(&project.root);
-    for (existing, other) in batch.project_roots()? {
-        let other = std::path::Path::new(&other);
-        if other.starts_with(root) || root.starts_with(other) {
-            return batch.reject(Violation::ProjectRootOverlap { project: existing });
-        }
+    if let Some(existing) = batch.overlapping_project_root(root, resources)? {
+        return batch.reject(Violation::ProjectRootOverlap { project: existing });
     }
     let id = ProjectId::new(batch.next_id()?);
     let now = batch.now();
-    batch.insert_project(&ProjectRecord {
+    batch.insert_project(ProjectRecord {
         id,
         name: project.name,
         description: project.description,

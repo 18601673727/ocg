@@ -31,7 +31,7 @@ impl GatewayModel {
 pub(crate) struct PreparedDevelopmentHandoff {
     pub(super) candidate: crate::db::entities::DevelopmentCandidate,
     image_ids: Vec<AttachmentId>,
-    pub(super) request: serde_json::Value,
+    request: Arc<serde_json::Value>,
     offers_tools: bool,
     pub(super) credentials: DevelopmentHandoffCredentials,
     pub(crate) compared_contexts: Vec<entities::DevelopmentCandidate>,
@@ -81,7 +81,7 @@ impl PreparedDevelopmentHandoff {
         Self {
             candidate,
             image_ids,
-            request,
+            request: Arc::new(request),
             offers_tools,
             credentials: DevelopmentHandoffCredentials::default(),
             compared_contexts: Vec::new(),
@@ -106,7 +106,7 @@ impl PreparedDevelopmentHandoff {
             entities::DevelopmentCandidate::Generative(context),
         );
         self.compared_contexts.push(previous);
-        self.request = request;
+        self.request = Arc::new(request);
         self.compaction_adoption = check;
     }
 
@@ -137,6 +137,10 @@ impl PreparedDevelopmentHandoff {
             .iter()
             .find(|item| item.reference == reference)
             .map(|item| item.secret.as_str())
+    }
+
+    pub(crate) fn shared_request(&self) -> Arc<serde_json::Value> {
+        self.request.clone()
     }
 
     pub(crate) fn request(&self) -> &serde_json::Value {

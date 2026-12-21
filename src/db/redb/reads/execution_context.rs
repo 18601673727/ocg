@@ -1,12 +1,13 @@
 use super::catalog::effective_compaction_settings;
 use crate::db::entities::{
-    AllocationPhase, ExecutionOperation, JobSpec, JobState, MutableJob, MutableJobPhase,
-    OutcomeKind,
+    AllocationPhase, ApprovalDecision, ApprovalRecord, ExecutionOperation, JobSpec, JobState,
+    MutableJob, MutableJobPhase, OutcomeKind, ToolDecision, ToolEffect, ToolOutcome, TrialJob,
 };
 use crate::db::entities::{
     AttachmentId, AttachmentRecord, ContentDigest, DevelopmentCandidate, DevelopmentContextTurn,
     DevelopmentDecisionContext, DevelopmentExecutionContext, DevelopmentRetainedInput, JobId,
-    ModelCapability, MutableContextSelection, Origin, OutputKind, VerifiedNativeSummary,
+    JobOutputRecord, ModelCapability, MutableContextSelection, Origin, OutputKind,
+    VerifiedNativeSummary,
 };
 use crate::db::redb::reads::jobs::{
     mutable_job_record_in, read_conversation_row, read_job_lifecycle, tool_call_name,
@@ -14,15 +15,17 @@ use crate::db::redb::reads::jobs::{
 };
 use crate::db::redb::reads::read;
 use crate::db::redb::rows::{
-    decode_attachment, decode_output, decode_project, decode_tool_evidence, tool_call_ref,
+    decode_attachment, decode_output, decode_project, decode_tool_evidence, tool_call_key,
+    tool_call_ref,
 };
 use crate::db::redb::schema::{
-    ATTACHMENTS, EXECUTORS, JOB_EVENTS, JOB_OBSERVATIONS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, MESSAGES,
-    META, POOL_ALLOCATIONS, POOLS, PROJECTS, TOOL_CALLS,
+    APPROVALS, ATTACHMENTS, EXECUTORS, JOB_EVENTS, JOB_OBSERVATIONS, JOB_OUTPUTS, JOB_RUNTIME,
+    JOBS, MESSAGES, META, POOL_ALLOCATIONS, POOLS, PROJECTS, TOOL_CALLS,
 };
-use crate::db::redb::{StorageError, TxRead, allocations, jobs, state};
+use crate::db::redb::{StorageError, TxRead, allocations, job_tree, jobs, state};
 use ::redb::{Database, ReadTransaction, ReadableTable};
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 fn context_unavailable(detail: &str) -> StorageError {
     StorageError {
@@ -235,6 +238,197 @@ pub(in crate::db::redb) fn superseded_summary_inputs(
     Ok(superseded)
 }
 
+fn append_tool_excerpt(text: &mut String, label: &str, value: &str, limit: usize) {
+    let value = crate::db::entities::output_filter::text(value);
+    let end = value.floor_char_boundary(limit);
+    text.push_str(label);
+    text.push_str(&value[..end]);
+    if end < value.len() {
+        text.push_str(" [excerpt shortened]");
+    }
+    text.push('\n');
+}
+
+pub(in crate::db::redb) struct SummaryToolTables<T, R, M> {
+    pub(in crate::db::redb) calls: T,
+    pub(in crate::db::redb) approvals: T,
+    pub(in crate::db::redb) requests: R,
+    pub(in crate::db::redb) messages: M,
+}
+
+impl<T, R, M> SummaryToolTables<T, R, M>
+where
+    T: ReadableTable<(u128, u32, u32), &'static [u8]>,
+    R: ReadableTable<(u128, u32, u32), &'static [u8]>,
+    M: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    fn append_summary_tools(&self, job: JobId, text: &mut String) -> Result<(), StorageError> {
+        const MAX_TOOL_TEXT_PER_TURN: usize = 128 * 1024;
+        const ARGUMENT_EXCERPT: usize = 2 * 1024;
+        const RESULT_EXCERPT: usize = 4 * 1024;
+
+        let start = text.len();
+        let mut cached_request = None;
+        let mut cached_results = std::collections::HashMap::new();
+        for entry in self
+            .calls
+            .range((job.get(), 0, 0)..=(job.get(), u32::MAX, u32::MAX))?
+        {
+            if text.len() - start >= MAX_TOOL_TEXT_PER_TURN {
+                text.push_str("[Additional tool records are available in the original turn.]\n");
+                break;
+            }
+            let (key, bytes) = entry?;
+            let reference = tool_call_ref(key.value())?;
+            let call = decode_tool_evidence(reference, bytes.value())?;
+            let _ = writeln!(
+                text,
+                "Tool {} (request {}, call {}):",
+                call.name,
+                reference.request.get(),
+                reference.index
+            );
+            if let Some(admission) = call.decision.fact.stored_admission() {
+                append_tool_excerpt(
+                    text,
+                    "Arguments: ",
+                    admission.arguments.as_str(),
+                    ARGUMENT_EXCERPT,
+                );
+            }
+            match &call.decision.fact {
+                ToolDecision::Refused(reason) => {
+                    let _ = writeln!(text, "Refused: {}", reason.as_str());
+                }
+                ToolDecision::AwaitingApproval(_) | ToolDecision::AwaitingAnswer(_) => {
+                    let approval = self
+                        .approvals
+                        .get(tool_call_key(reference))?
+                        .map(|row| ApprovalRecord::decode(row.value()))
+                        .transpose()?;
+                    match approval.map(|record| record.decision) {
+                        Some(ApprovalDecision::Approved) => {
+                            text.push_str("Approval was granted for this historical request.\n")
+                        }
+                        Some(ApprovalDecision::Rejected) => {
+                            text.push_str("Approval was rejected.\n")
+                        }
+                        Some(ApprovalDecision::Voided) => {
+                            text.push_str("Approval request was voided.\n")
+                        }
+                        Some(ApprovalDecision::Answered { text: answer }) => append_tool_excerpt(
+                            text,
+                            "Answer to tool question: ",
+                            &answer,
+                            RESULT_EXCERPT,
+                        ),
+                        None => text.push_str("No approval decision recorded.\n"),
+                    }
+                }
+                ToolDecision::Admitted(_) => {
+                    match call.outcome.as_ref().map(|outcome| &outcome.fact) {
+                        Some(ToolOutcome::Completed { result }) => {
+                            append_tool_excerpt(text, "Result: ", result.as_str(), RESULT_EXCERPT);
+                        }
+                        Some(ToolOutcome::CompletedElided { bytes, digest }) => {
+                            if cached_request != Some(reference.request) {
+                                cached_results =
+                                    super::super::observations::next_request_tool_results(
+                                        &self.requests,
+                                        &self.messages,
+                                        job,
+                                        reference.request,
+                                    )?;
+                                cached_request = Some(reference.request);
+                            }
+                            if let Some(result) = cached_results.remove(&call.tool_call_id) {
+                                if *bytes != result.len() as u64
+                                    || *digest != ContentDigest::of(result.as_bytes())
+                                {
+                                    return Err(StorageError::corrupted(
+                                        "tool result contradicts the next request",
+                                    ));
+                                }
+                                append_tool_excerpt(text, "Result: ", &result, RESULT_EXCERPT);
+                            } else {
+                                let _ = writeln!(
+                                    text,
+                                    "Completed. Result content is unavailable ({bytes} bytes)."
+                                );
+                            }
+                        }
+                        Some(ToolOutcome::CompletedWithheld { .. }) => {
+                            text.push_str("Completed. Result was withheld.\n")
+                        }
+                        Some(ToolOutcome::NotApplied { message }) => {
+                            append_tool_excerpt(text, "Not applied: ", message, RESULT_EXCERPT)
+                        }
+                        Some(ToolOutcome::NotInvoked { reason }) => {
+                            let _ = writeln!(text, "Not invoked: {reason:?}");
+                        }
+                        Some(ToolOutcome::Uncertain { cause, message }) => {
+                            let _ = writeln!(text, "Outcome uncertain: {cause:?}");
+                            if let Some(message) = message {
+                                append_tool_excerpt(text, "Details: ", message, RESULT_EXCERPT);
+                            }
+                        }
+                        None => text.push_str("No result recorded.\n"),
+                    }
+                }
+            }
+            if let Some(reconciliation) = &call.reconciliation {
+                let _ = writeln!(
+                    text,
+                    "Reconciled outcome: {:?}",
+                    reconciliation.fact.conclusion
+                );
+                append_tool_excerpt(
+                    text,
+                    "Explanation: ",
+                    &reconciliation.fact.explanation,
+                    RESULT_EXCERPT,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::db::redb) fn summary_turn_text<E, T, R, M>(
+    tools: &SummaryToolTables<T, R, M>,
+    jobs: &impl ReadableTable<u128, &'static [u8]>,
+    outputs: &impl ReadableTable<(u128, u32), &'static [u8]>,
+    job: &MutableJob,
+    decode_error: impl Fn(JobId, StorageError) -> E,
+    answer_text: impl Fn(JobId, &JobOutputRecord) -> Result<Option<String>, StorageError>,
+) -> Result<String, E>
+where
+    E: From<StorageError> + From<::redb::StorageError>,
+    T: ReadableTable<(u128, u32, u32), &'static [u8]>,
+    R: ReadableTable<(u128, u32, u32), &'static [u8]>,
+    M: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    let input = jobs::execution_input_text(jobs, job)?;
+    let mut text = format!("User: {input}\n");
+    tools.append_summary_tools(job.id, &mut text)?;
+    let id = job.id.get();
+    for entry in outputs.range((id, 0)..=(id, u32::MAX))? {
+        let (key, value) = entry?;
+        let output = decode_output(key.value(), value.value())
+            .map_err(|error| decode_error(job.id, error))?;
+        if output.kind == OutputKind::Result
+            && let Some(answer) = answer_text(job.id, &output)?
+                .or_else(|| output.display_text())
+                .filter(|text| !text.is_empty())
+        {
+            text.push_str("Assistant: ");
+            text.push_str(&answer);
+            text.push('\n');
+        }
+    }
+    Ok(text)
+}
+
 pub(in crate::db::redb) fn summary_job_state(
     states: &impl ReadableTable<u128, &'static [u8]>,
     job: JobId,
@@ -338,14 +532,12 @@ fn native_summary_owner(
 
 pub(crate) struct NativeSummaryTables<J, S, A, O, AT, T, P, E, C, R, M> {
     pub conversations: C,
-    pub request_events: R,
-    pub messages: M,
     pub jobs: J,
     pub states: S,
     pub allocations: A,
     pub outputs: O,
     pub attachments: AT,
-    pub tools: T,
+    pub(in crate::db::redb) tool_history: SummaryToolTables<T, R, M>,
     pub pools: P,
     pub executors: E,
 }
@@ -373,7 +565,7 @@ where
     let allocations = &tables.allocations;
     let attachments = &tables.attachments;
     let outputs = &tables.outputs;
-    let tools = &tables.tools;
+    let tools = &tables.tool_history.calls;
     let job_bytes = jobs.get(id.get())?.ok_or_else(|| {
         StorageError::corrupted(format!(
             "summary history of {conversation} references missing {id}"
@@ -414,7 +606,8 @@ where
                     == Some(crate::db::entities::UnstartedCause::InputContextTooLarge.code())
         })
         && tables
-            .request_events
+            .tool_history
+            .requests
             .range((id.get(), 0, 0)..=(id.get(), u32::MAX, u32::MAX))?
             .next()
             .transpose()?
@@ -463,16 +656,6 @@ where
         ));
     }
     native_summary_owner(&tables.pools, &tables.executors, &allocation, budget)?;
-    if tools
-        .range((id.get(), 0, 0)..=(id.get(), u32::MAX, u32::MAX))?
-        .next()
-        .transpose()?
-        .is_some()
-    {
-        return Err(NativeSourceError::Unavailable(
-            "summary source tool evidence is not supported",
-        ));
-    }
     let mut hash = Context::new(&SHA256);
     hash.update(b"ocg-native-summary-source-v1");
     native_summary_frame(&mut hash, budget, job_bytes.value())?;
@@ -536,6 +719,46 @@ where
             id,
             "source final output is missing",
         ));
+    }
+    let mut tool_rows = tools
+        .range((id.get(), 0, 0)..=(id.get(), u32::MAX, u32::MAX))?
+        .peekable();
+    if tool_rows.peek().is_some() {
+        hash.update(b"ocg-native-summary-tools-v1");
+    }
+    for entry in tool_rows {
+        let (key, bytes) = entry?;
+        budget.output()?;
+        let reference = tool_call_ref(key.value())?;
+        native_summary_frame(&mut hash, budget, bytes.value())?;
+        let call = NativeSourceError::decoded(id, decode_tool_evidence(reference, bytes.value()))?;
+        hash.update(&reference.request.get().to_le_bytes());
+        hash.update(&reference.index.to_le_bytes());
+        match &call.decision.fact {
+            ToolDecision::AwaitingApproval(_) | ToolDecision::AwaitingAnswer(_) => {
+                let approval = tables.tool_history.approvals.get(key.value())?.ok_or(
+                    NativeSourceError::Unavailable(
+                        "summary source has an unresolved tool approval",
+                    ),
+                )?;
+                native_summary_frame(&mut hash, budget, approval.value())?;
+                NativeSourceError::decoded(id, ApprovalRecord::decode(approval.value()))?;
+            }
+            ToolDecision::Admitted(admission) => {
+                if admission.effect != ToolEffect::ReadOnly
+                    && call.reconciliation.is_none()
+                    && call
+                        .outcome
+                        .as_ref()
+                        .is_none_or(|result| !result.fact.is_definite())
+                {
+                    return Err(NativeSourceError::Unavailable(
+                        "summary source has an unresolved tool outcome",
+                    ));
+                }
+            }
+            ToolDecision::Refused(_) => {}
+        }
     }
     let digest: [u8; 32] = hash
         .finish()
@@ -726,23 +949,26 @@ pub(in crate::db::redb) fn summary_chunk_jobs(
 pub(crate) fn read_trial_job(
     database: &Database,
     job: JobId,
-) -> Result<
-    Option<(
-        crate::db::entities::MutableJobRecord,
-        Option<crate::db::entities::PoolAllocation>,
-    )>,
-    StorageError,
-> {
+) -> Result<Option<TrialJob>, StorageError> {
     let rx = read(database)?;
-    let Some(record) = mutable_job_record_in(&rx, job)? else {
+    let Some((record, conversation)) = super::jobs::mutable_job_with_conversation(&rx, job)? else {
         return Ok(None);
     };
     let allocations = rx.open_table(POOL_ALLOCATIONS)?;
-    let allocation = match allocations.get(job.get())? {
-        Some(row) => Some(allocations::decode_pool_allocation(job.get(), row.value())?),
-        None => None,
+    let Some(row) = allocations.get(job.get())? else {
+        return Ok(None);
     };
-    Ok(Some((record, allocation)))
+    let allocation = allocations::decode_pool_allocation(job.get(), row.value())?;
+    let outcome = record.outcome.map(|outcome| outcome.kind);
+    let needs_settlement = outcome.is_some_and(|kind| kind != OutcomeKind::Unknown)
+        && job_tree::is_settleable_turn(&record.job, &conversation)
+        && job_tree::conversation_needs_settlement(&rx, &conversation)?;
+    Ok(Some(TrialJob {
+        allocation,
+        revision: record.job.revision,
+        outcome,
+        needs_settlement,
+    }))
 }
 
 fn native_epoch(
@@ -1085,6 +1311,12 @@ fn generative_context_sources(
         let jobs_table = rx.table(JOBS)?;
         let outputs_table = rx.table(JOB_OUTPUTS)?;
         if !is_merge {
+            let tools = SummaryToolTables {
+                calls: rx.table(TOOL_CALLS)?,
+                approvals: rx.table(APPROVALS)?,
+                requests: rx.table(super::super::schema::REQUEST_EVENTS)?,
+                messages: rx.table(MESSAGES)?,
+            };
             let superseded =
                 superseded_summary_inputs(&jobs_table, conversation.id, &manifest.sources)
                     .map_err(NativeSourceError::into_storage)?;
@@ -1100,29 +1332,16 @@ fn generative_context_sources(
                     boundary.job.get(),
                     job_bytes.value(),
                 )?;
-                let input_text = jobs::execution_input_text(&jobs_table, &src_job)?;
-                let mut turn_text = format!("User: {input_text}\n");
-                for entry in
-                    outputs_table.range((boundary.job.get(), 0)..=(boundary.job.get(), u32::MAX))?
-                {
-                    let (key, val) = entry?;
-                    let out = decode_output(key.value(), val.value())?;
-                    if out.kind != OutputKind::Result {
-                        continue;
-                    }
-                    let answer = super::super::observations::answer_text(rx, boundary.job, &out)?;
-                    if let Some(t) = answer
-                        .or_else(|| out.display_text())
-                        .filter(|text| !text.is_empty())
-                    {
-                        turn_text.push_str("Assistant: ");
-                        turn_text.push_str(&t);
-                        turn_text.push('\n');
-                    }
-                }
                 covered_inputs.push(DevelopmentRetainedInput {
                     job: boundary.job,
-                    text: turn_text,
+                    text: summary_turn_text(
+                        &tools,
+                        &jobs_table,
+                        &outputs_table,
+                        &src_job,
+                        |_, error| error,
+                        |id, output| super::super::observations::answer_text(rx, id, output),
+                    )?,
                     attachments: Vec::new(),
                 });
             }

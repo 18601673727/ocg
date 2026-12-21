@@ -12,7 +12,7 @@ pub(super) use headers::{INVALID_HEADERS, global_outbound_headers};
 pub(crate) use listing::list_profiles;
 pub(crate) use validation::{map_mutation_error, profile_id};
 pub(crate) use wire::{
-    DecisionAgentProfileView, DecisionLimitsView, DecisionProfileView, ImportedModelsView,
-    LlmProfileView, ManagedAgentView, ProfileExecutorView, ProfilesView, ProviderCredentialView,
+    DecisionAgentProfileView, DecisionProfileView, ImportedModelsView, LlmProfileView,
+    ManagedAgentView, ProfileExecutorView, ProfilesView, ProviderCredentialView,
     ProviderModelsView, ProviderView, optional_value,
 };

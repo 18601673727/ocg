@@ -6,6 +6,7 @@ use crate::db::entities::{
 use crate::db::errors::DatabaseError;
 use crate::db::worker::DatabaseHandle;
 use crate::db::{entities, mutations, redb};
+use std::ops::ControlFlow::{Break, Continue};
 use std::sync::PoisonError;
 
 impl DatabaseHandle {
@@ -115,15 +116,15 @@ impl DatabaseHandle {
             .await
     }
 
-    pub(crate) async fn job_outputs_with_pieces(
+    pub(crate) async fn job_event_page(
         &self,
         job: JobId,
         after_seq: Option<i64>,
         limit: usize,
         pieces: redb::PieceReader,
-    ) -> Result<(Vec<JobOutputRecord>, redb::PieceReader), DatabaseError> {
+    ) -> Result<Option<redb::JobEventPage>, DatabaseError> {
         self.read(move |database| {
-            redb::read_outputs_with_pieces(database, job, after_seq, limit, pieces)
+            redb::read_job_event_page(database, job, after_seq, limit, pieces)
         })
         .await
     }
@@ -223,9 +224,12 @@ impl DatabaseHandle {
         &self,
         context: entities::ComposerContextId,
     ) -> Result<Option<entities::MutableJobRecord>, DatabaseError> {
-        self.write(0, OperationKind::Open, context, |batch, context| {
-            batch.mutable_job_for_context(context)
-        })
+        self.write_declinable(
+            context,
+            |_| 0,
+            OperationKind::Open,
+            |batch, context| batch.mutable_job_for_context(context).map(Break),
+        )
         .await
     }
 
@@ -236,17 +240,22 @@ impl DatabaseHandle {
         revision: u64,
         input: entities::MutableJobInput,
     ) -> Result<entities::MutableJobRecord, DatabaseError> {
-        self.write_sized(
+        self.write_declinable(
             (context, id, revision, input),
             |(_, _, _, input)| byte_count(input.size_hint()).saturating_add(40 * 1024),
             OperationKind::SaveJobInput,
             |batch, (context, id, revision, input)| {
                 batch.require_mutable_job_context(context, id)?;
                 batch.update_mutable_job(id, revision, input)?;
-                batch.read_mutable_job(id)?.ok_or_else(|| {
+                let record = batch.read_mutable_job(id)?.ok_or_else(|| {
                     redb::BatchError(redb::Failure::Storage(redb::StorageError::corrupted(
                         "updated mutable Job is missing",
                     )))
+                })?;
+                Ok(if record.job.revision == revision {
+                    Break(record)
+                } else {
+                    Continue(record)
                 })
             },
         )
@@ -419,12 +428,17 @@ impl DatabaseHandle {
         model: ConfigId,
         submission: Submission,
     ) -> Result<entities::CompactionRequest, DatabaseError> {
-        self.write(
-            4096 * 512,
-            OperationKind::Open,
+        use entities::CompactionRequest::{Noop, Prepared};
+        self.write_declinable(
             (conversation, model, submission),
+            |_| 4096 * 512,
+            OperationKind::Open,
             |batch, (conversation, model, submission)| {
-                batch.request_compaction(conversation, model, submission)
+                let request = batch.request_compaction(conversation, model, submission)?;
+                Ok(match request {
+                    Prepared { already: false, .. } => Continue(request),
+                    Prepared { already: true, .. } | Noop { .. } => Break(request),
+                })
             },
         )
         .await
@@ -483,6 +497,13 @@ impl DatabaseHandle {
         else {
             return Ok(0);
         };
+        self.settle_prechecked_turns(turns).await
+    }
+
+    pub(crate) async fn settle_prechecked_turns(
+        &self,
+        turns: Vec<JobId>,
+    ) -> Result<usize, DatabaseError> {
         self.write_declinable(
             turns,
             |turns| byte_count(turns.len()).saturating_mul(64 * 1024),

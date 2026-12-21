@@ -65,29 +65,6 @@ pub(super) fn parse_tool_cursor(text: &str) -> Result<(RequestNumber, u32), Refu
     Err(INVALID_REQUEST)
 }
 
-pub(super) fn tools_query(query: &str) -> Result<(Option<(RequestNumber, u32)>, usize), Refusal> {
-    let (mut after, mut limit) = (None, None);
-    if !query.is_empty() {
-        for pair in query.split('&') {
-            let (key, value) = pair.split_once('=').ok_or(INVALID_REQUEST)?;
-            match key {
-                "after" if after.is_none() => {
-                    after = Some(parse_tool_cursor(value)?);
-                }
-                "limit" if limit.is_none() => {
-                    limit = Some(
-                        routing::decimal::<usize>(value)
-                            .filter(|limit| (1..=100).contains(limit))
-                            .ok_or(INVALID_REQUEST)?,
-                    );
-                }
-                _ => return Err(INVALID_REQUEST),
-            }
-        }
-    }
-    Ok((after, limit.unwrap_or(50)))
-}
-
 fn tool_view(
     record: &ToolEvidenceRecord,
     child_help_status: Option<ChildHelpStatus>,

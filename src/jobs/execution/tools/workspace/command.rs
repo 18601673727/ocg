@@ -14,7 +14,7 @@ use crate::workspace::command::{self, CommandEnvironment};
 use crate::workspace::files::read::Workspace;
 use crate::workspace::process;
 
-struct RunCommand(command::RunCommand);
+pub(crate) struct RunCommand(command::RunCommand);
 
 impl ToolHandler for RunCommand {
     fn version(&self) -> &str {
@@ -62,25 +62,43 @@ impl ToolHandler for RunCommand {
 }
 
 pub(crate) fn register(
-    registry: &ToolRegistry,
+    registry: &mut ToolRegistry,
     workspace: Workspace,
     commands: &[ProjectCommand],
-    environment: CommandEnvironment,
-    timeout: Duration,
-) -> Result<(), ToolRegistryError> {
-    registry.register(
-        command::TOOL_NAME,
-        Some(&format!(
-            "Run one of the Project's commands in the authorized Workspace root, optionally appending literal entries from `arguments`, and return its argv, exit code, stdout, stderr, wall_ms, cpu_user_ms, cpu_system_ms and peak_rss_bytes. The command has a {timeout:?} time limit, including time spent waiting over SSH. Use short status checks that return promptly when polling background work. A nonzero exit code, such as a failing build or test, is a normal result to read, not a failure of this tool. Output is limited to about 12 KiB; `truncated` says whether part of it was omitted. The command's executable, configured arguments, directory and environment cannot be replaced.",
-        )),
-        command::parameters(commands),
-        Arc::new(RunCommand(command::RunCommand::new(
-            workspace,
-            commands,
-            environment,
-            timeout,
-        ))),
-    )
+    unattended: bool,
+) -> Result<Arc<RunCommand>, ToolRegistryError> {
+    let runner = Arc::new(RunCommand(command::RunCommand::new(
+        workspace,
+        commands,
+        CommandEnvironment::of_process(),
+        command::COMMAND_TIMEOUT,
+        unattended,
+    )));
+    runner.register(registry, false)?;
+    Ok(runner)
+}
+
+impl RunCommand {
+    pub(crate) fn add_temporary_commands(&self, commands: Vec<ProjectCommand>) -> bool {
+        self.0.add_temporary_commands(commands)
+    }
+
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        registry: &mut ToolRegistry,
+        allow_temporary: bool,
+    ) -> Result<(), ToolRegistryError> {
+        let timeout = command::COMMAND_TIMEOUT;
+        let description = format!(
+            "Run a configured Project command or one approved for this turn in the authorized Workspace root, and return its argv, exit code, stdout, stderr, wall_ms, cpu_user_ms, cpu_system_ms and peak_rss_bytes. The command has a {timeout:?} time limit, including time spent waiting over SSH. Use short status checks that return promptly when polling background work. A nonzero exit code, such as a failing build or test, is a normal result to read, not a failure of this tool. Output is limited to about 12 KiB; `truncated` says whether part of it was omitted. The command's executable, configured arguments, directory and environment cannot be replaced.",
+        );
+        registry.register(
+            command::TOOL_NAME,
+            Some(&description),
+            self.0.parameters(allow_temporary),
+            self.clone(),
+        )
+    }
 }
 
 pub(crate) fn coding_limits(timeout: Duration) -> ToolLoopLimits {

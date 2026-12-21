@@ -59,7 +59,7 @@ impl ToolHandler for ReadFile {
 }
 
 pub(crate) fn register_read(
-    registry: &ToolRegistry,
+    registry: &mut ToolRegistry,
     workspace: Workspace,
 ) -> Result<(), ToolRegistryError> {
     register_static!(
@@ -149,7 +149,7 @@ impl ToolHandler for Search {
 }
 
 pub(crate) fn register_discovery(
-    registry: &ToolRegistry,
+    registry: &mut ToolRegistry,
     workspace: Workspace,
 ) -> Result<(), ToolRegistryError> {
     let limits = discovery::DiscoveryLimits::default();
@@ -213,7 +213,7 @@ impl ToolHandler for WriteFile {
 }
 
 pub(crate) fn register_write(
-    registry: &ToolRegistry,
+    registry: &mut ToolRegistry,
     workspace: Workspace,
 ) -> Result<(), ToolRegistryError> {
     register_static!(

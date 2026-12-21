@@ -6,9 +6,9 @@ use crate::db::commands::{
 };
 use crate::db::entities::JobId;
 use crate::db::entities::{
-    AppendedOutput, ChildHelpStatus, JobFinalization, JobOutput, Metrics, OperationKind,
-    ProviderAnswer, ProviderRequestRecord, RequestNumber, ToolCallRef, ToolEvidence,
-    ToolEvidenceRecord, ToolOutcome, Violation,
+    AnswerUsage, AppendedOutput, AutomaticToolAnswer, ChildHelpStatus, JobFinalization, JobOutput,
+    OperationKind, ProviderAnswer, ProviderRequestRecord, RequestNumber, StreamUsage, ToolCallRef,
+    ToolEvidence, ToolEvidenceRecord, ToolOutcome, Violation,
 };
 use crate::db::errors::{CommandOutcome, DatabaseError, OperationStatus};
 use crate::db::handoff::{
@@ -48,6 +48,23 @@ async fn retry_speech_write(error: &DatabaseError, deadline: Instant) -> bool {
     Instant::now() < deadline
 }
 
+fn job_output_bytes(output: &JobOutput) -> u64 {
+    output_bytes(
+        output.summary.as_deref(),
+        output.code.as_deref(),
+        output.value.as_ref(),
+    )
+}
+
+fn stream_usage_bytes(usage: &StreamUsage) -> u64 {
+    json_bytes(usage.metrics.measurements.usage.raw.as_ref()).saturating_add(
+        usage
+            .output
+            .as_ref()
+            .map_or(0, |(_, output)| job_output_bytes(output)),
+    )
+}
+
 fn finalization_bytes(finalization: &JobFinalization) -> u64 {
     let result = finalization.result();
     output_bytes(
@@ -76,6 +93,14 @@ impl DatabaseHandle {
         job: JobId,
         request: RequestNumber,
     ) -> Result<Option<ProviderRequestRecord>, DatabaseError> {
+        self.provider_request_as(job, request).await
+    }
+
+    pub(crate) async fn provider_request_as<T: redb::RequestJson>(
+        &self,
+        job: JobId,
+        request: RequestNumber,
+    ) -> Result<Option<ProviderRequestRecord<T>>, DatabaseError> {
         self.read(move |database| redb::read_provider_request(database, job, request))
             .await
     }
@@ -105,8 +130,7 @@ impl DatabaseHandle {
     pub(crate) async fn development_trial_job(
         &self,
         job: entities::JobId,
-    ) -> Result<Option<(entities::MutableJobRecord, Option<entities::PoolAllocation>)>, DatabaseError>
-    {
+    ) -> Result<Option<entities::TrialJob>, DatabaseError> {
         self.read(move |database| redb::read_trial_job(database, job))
             .await
     }
@@ -179,7 +203,7 @@ impl DatabaseHandle {
                     reply,
                     |prepared| {
                         byte_count(
-                            crate::db::serialized_len(&prepared.request).unwrap_or(usize::MAX),
+                            crate::db::serialized_len(prepared.request()).unwrap_or(usize::MAX),
                         )
                         .saturating_add(64 * 1024)
                     },
@@ -275,16 +299,9 @@ impl DatabaseHandle {
     ) -> Result<AppendedOutput, DatabaseError> {
         let (mut guard, proof) = self.begin_development_write(handoff)?;
         let result = self
-            .write_output(
-                proof.token.job,
+            .write_sized(
                 (proof, expected_seq, output),
-                |(_, _, output)| {
-                    output_bytes(
-                        output.summary.as_deref(),
-                        output.code.as_deref(),
-                        output.value.as_ref(),
-                    )
-                },
+                |(_, _, output)| job_output_bytes(output),
                 OperationKind::AppendJobOutput,
                 |batch, (proof, expected_seq, output)| {
                     batch.append_development_output(&proof, expected_seq, output)
@@ -370,20 +387,16 @@ impl DatabaseHandle {
         &self,
         handoff: &DevelopmentHandoff,
         request: entities::RequestNumber,
-        usages: Vec<Metrics>,
+        usage: StreamUsage,
     ) -> Result<(), DatabaseError> {
-        if usages.is_empty() {
-            return Ok(());
-        }
         if let Some(secret) = &handoff.prepared.credentials.spellings
-            && usages.iter().any(|metrics| {
-                metrics
-                    .measurements
-                    .usage
-                    .raw
-                    .as_ref()
-                    .is_some_and(|raw| development_contains_secret(raw, secret))
-            })
+            && usage
+                .metrics
+                .measurements
+                .usage
+                .raw
+                .as_ref()
+                .is_some_and(|raw| development_contains_secret(raw, secret))
         {
             return Err(DatabaseError::Rejected(Violation::InvalidValue(
                 "usage",
@@ -400,15 +413,11 @@ impl DatabaseHandle {
         let result = self
             .submit(|reply| {
                 Command::custom(
-                    (proof, request, usages, checkpoint),
+                    (proof, request, usage, checkpoint),
                     reply,
-                    |(_, _, usages, _)| {
-                        usages.iter().fold(0u64, |size, metrics| {
-                            size.saturating_add(json_bytes(metrics.measurements.usage.raw.as_ref()))
-                        })
-                    },
-                    |(proof, request, usages, checkpoint), reply, database, operation, commit| {
-                        let ids = std::cell::Cell::new(None);
+                    |(_, _, usage, _)| stream_usage_bytes(usage),
+                    |(proof, request, usage, checkpoint), reply, database, operation, commit| {
+                        let mut ids = None;
                         let mut result = run(
                             database,
                             operation,
@@ -416,22 +425,20 @@ impl DatabaseHandle {
                             OperationKind::ConsumeTokenUsage,
                             reply,
                             |batch| {
-                                let (usage_ids, next_checkpoint) = batch
+                                let (usage_id, next_checkpoint) = batch
                                     .record_development_partial_usage(
-                                        &proof, request, usages, checkpoint,
+                                        &proof, request, usage, checkpoint,
                                     )?;
-                                ids.set(Some(usage_ids));
+                                ids = Some(usage_id);
                                 Ok(next_checkpoint)
                             },
                         );
                         if result.committed
-                            && let Some(usage_ids) = ids.take()
+                            && let Some(usage_id) = ids
                         {
-                            for id in usage_ids {
-                                result
-                                    .observations
-                                    .push(ObservationChange::Metrics(proof.token.job, id));
-                            }
+                            result
+                                .observations
+                                .push(ObservationChange::Metrics(proof.token.job, usage_id));
                         }
                         result
                     },
@@ -451,7 +458,7 @@ impl DatabaseHandle {
         &self,
         handoff: &DevelopmentHandoff,
         answer: ProviderAnswer,
-        usages: Vec<(u32, Metrics)>,
+        usage: Option<AnswerUsage>,
         remember: impl FnOnce(entities::ContentDigest),
     ) -> Result<(), DatabaseError> {
         let (mut guard, proof) = self.begin_development_write(handoff)?;
@@ -493,8 +500,9 @@ impl DatabaseHandle {
                     "answer evidence contains credential material",
                 )));
             }
-            if usages.iter().any(|(_, metrics)| {
-                metrics
+            if usage.as_ref().is_some_and(|usage| {
+                usage
+                    .metrics()
                     .measurements
                     .usage
                     .raw
@@ -508,7 +516,7 @@ impl DatabaseHandle {
             }
         }
         let request = answer.stat.request;
-        let has_usages = !usages.is_empty();
+        let has_usage = usage.is_some();
         let checkpoint = handoff
             .usage_checkpoint
             .lock()
@@ -519,17 +527,25 @@ impl DatabaseHandle {
         let result = self
             .submit(|reply| {
                 Command::custom(
-                    (proof, answer, usages, checkpoint),
+                    (proof, answer, usage, checkpoint),
                     reply,
-                    |(_, answer, usages, _)| {
+                    |(_, answer, usage, _)| {
                         let base = byte_count(answer.response.byte_length())
                             .saturating_add(json_bytes(answer.measurements.usage.raw.as_ref()));
-                        usages.iter().fold(base, |acc, (_, metrics)| {
-                            acc.saturating_add(json_bytes(metrics.measurements.usage.raw.as_ref()))
-                        })
+                        base.saturating_add(usage.as_ref().map_or(0, |usage| match usage {
+                            AnswerUsage::Stream(stream) => stream_usage_bytes(stream),
+                            AnswerUsage::Decision { metrics, .. } => {
+                                json_bytes(metrics.measurements.usage.raw.as_ref())
+                            }
+                        }))
                     },
-                    |(proof, answer, usages, checkpoint), reply, database, operation, commit| {
-                        let ids = std::cell::Cell::new(None);
+                    move |(proof, answer, usage, checkpoint),
+                          reply,
+                          database,
+                          operation,
+                          commit| {
+                        let stream = matches!(usage, Some(AnswerUsage::Stream(_)));
+                        let mut ids = None;
                         let mut result = run(
                             database,
                             operation,
@@ -537,28 +553,30 @@ impl DatabaseHandle {
                             OperationKind::RecordProviderAnswer,
                             reply,
                             |batch| {
-                                let (metrics, availability, usage_ids, next_checkpoint) = batch
+                                let (metrics, availability, usage_id, next_checkpoint) = batch
                                     .record_development_provider_answer(
-                                        &proof, answer, usages, checkpoint,
+                                        &proof, answer, &response, usage, checkpoint,
                                     )?;
-                                ids.set(Some((metrics, availability, usage_ids)));
+                                ids = Some((metrics, availability, usage_id));
                                 Ok(next_checkpoint)
                             },
                         );
                         if result.committed
-                            && let Some((metrics, availability, usage_ids)) = ids.take()
+                            && let Some((metrics, availability, usage_id)) = ids
                         {
+                            let job = proof.token.job;
+                            let usage = usage_id.map(|id| ObservationChange::Metrics(job, id));
+                            if stream {
+                                result.observations.extend(usage);
+                            }
                             result
                                 .observations
-                                .push(ObservationChange::Metrics(proof.token.job, metrics));
-                            result.observations.push(ObservationChange::Availability(
-                                proof.token.job,
-                                availability,
-                            ));
-                            for id in usage_ids {
-                                result
-                                    .observations
-                                    .push(ObservationChange::Metrics(proof.token.job, id));
+                                .push(ObservationChange::Metrics(job, metrics));
+                            result
+                                .observations
+                                .push(ObservationChange::Availability(job, availability));
+                            if !stream {
+                                result.observations.extend(usage);
                             }
                         }
                         result
@@ -569,7 +587,7 @@ impl DatabaseHandle {
         guard.known = !matches!(result, Err(DatabaseError::OutcomeUnknown { .. }));
         result.map(|next_checkpoint| {
             remember(response_digest);
-            if has_usages {
+            if has_usage {
                 *handoff
                     .usage_checkpoint
                     .lock()
@@ -604,8 +622,7 @@ impl DatabaseHandle {
             }
         }
         let result = self
-            .write_output(
-                proof.token.job,
+            .write_sized(
                 (proof, expected_seq, finalization),
                 |(_, _, finalization)| {
                     let notice = matches!(
@@ -657,8 +674,7 @@ impl DatabaseHandle {
                         loop {
                             let submitted = submitted.clone();
                             let result = self
-                                .write_output(
-                                    token.job,
+                                .write_sized(
                                     (
                                         DevelopmentWriteProof { token, revision },
                                         published.clone(),
@@ -793,8 +809,7 @@ impl DatabaseHandle {
             )));
         }
         let result = self
-            .write_output(
-                proof.token.job,
+            .write_sized(
                 (proof, expected_seq, result),
                 |(_, _, result)| debug_bytes(result),
                 OperationKind::FinalizeJob,
@@ -857,8 +872,7 @@ impl DatabaseHandle {
                 },
             );
         let result = self
-            .write_output(
-                proof.token.job,
+            .write_sized(
                 (proof, expected_seq, finalization, rejection),
                 |(_, _, finalization, rejection)| {
                     finalization_bytes(finalization).saturating_add(
@@ -887,8 +901,7 @@ impl DatabaseHandle {
         token: entities::AllocationToken,
         cause: entities::UnstartedCause,
     ) -> Result<AppendedOutput, DatabaseError> {
-        self.write_output(
-            token.job,
+        self.write_sized(
             (token, cause),
             |(_, cause)| output_bytes(Some(cause.summary()), Some(cause.code()), None),
             OperationKind::FinalizeJob,
@@ -1105,7 +1118,7 @@ impl DatabaseHandle {
         &self,
         handoff: &DevelopmentHandoff,
         evidence: ToolEvidence,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<Option<AutomaticToolAnswer>, DatabaseError> {
         let (mut guard, proof) = self.begin_development_write(handoff)?;
         let result = self
             .write_sized(

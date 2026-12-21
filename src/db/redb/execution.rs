@@ -1,4 +1,5 @@
 use super::{StorageError, TxRead, execution, jobs};
+use crate::db::JobChange;
 use crate::db::entities::{
     AllocationPhase, DependencyState, ExecutionEvent, ExecutionEventKind, ExecutionSnapshot,
     JobClosing, MutableJobPhase, OutcomeCause, OutcomeRecord, PoolAllocation, ToolCallRef,
@@ -731,49 +732,81 @@ impl Batch {
         &mut self,
         job: JobId,
         kind: ExecutionEventKind,
-    ) -> Result<u64, BatchError> {
+    ) -> Result<(), BatchError> {
+        self.record_execution_events(job, [kind])
+    }
+
+    pub(super) fn record_execution_events<const N: usize>(
+        &mut self,
+        job: JobId,
+        kinds: [ExecutionEventKind; N],
+    ) -> Result<(), BatchError> {
+        if kinds.is_empty() {
+            return Ok(());
+        }
         let now = self.now;
         let transaction = self.execution_transaction;
+        let sequence_only = kinds.iter().all(|kind| {
+            matches!(
+                kind,
+                ExecutionEventKind::RequestRecorded { .. }
+                    | ExecutionEventKind::ToolRecorded { .. }
+            )
+        });
         let (seq, first) = self.step(|tx| {
             let mut events = tx.open_table(JOB_EVENTS)?;
-            let previous_seq = latest_event_seq(&events, job)?;
-            if (previous_seq == 0) != matches!(kind, ExecutionEventKind::Created { .. }) {
-                return Err(StorageError::corrupted(
-                    "execution creation event ordering is invalid",
-                ));
-            }
+            let mut previous_seq = latest_event_seq(&events, job)?;
             let mut sequences = tx.open_table(SEQUENCES)?;
             let current = sequences
                 .get(EVENT_SEQUENCE_KEY)?
                 .map(|row| row.value())
                 .unwrap_or(0);
-            let seq = u64::try_from(current)
-                .ok()
-                .and_then(|value| value.checked_add(1))
+            let last = current
+                .checked_add(N as u128)
+                .and_then(|value| u64::try_from(value).ok())
                 .ok_or_else(|| StorageError::corrupted("execution event sequence exhausted"))?;
-            let first = transaction.unwrap_or(seq);
-            let event = ExecutionEvent {
-                job,
-                seq,
-                previous_seq,
-                transaction: first,
-                at: now,
-                kind,
-            };
-            if events
-                .insert((job.get(), seq), encode_event(&event)?.as_slice())?
-                .is_some()
-            {
-                return Err(StorageError::corrupted(
-                    "execution event would overwrite history",
-                ));
+            let start = last - (N as u64 - 1);
+            let first = transaction.unwrap_or(start);
+            for (seq, kind) in (start..=last).zip(kinds) {
+                if (previous_seq == 0) != matches!(kind, ExecutionEventKind::Created { .. }) {
+                    return Err(StorageError::corrupted(
+                        "execution creation event ordering is invalid",
+                    ));
+                }
+                let event = ExecutionEvent {
+                    job,
+                    seq,
+                    previous_seq,
+                    transaction: first,
+                    at: now,
+                    kind,
+                };
+                if events
+                    .insert((job.get(), seq), encode_event(&event)?.as_slice())?
+                    .is_some()
+                {
+                    return Err(StorageError::corrupted(
+                        "execution event would overwrite history",
+                    ));
+                }
+                previous_seq = seq;
             }
-            tx.open_table(EXECUTION_COMMITS)?.insert(first, seq)?;
-            sequences.insert(EVENT_SEQUENCE_KEY, u128::from(seq))?;
-            Ok((seq, first))
+            tx.open_table(EXECUTION_COMMITS)?.insert(first, last)?;
+            sequences.insert(EVENT_SEQUENCE_KEY, u128::from(last))?;
+            Ok((last, first))
         })?;
         self.execution_transaction = Some(first);
-        Ok(seq)
+        // Any other event in this transaction requires a fresh job and output snapshot.
+        let change = self
+            .changed_jobs
+            .entry(job)
+            .or_insert(JobChange::Sequence(seq));
+        if !sequence_only {
+            *change = JobChange::Refresh;
+        } else if let JobChange::Sequence(last) = change {
+            *last = seq;
+        }
+        Ok(())
     }
 
     pub(super) fn record_allocation_transition(

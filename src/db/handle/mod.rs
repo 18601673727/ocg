@@ -13,7 +13,7 @@ use crate::db::scheduler_wake::SchedulerWakeSubscription;
 use crate::db::shared::{
     Admission, MaintenanceRequest, Opened, ReadJob, ReadMessage, Shared, admitted,
 };
-use crate::db::worker::{DatabaseHandle, run, settle};
+use crate::db::worker::{DatabaseHandle, settle};
 use crate::db::{errors, redb};
 use crate::host::data_directory::DataDirectory;
 use ::redb::Database;
@@ -124,11 +124,11 @@ impl DatabaseHandle {
         self.shared.observation_changes.after(cursor)
     }
 
-    pub(crate) fn subscribe_outputs(
+    pub(crate) fn subscribe_job(
         &self,
         job: JobId,
-    ) -> crate::support::notification::Subscription {
-        self.shared.output_changes.subscribe(job.get())
+    ) -> crate::support::notification::Subscription<crate::db::JobChange> {
+        self.shared.job_changes.subscribe(job)
     }
 
     pub(crate) fn data_directory(&self) -> DataDirectory {
@@ -230,7 +230,7 @@ impl DatabaseHandle {
         &self,
         command: impl FnOnce(Reply<T>) -> Command,
     ) -> Result<T, DatabaseError> {
-        let (reply, response) = flume::bounded(1);
+        let (reply, response) = oneshot::channel();
         let started = Arc::new(AtomicBool::new(false));
         let operation = {
             let admission = self
@@ -258,7 +258,7 @@ impl DatabaseHandle {
                 })?;
             operation
         };
-        response.recv_async().await.map_err(|_| {
+        response.await.map_err(|_| {
             if started.load(Ordering::SeqCst) {
                 DatabaseError::OutcomeUnknown {
                     operation,
@@ -320,30 +320,6 @@ impl DatabaseHandle {
         .await
     }
 
-    async fn write_output<A: Send + 'static, T: Send + 'static>(
-        &self,
-        job: JobId,
-        args: A,
-        size: impl FnOnce(&A) -> u64,
-        kind: OperationKind,
-        f: impl FnOnce(&mut redb::Batch, A) -> Result<T, redb::BatchError> + Send + 'static,
-    ) -> Result<T, DatabaseError> {
-        let stops = self.native_stops();
-        self.submit(|reply| {
-            Command::custom(args, reply, size, move |args, reply, db, op, commit| {
-                let mut outcome = run(db, op, commit, kind, reply, |batch| {
-                    batch.native_stops = Some(stops);
-                    f(batch, args)
-                });
-                if outcome.committed {
-                    outcome.output_changed = Some(job);
-                }
-                outcome
-            })
-        })
-        .await
-    }
-
     pub(super) async fn read<T: Send + 'static>(
         &self,
         read: impl FnOnce(&Database) -> Result<T, StorageError> + Send + 'static,
@@ -355,7 +331,7 @@ impl DatabaseHandle {
         &self,
         read: impl FnOnce(&Opened) -> Result<T, StorageError> + Send + 'static,
     ) -> Result<T, DatabaseError> {
-        let (reply, response) = flume::bounded(1);
+        let (reply, response) = oneshot::channel();
         let job = {
             let admission = self
                 .shared
@@ -387,10 +363,7 @@ impl DatabaseHandle {
             .send_async(job)
             .await
             .map_err(|_| DatabaseError::ReadPoolStopped)?;
-        response
-            .recv_async()
-            .await
-            .map_err(|_| DatabaseError::ReadInterrupted)?
+        response.await.map_err(|_| DatabaseError::ReadInterrupted)?
     }
 
     pub fn reclaimed_at_open(&self) -> &[(ContentDigest, Result<Reclamation, StoreError>)] {
@@ -425,7 +398,7 @@ impl DatabaseHandle {
     }
 
     pub async fn compact_storage(&self) -> Result<CompactionOutcome, MaintenanceError> {
-        let (reply, response) = flume::bounded(1);
+        let (reply, response) = oneshot::channel();
         {
             let admission = self
                 .shared
@@ -447,7 +420,6 @@ impl DatabaseHandle {
                 })?;
         }
         response
-            .recv_async()
             .await
             .unwrap_or(Err(MaintenanceError::WorkerStopped))
     }

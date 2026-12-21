@@ -2,94 +2,75 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 #[derive(Default)]
-pub(crate) struct Notifications {
-    listeners: Mutex<Vec<Weak<flume::Sender<()>>>>,
+pub(crate) struct Notifications(KeyedNotifications<()>);
+
+struct Channel<T> {
+    sender: flume::Sender<T>,
+    receiver: flume::Receiver<T>,
 }
 
-pub(crate) struct Subscription {
-    _sender: Arc<flume::Sender<()>>,
-    receiver: flume::Receiver<()>,
-}
+pub(crate) struct Subscription<T = ()>(Arc<Channel<T>>);
 
 impl Notifications {
     pub(crate) fn subscribe(&self) -> Subscription {
-        let (sender, receiver) = flume::bounded(1);
-        let sender = Arc::new(sender);
-        let mut listeners = self
-            .listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        listeners.retain(|listener| listener.strong_count() > 0);
-        listeners.push(Arc::downgrade(&sender));
-        Subscription {
-            _sender: sender,
-            receiver,
-        }
+        self.0.subscribe(())
     }
 
     pub(crate) fn publish(&self) {
-        self.listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|listener| {
-                let Some(sender) = listener.upgrade() else {
-                    return false;
-                };
-                match sender.try_send(()) {
-                    Ok(()) | Err(flume::TrySendError::Full(())) => true,
-                    Err(flume::TrySendError::Disconnected(())) => false,
-                }
-            });
+        self.0.publish_all();
     }
 }
 
 #[derive(Default)]
-pub(crate) struct KeyedNotifications<K> {
-    listeners: Mutex<Vec<(K, Weak<flume::Sender<()>>)>>,
+pub(crate) struct KeyedNotifications<K, T = ()> {
+    listeners: Mutex<Vec<(K, Weak<Channel<T>>)>>,
 }
 
-impl<K: Copy + Eq> KeyedNotifications<K> {
-    pub(crate) fn subscribe(&self, key: K) -> Subscription {
+impl<K, T: Default> KeyedNotifications<K, T> {
+    pub(crate) fn subscribe(&self, key: K) -> Subscription<T> {
         let (sender, receiver) = flume::bounded(1);
-        let sender = Arc::new(sender);
+        let channel = Arc::new(Channel { sender, receiver });
         let mut listeners = self
             .listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         listeners.retain(|(_, listener)| listener.strong_count() > 0);
-        listeners.push((key, Arc::downgrade(&sender)));
-        Subscription {
-            _sender: sender,
-            receiver,
-        }
+        listeners.push((key, Arc::downgrade(&channel)));
+        Subscription(channel)
     }
 
-    pub(crate) fn publish(&self, key: K) {
+    pub(crate) fn publish_all(&self) {
+        self.publish_with(|_| Some(T::default()));
+    }
+
+    pub(crate) fn publish_with(&self, change: impl Fn(&K) -> Option<T>) {
         self.listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(listener_key, listener)| {
-                let Some(sender) = listener.upgrade() else {
+                let Some(update) = change(listener_key) else {
+                    return listener.strong_count() > 0;
+                };
+                let Some(channel) = listener.upgrade() else {
                     return false;
                 };
-                if *listener_key != key {
-                    return true;
+                if let Err(flume::TrySendError::Full(_)) = channel.sender.try_send(update) {
+                    // Publishers are serialized. A coalesced wake must cover every pending change.
+                    let _ = channel.receiver.try_recv();
+                    let _ = channel.sender.try_send(T::default());
                 }
-                match sender.try_send(()) {
-                    Ok(()) | Err(flume::TrySendError::Full(())) => true,
-                    Err(flume::TrySendError::Disconnected(())) => false,
-                }
+                true
             });
     }
 }
 
-impl Subscription {
-    pub(crate) async fn changed(&self) -> Result<(), flume::RecvError> {
-        self.receiver.recv_async().await
+impl<T> Subscription<T> {
+    pub(crate) async fn changed(&self) -> Result<T, flume::RecvError> {
+        self.0.receiver.recv_async().await
     }
 
     pub(crate) fn clear(&self) {
-        while self.receiver.try_recv().is_ok() {}
+        while self.0.receiver.try_recv().is_ok() {}
     }
 }
 

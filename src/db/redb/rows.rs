@@ -497,13 +497,13 @@ pub(super) fn decode_project(key: u128, bytes: &[u8]) -> DecodeResult<ProjectRec
     })
 }
 
-pub(super) fn decode_project_root(key: u128, bytes: &[u8]) -> DecodeResult<(ProjectId, String)> {
+pub(super) fn decode_project_root(key: u128, bytes: &[u8]) -> DecodeResult<(ProjectId, &Path)> {
     let mut d = Dec::new(bytes, TAG_PROJECT)?;
     let id = ProjectId::new(d.u128()?);
     check_table_key("project", key, id.get())?;
-    d.str()?;
-    d.ostr()?;
-    Ok((id, d.str()?))
+    d.str_ref()?;
+    d.opt(Dec::str_ref)?;
+    Ok((id, Path::new(d.str_ref()?)))
 }
 
 pub(super) fn encode_tool_evidence(record: &ToolEvidenceRecord) -> Vec<u8> {

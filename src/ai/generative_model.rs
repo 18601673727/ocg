@@ -19,10 +19,11 @@ use super::providers::{
     ProviderOutputSink, ResponseFacts, UsageCapture, announce, anthropic, endpoint,
     incomplete_tool_calls, openai_compatible, responses, unannounced_fact,
 };
-use crate::db::entities::{ChatFinishReason, NormalizedUsage, ProviderFailure};
 use crate::db::entities::{
-    FrozenExecutionConfig, FrozenLlmConfig, IntermediateOutputKind, LlmTransport,
+    BUILT_IN_COMMANDS, CommandStatus, FrozenExecutionConfig, FrozenLlmConfig,
+    IntermediateOutputKind, LlmTransport, ProjectRecord,
 };
+use crate::db::entities::{ChatFinishReason, NormalizedUsage, ProviderFailure};
 
 const STREAM_OUTPUT_BUFFER_BYTES: usize = 4 * 1024;
 const STREAM_OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(5);
@@ -32,27 +33,46 @@ pub(crate) const CHART_INSTRUCTIONS: &str = "For line, bar, pie, or combo charts
      {\"type\":\"line|bar|pie|combo\",\"labels\":[\"label\"],\"series\":[{\"label\":\"series\",\"data\":[1],\"type\":\"line|bar\",\"axis\":\"left|right\"}],\"ariaLabel\":\"accessible description\"}. \
      Series `type` and `axis` are optional; pie requires exactly one series.";
 
-pub(crate) fn ground_project(
-    name: &str,
-    root: &str,
-    grant: Option<&str>,
-    command_names: &[&str],
-) -> ChatMessage {
+pub(super) fn ground_project(project: &ProjectRecord, grant: Option<&str>) -> ChatMessage {
+    let name = &project.name;
+    let root = &project.root;
     let allows = match grant {
         Some("code") => "read, edit and run commands",
         Some("edit") => "read and edit",
         _ => "read",
     };
     let commands = if grant == Some("code") {
-        format!(" The commands you may run: {}.", command_names.join(", "))
+        let command_names = BUILT_IN_COMMANDS
+            .into_iter()
+            .chain(
+                project
+                    .commands
+                    .iter()
+                    .filter(|command| command.status == CommandStatus::Allowed)
+                    .map(|command| command.name.as_str()),
+            )
+            .collect::<Vec<_>>();
+        format!(
+            " The initially configured command names are {}. Commands start in this Workspace. \
+             For authorized work that uses owner-local settings or a remote host, use the project's documented command entry points. \
+             Keep private settings inside those commands and check their results before making claims about external work.",
+            command_names.join(", ")
+        )
     } else {
         String::new()
     };
     ChatMessage::system(format!(
-        "You work in the Project {name:?}. Its Workspace's absolute root is {root}. Your grant allows: {allows}.{commands} Every tool path is relative to this root. \
-         Paths outside this Workspace cannot be reached. If asked to act outside it, \
-         say that you cannot reach that path instead of claiming you acted there."
+        "You work in the Project {name:?}. Its Workspace's absolute root is {root}. Your grant allows: {allows}.{commands} \
+         Workspace file and search tools accept paths relative to this root and enforce its boundary."
     ))
+}
+
+pub(super) fn agent_instructions(frozen: &FrozenExecutionConfig) -> Option<&str> {
+    frozen
+        .agent
+        .as_ref()
+        .and_then(|agent| agent.instructions.as_deref())
+        .filter(|instructions| !instructions.is_empty())
 }
 
 #[must_use]
@@ -60,26 +80,7 @@ pub fn objective_conversation(
     frozen: &FrozenExecutionConfig,
     objective: Option<&str>,
 ) -> ChatConversation {
-    let mut messages = Vec::new();
-    if let Some(instructions) = frozen
-        .agent
-        .as_ref()
-        .and_then(|agent| agent.instructions.as_deref())
-        .filter(|instructions| !instructions.is_empty())
-    {
-        messages.push(
-            if frozen.llm.provider.transport == LlmTransport::OpenAiResponses {
-                ChatMessage::developer(instructions)
-            } else {
-                ChatMessage::system(instructions)
-            },
-        );
-    }
-    messages.push(ChatMessage::user(objective.unwrap_or("")));
-    ChatConversation {
-        messages,
-        ..ChatConversation::default()
-    }
+    objective_conversation_with_images(frozen, objective, &[])
 }
 
 #[must_use]
@@ -88,23 +89,39 @@ pub fn objective_conversation_with_images(
     objective: Option<&str>,
     images: &[ImageInput],
 ) -> ChatConversation {
-    let mut conversation = objective_conversation(frozen, objective);
-    if images.is_empty() {
-        return conversation;
+    let mut messages = Vec::new();
+    if let Some(instructions) = agent_instructions(frozen) {
+        messages.push(
+            if frozen.llm.provider.transport == LlmTransport::OpenAiResponses {
+                ChatMessage::developer(instructions)
+            } else {
+                ChatMessage::system(instructions)
+            },
+        );
     }
-    let text = objective
-        .filter(|objective| !objective.is_empty())
-        .map(|text| ContentPartWire::Text {
-            text: text.to_owned(),
-        });
+    messages.push(objective_message(objective.unwrap_or_default(), images));
+    ChatConversation {
+        messages,
+        ..ChatConversation::default()
+    }
+}
+
+pub(super) fn objective_message<'a>(
+    objective: &str,
+    images: impl IntoIterator<Item = &'a ImageInput>,
+) -> ChatMessage {
+    let mut images = images.into_iter().peekable();
+    if images.peek().is_none() {
+        return ChatMessage::user(objective);
+    }
+    let text = (!objective.is_empty()).then(|| ContentPartWire::Text {
+        text: objective.to_owned(),
+    });
     let parts = text
         .into_iter()
-        .chain(images.iter().map(ImageInput::part))
+        .chain(images.map(ImageInput::part))
         .collect();
-    if let Some(user) = conversation.messages.last_mut() {
-        *user = ChatMessage::user_parts(parts);
-    }
-    conversation
+    ChatMessage::user_parts(parts)
 }
 
 pub(crate) fn request_body(
@@ -180,23 +197,17 @@ pub(crate) async fn execute_conversation(
     mut sink: Option<&mut dyn ProviderOutputSink>,
 ) -> Result<ProviderExecutionResult, ProviderExecutionError> {
     let mut announced = false;
-    let result = if let Some(reason) = frozen.llm.provider.transport.execution_refusal() {
-        Err(ProviderExecutionError::NotDelivered {
-            message: reason.to_owned(),
-        })
-    } else {
-        let config = config.for_profile(frozen);
-        exchange(
-            frozen,
-            conversation,
-            body,
-            resolver,
-            &config,
-            &mut sink,
-            &mut announced,
-        )
-        .await
-    };
+    let config = config.for_profile(frozen);
+    let result = exchange(
+        frozen,
+        conversation,
+        body,
+        resolver,
+        &config,
+        &mut sink,
+        &mut announced,
+    )
+    .await;
     if let Err(error) = &result
         && !announced
     {
@@ -416,7 +427,7 @@ async fn parse_stream(
         &mut output,
     )
     .await;
-    capture.finish(&mut output, false).await;
+    capture.flush_pending(&mut output).await;
     let flushed = output.flush().await;
     match (result, flushed) {
         (result, Ok(())) => result,
@@ -434,6 +445,7 @@ async fn parse_stream(
 struct StreamOutput<'a> {
     sink: Option<&'a mut dyn ProviderOutputSink>,
     text: String,
+    final_usage: Option<ProviderObservation>,
     kind: IntermediateOutputKind,
     part: (u32, u32),
     started: Option<Instant>,
@@ -444,6 +456,7 @@ impl<'a> StreamOutput<'a> {
         Self {
             sink,
             text: String::with_capacity(STREAM_OUTPUT_BUFFER_BYTES),
+            final_usage: None,
             kind: IntermediateOutputKind::Progress,
             part: (0, 0),
             started: None,
@@ -495,7 +508,7 @@ impl<'a> StreamOutput<'a> {
     }
 
     async fn flush(&mut self) -> Result<(), OutputSinkError> {
-        if self.text.is_empty() {
+        if self.text.is_empty() && self.final_usage.is_none() {
             return Ok(());
         }
         self.started = None;
@@ -506,9 +519,13 @@ impl<'a> StreamOutput<'a> {
             }
         }
         let text = ClearOnDrop(&mut self.text);
-        match self.sink.as_deref_mut() {
-            Some(sink) => sink.append(self.kind, self.part, text.0.as_str()).await,
-            None => Ok(()),
+        match (self.sink.as_deref_mut(), self.final_usage.take()) {
+            (Some(sink), Some(usage)) => {
+                sink.finish_stream(usage, self.kind, self.part, text.0)
+                    .await
+            }
+            (Some(sink), None) => sink.append(self.kind, self.part, text.0).await,
+            (None, _) => Ok(()),
         }
     }
 }
@@ -933,7 +950,7 @@ async fn parse_stream_body(
             response.incomplete("provider stream ended without a finish event", status_code)
         );
     }
-    capture.finish(output, true).await;
+    output.final_usage = capture.take_final();
     let (tool_calls, refused) =
         response
             .tool_calls

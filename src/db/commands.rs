@@ -11,7 +11,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(super) type Reply<T> = flume::Sender<Result<T, DatabaseError>>;
+pub(super) type Reply<T> = oneshot::Sender<Result<T, DatabaseError>>;
 
 pub(super) enum Message {
     Run(Box<Envelope>),
@@ -20,7 +20,7 @@ pub(super) enum Message {
 
 pub(super) enum Maintenance {
     FilesystemFailure { reason: ProtectionReason },
-    CompactStorage(flume::Sender<Result<CompactionOutcome, MaintenanceError>>),
+    CompactStorage(oneshot::Sender<Result<CompactionOutcome, MaintenanceError>>),
 }
 
 impl Maintenance {

@@ -3,8 +3,8 @@ use super::super::wire::{INCONSISTENT_RECORD, Refusal, Reply};
 use super::headers::header_views;
 use super::validation::profile_id;
 use super::{
-    DecisionAgentProfileView, DecisionLimitsView, DecisionProfileView, LlmProfileView,
-    ManagedAgentView, ProfileExecutorView, ProfilesView, ProviderView,
+    DecisionAgentProfileView, DecisionProfileView, LlmProfileView, ManagedAgentView,
+    ProfileExecutorView, ProfilesView, ProviderView,
 };
 use crate::db::DatabaseHandle;
 use crate::db::entities::{ConfigBody, ConfigId, ConnectionConfig, ExecutionOperation, ProfileId};
@@ -124,15 +124,14 @@ fn build_profiles_page(
                     .capabilities
                     .iter()
                     .filter_map(|(operation, protocol)| match (operation, protocol) {
-                        (ExecutionOperation::LlmRequest, Some(protocol))
-                            if protocol.execution_refusal().is_none() =>
-                        {
+                        (ExecutionOperation::LlmRequest, Some(protocol)) => {
                             Some(ProfileExecutorView {
                                 id: executor.id.to_string(),
                                 protocol: protocol.as_str().to_owned(),
                             })
                         }
-                        _ => None,
+                        (ExecutionOperation::LlmRequest, None)
+                        | (ExecutionOperation::Decision, _) => None,
                     })
                     .collect();
                 if !offered.is_empty() {
@@ -256,12 +255,7 @@ fn build_profiles_page(
                         .iter()
                         .map(|capability| capability.as_str().to_owned())
                         .collect(),
-                    limits: DecisionLimitsView {
-                        max_input_tokens_per_request: model.limits.max_input_tokens_per_request,
-                        max_output_tokens_per_request: model.limits.max_output_tokens_per_request,
-                        max_input_tokens_per_question: model.limits.max_input_tokens_per_question,
-                        max_output_tokens_per_question: model.limits.max_output_tokens_per_question,
-                    },
+                    limits: model.limits,
                     editable: true,
                     created_at_us: record.created_at.as_unix_micros(),
                     updated_at_us: record.updated_at.as_unix_micros(),

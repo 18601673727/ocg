@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
@@ -6,16 +7,18 @@ use std::time::Duration;
 
 use ntex::util::{Either, select};
 
-use super::registry::{FailureCertainty, ToolFailure, ToolFuture, ToolOffer, ToolStart};
+use super::registry::{
+    FailureCertainty, Registration, ToolFailure, ToolFuture, ToolOffer, ToolStart,
+};
 use crate::ai::providers::CancellationToken;
 use crate::ai::providers::openai_compatible::{
     ChatConversation, CompletedToolCall, InvalidToolCall,
 };
 use crate::db::entities::ToolCallRefusal;
 use crate::db::entities::{
-    AuthorizationBasis, ContentDigest, JobToolCall, MAX_STORED_TOOL_ARGUMENTS_BYTES,
-    NotInvokedReason, RequestNumber, ToolAdmission, ToolCallRef, ToolDecision, ToolEffect,
-    ToolEvidence, ToolOutcome, ToolOutcomeKind, ToolPayload, UncertainCause, Violation,
+    AutomaticToolAnswer, ContentDigest, JobToolCall, MAX_STORED_TOOL_ARGUMENTS_BYTES,
+    NotInvokedReason, ProjectCommand, RequestNumber, ToolAdmission, ToolCallRef, ToolDecision,
+    ToolEffect, ToolEvidence, ToolOutcome, ToolOutcomeKind, ToolPayload, UncertainCause, Violation,
     WithheldReason,
 };
 use crate::db::{DatabaseError, DatabaseHandle, DevelopmentHandoff};
@@ -41,13 +44,38 @@ impl Default for ToolLoopLimits {
     }
 }
 
-#[derive(Clone, Debug)]
 pub(crate) struct ToolExecution {
     pub(crate) decider: bool,
+    pub(crate) unattended: bool,
     pub(crate) offer: ToolOffer,
     pub(crate) limits: ToolLoopLimits,
     pub(crate) stops: crate::db::NativeStops,
     pub(crate) workspace: Option<crate::workspace::files::read::Workspace>,
+    #[cfg(unix)]
+    pub(super) command_runner: Option<std::sync::Arc<super::workspace::command::RunCommand>>,
+}
+
+#[cfg(unix)]
+impl ToolExecution {
+    pub(crate) fn add_temporary_commands(
+        &mut self,
+        commands: Vec<ProjectCommand>,
+    ) -> Result<bool, super::registry::ToolRegistryError> {
+        use crate::workspace::command::TOOL_NAME;
+
+        let Some(runner) = &self.command_runner else {
+            return Err(super::registry::ToolRegistryError::Unauthorized(
+                TOOL_NAME.to_owned(),
+            ));
+        };
+        if commands.is_empty() || !runner.add_temporary_commands(commands) {
+            return Ok(false);
+        }
+        let mut registry = super::registry::ToolRegistry::default();
+        runner.register(&mut registry, true)?;
+        self.offer.replace(TOOL_NAME, registry)?;
+        Ok(true)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,24 +172,52 @@ pub(crate) const ASK_USER_TOOL_NAME: &str = "ask_user";
 
 pub(crate) const REQUEST_COMMAND_TOOL_NAME: &str = "workspace_request_command";
 
-fn needs_decision(name: &str, arguments: &str) -> Option<fn(ToolAdmission) -> ToolDecision> {
-    match name {
-        ASK_USER_TOOL_NAME | "job_dispatch" | "job_ask_parent" => {
-            Some(ToolDecision::AwaitingAnswer)
+enum PreparedCall<'a> {
+    Refused(Cow<'a, InvalidToolCall>),
+    NoDecider,
+    Awaiting(&'a Registration, fn(ToolAdmission) -> ToolDecision),
+    Execute(&'a Registration, Target),
+}
+
+enum Target {
+    Job(Option<JobToolCall>),
+    Handler(serde_json::Value),
+}
+
+impl<'a> PreparedCall<'a> {
+    fn new(
+        name: &str,
+        tool: &'a Registration,
+        arguments: serde_json::Value,
+        decider: bool,
+    ) -> Self {
+        let target = if JobToolCall::is_job_tool(name) {
+            Target::Job(JobToolCall::from_arguments(name, arguments))
+        } else {
+            Target::Handler(arguments)
+        };
+        let decide: fn(ToolAdmission) -> ToolDecision = match name {
+            ASK_USER_TOOL_NAME | "job_dispatch" | "job_ask_parent" => ToolDecision::AwaitingAnswer,
+            REQUEST_COMMAND_TOOL_NAME | "job_assign" => ToolDecision::AwaitingApproval,
+            "job_plan" if matches!(&target, Target::Job(Some(job)) if job.routes_plan()) => {
+                ToolDecision::AwaitingAnswer
+            }
+            _ => return Self::Execute(tool, target),
+        };
+        if decider || name == "job_ask_parent" {
+            Self::Awaiting(tool, decide)
+        } else {
+            Self::NoDecider
         }
-        REQUEST_COMMAND_TOOL_NAME | "job_assign" => Some(ToolDecision::AwaitingApproval),
-        "job_plan"
-            if JobToolCall::parse(name, arguments).is_some_and(|call| call.routes_plan()) =>
-        {
-            Some(ToolDecision::AwaitingAnswer)
-        }
-        _ => None,
     }
 }
 
 #[derive(Debug)]
 pub(crate) enum CallAnswers {
-    Answered(Vec<String>),
+    Answered {
+        answers: Vec<String>,
+        temporary_commands: Vec<ProjectCommand>,
+    },
     Awaiting(Vec<u32>),
 }
 
@@ -174,14 +230,10 @@ pub(crate) struct CallSite<'a> {
 impl CallSite<'_> {
     fn call(&self, call: &CompletedToolCall) -> ToolCallRef {
         ToolCallRef {
-            job: self.handoff_job(),
+            job: self.handoff.job(),
             request: self.request,
             index: call.index,
         }
-    }
-
-    fn handoff_job(&self) -> crate::db::entities::JobId {
-        self.handoff.job()
     }
 }
 
@@ -203,20 +255,13 @@ fn refusal_answer(refusal: &InvalidToolCall) -> String {
     serde_json::json!({"refused": refusal.kind.as_str(), "reason": refusal.message}).to_string()
 }
 
-pub(crate) async fn answer_calls(
-    tools: &ToolExecution,
+async fn prepare_calls<'a>(
+    tools: &'a ToolExecution,
     site: &CallSite<'_>,
     conversation: &ChatConversation,
     calls: &[CompletedToolCall],
-    refused: &[InvalidToolCall],
-    cancellation: &CancellationToken,
-) -> Result<CallAnswers, ToolLoopStop> {
-    if let Some(reason) = cancellation.reason() {
-        return Err(ToolLoopStop::Interrupted {
-            reason,
-            effect_unknown: false,
-        });
-    }
+    refused: &'a [InvalidToolCall],
+) -> Result<Vec<PreparedCall<'a>>, ToolLoopStop> {
     let earlier = conversation
         .messages
         .iter()
@@ -237,11 +282,15 @@ pub(crate) async fn answer_calls(
             .iter()
             .find(|refusal| refusal.index == Some(call.index))
         {
-            prepared.push(Err(refusal));
+            prepared.push(PreparedCall::Refused(Cow::Borrowed(refusal)));
             continue;
         }
-        let dispatch = match tools.offer.resolve(call) {
-            Ok(dispatch) => dispatch,
+        let (tool, arguments) = match tools.offer.resolve(call) {
+            Ok(resolved) => resolved,
+            Err(refusal) if tools.unattended => {
+                prepared.push(PreparedCall::Refused(Cow::Owned(refusal)));
+                continue;
+            }
             Err(refusal) => return Err(refuse(site, call, refusal).await),
         };
         if call.arguments.len() > MAX_STORED_TOOL_ARGUMENTS_BYTES {
@@ -253,77 +302,59 @@ pub(crate) async fn answer_calls(
                     call.index
                 ),
             );
-            return Err(refuse(site, call, refusal).await);
-        }
-        prepared.push(Ok(dispatch));
-    }
-
-    // Keep read-only results when a user decision may pause the Turn before the next request.
-    let retain_results = calls.iter().zip(&prepared).any(|(call, dispatch)| {
-        dispatch.is_ok()
-            && needs_decision(&call.name, &call.arguments).is_some()
-            && (tools.decider || call.name == "job_ask_parent")
-    });
-    let limits = &tools.limits;
-    let mut answers = Vec::with_capacity(calls.len());
-    let mut awaiting = Vec::new();
-    for (call, dispatch) in calls.iter().zip(prepared) {
-        if let Some(reason) = cancellation.reason() {
-            return Err(ToolLoopStop::Interrupted {
-                reason,
-                effect_unknown: false,
-            });
-        }
-        let dispatch = match dispatch {
-            Ok(dispatch) => dispatch,
-            Err(refusal) => {
-                record_refusal(site, call, refusal).await?;
-                answers.push(refusal_answer(refusal));
+            if tools.unattended {
+                prepared.push(PreparedCall::Refused(Cow::Owned(refusal)));
                 continue;
             }
-        };
-        if let Err(refusal) = tools.offer.recheck(call) {
             return Err(refuse(site, call, refusal).await);
         }
-        let index = call.index;
-        let reference = site.call(call);
-        let is_job_tool = JobToolCall::is_job_tool(&call.name);
-        let job_call = if is_job_tool {
-            JobToolCall::parse(&call.name, &call.arguments)
-        } else {
-            None
-        };
-        let effect = if job_call.as_ref().is_some_and(JobToolCall::reads_limits) {
-            ToolEffect::ReadOnly
-        } else {
-            dispatch.effect
-        };
-        let stoppable = dispatch.spawns;
-        let decided = ToolAdmission {
-            handler_version: dispatch.version,
-            effect,
-            parameters: dispatch.schema,
-            arguments: ToolPayload::new(call.arguments.clone()),
-            authorization: AuthorizationBasis::RegistryGrant,
-        };
-        if let Some(awaiting_decision) = needs_decision(&call.name, &call.arguments) {
-            if tools.decider || call.name == "job_ask_parent" {
-                match record_decision(site, call, awaiting_decision(decided)).await {
-                    Ok(()) => awaiting.push(index),
-                    Err(ToolLoopStop::AdmissionRefused { violation, .. })
-                        if matches!(call.name.as_str(), "job_ask_parent" | "job_plan") =>
-                    {
-                        let refusal = InvalidToolCall::at(
-                            ToolCallRefusal::Unauthorized,
-                            index,
-                            violation.to_string(),
-                        );
-                        record_refusal(site, call, &refusal).await?;
-                        answers.push(refusal_answer(&refusal));
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
+        prepared.push(PreparedCall::new(
+            &call.name,
+            tool,
+            arguments,
+            tools.decider,
+        ));
+    }
+
+    Ok(prepared)
+}
+
+fn check_cancelled(cancellation: &CancellationToken) -> Result<(), ToolLoopStop> {
+    if let Some(reason) = cancellation.reason() {
+        return Err(ToolLoopStop::Interrupted {
+            reason,
+            effect_unknown: false,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) async fn answer_calls(
+    tools: &ToolExecution,
+    site: &CallSite<'_>,
+    conversation: &ChatConversation,
+    calls: &[CompletedToolCall],
+    refused: &[InvalidToolCall],
+    cancellation: &CancellationToken,
+) -> Result<CallAnswers, ToolLoopStop> {
+    check_cancelled(cancellation)?;
+    let prepared = prepare_calls(tools, site, conversation, calls, refused).await?;
+    // Keep read-only results when a user decision may pause the Turn before the next request.
+    let retain_results = prepared
+        .iter()
+        .any(|item| matches!(item, PreparedCall::Awaiting(..)));
+    let mut answers = Vec::with_capacity(calls.len());
+    let mut awaiting = Vec::new();
+    let mut temporary_commands = Vec::new();
+    for (call, prepared) in calls.iter().zip(prepared) {
+        check_cancelled(cancellation)?;
+        let (tool, target) = match prepared {
+            PreparedCall::Execute(tool, target) => (tool, target),
+            PreparedCall::Refused(refusal) => {
+                answers.push(record_refusal(site, call, &refusal).await?);
+                continue;
+            }
+            PreparedCall::NoDecider => {
                 record_decision(
                     site,
                     call,
@@ -334,126 +365,152 @@ pub(crate) async fn answer_calls(
                     serde_json::json!({"refused": "no_decider", "reason": "no user decides for this execution"})
                         .to_string(),
                 );
+                continue;
             }
-            continue;
+            PreparedCall::Awaiting(tool, decide) => {
+                match record_decision(site, call, decide(tool.admission(call))).await {
+                    Ok(None) => awaiting.push(call.index),
+                    Ok(Some(answer)) => {
+                        answers.push(answer.value);
+                        temporary_commands.extend(answer.temporary_command);
+                    }
+                    Err(ToolLoopStop::AdmissionRefused { violation, .. }) => {
+                        let refusal = InvalidToolCall::at(
+                            ToolCallRefusal::Unauthorized,
+                            call.index,
+                            violation.to_string(),
+                        );
+                        answers.push(record_refusal(site, call, &refusal).await?);
+                    }
+                    Err(error) => return Err(error),
+                }
+                continue;
+            }
+        };
+        let reference = site.call(call);
+        let mut admission = tool.admission(call);
+        if matches!(&target, Target::Job(Some(job)) if job.reads_limits()) {
+            admission.effect = ToolEffect::ReadOnly;
         }
-        let spawns = decided.spawns();
-        let mut starting = spawns.then(|| site.database.command_start(site.handoff, reference));
+        let mut starting = admission
+            .spawns()
+            .then(|| site.database.command_start(site.handoff, reference));
         if let Some(starting) = &mut starting {
             starting.admission_pending();
         }
-        let admission = ToolEvidence {
-            call: reference,
-            tool_call_id: call.id.clone(),
-            name: call.name.clone(),
-            spawns,
-            decision: ToolDecision::Admitted(decided),
-        };
-        match site
-            .database
-            .record_development_tool_decision(site.handoff, admission)
-            .await
-        {
-            Ok(()) => {}
-            Err(DatabaseError::Rejected(violation)) => {
+        if let Err(error) = record_decision(site, call, ToolDecision::Admitted(admission)).await {
+            if let ToolLoopStop::AdmissionRefused { violation, .. } = &error {
                 if let Some(starting) = &mut starting {
                     starting.admission_refused();
                 }
-                if matches!(
-                    &violation,
+                let requires_plan = matches!(
+                    violation,
                     Violation::PlanRequired | Violation::PlanRequiredLowConfidence
-                ) {
-                    let refusal = InvalidToolCall::at(
-                        ToolCallRefusal::Unauthorized,
-                        index,
+                );
+                if requires_plan || tools.unattended {
+                    let message = if requires_plan {
                         format!(
-                            "{violation}. This tool was not invoked. Submit job_plan before retrying side-effecting tools, including workspace_run_command. You may instead finish using the results already available."
-                        ),
-                    );
-                    record_refusal(site, call, &refusal).await?;
-                    answers.push(refusal_answer(&refusal));
+                            "{violation}. Submit job_plan before retrying side-effecting tools."
+                        )
+                    } else {
+                        violation.to_string()
+                    };
+                    let refusal =
+                        InvalidToolCall::at(ToolCallRefusal::Unauthorized, call.index, message);
+                    answers.push(record_refusal(site, call, &refusal).await?);
                     continue;
                 }
-                return Err(ToolLoopStop::AdmissionRefused { index, violation });
             }
-            Err(_) => {
-                return Err(ToolLoopStop::EvidenceNotRecorded {
-                    index,
-                    outcome: None,
-                });
-            }
+            return Err(error);
         }
+        let admitted = AdmittedCall {
+            site,
+            reference,
+            retain_results,
+        };
         if let Some(reason) = cancellation.reason() {
-            return Err(cancelled_before_invocation(site, reference, reason).await);
+            return Err(admitted.cancelled_before_invocation(reason).await);
         }
-        if let Err(refusal) = tools.offer.recheck(call) {
-            let outcome = ToolOutcome::NotInvoked {
-                reason: NotInvokedReason::Refused(refusal.kind),
-            };
-            return Err(conclude(site, reference, outcome, ToolLoopStop::Refused(refusal)).await);
-        }
-        if is_job_tool {
-            let Some(job_call) = job_call else {
-                let message = "the arguments do not fit the job tool".to_owned();
-                answer_failed(
-                    site,
-                    reference,
-                    index,
-                    ToolOutcome::NotApplied {
-                        message: message.clone(),
-                    },
-                    "not_applied",
-                    &message,
-                    &mut answers,
-                )
-                .await?;
-                continue;
-            };
-            match site
-                .database
-                .apply_development_job_tool(site.handoff, reference, job_call, retain_results)
-                .await
-            {
-                Ok(applied) => {
-                    for token in applied.running {
-                        tools.stops.cancel(token);
-                    }
-                    if let Err(error) = site.database.settle_child_turns(applied.ended).await {
-                        log::warn!(
-                            "the parents of the turns a job tool ended were not told: {error}"
-                        );
-                    }
-                    answers.push(applied.value.to_string());
-                    continue;
-                }
-                Err(DatabaseError::Rejected(violation)) => {
-                    let message = violation.to_string();
-                    answer_failed(
-                        site,
-                        reference,
-                        index,
-                        ToolOutcome::NotApplied {
-                            message: message.clone(),
-                        },
-                        "not_applied",
-                        &message,
-                        &mut answers,
+        let answer = match target {
+            Target::Job(job) => admitted.apply_job(tools, job).await?,
+            Target::Handler(arguments) => {
+                admitted
+                    .invoke(
+                        tool,
+                        arguments,
+                        ToolStart::with_starting(starting),
+                        tools.limits.handler_timeout,
+                        cancellation,
                     )
-                    .await?;
-                    continue;
-                }
-                Err(_) => {
-                    return Err(ToolLoopStop::EvidenceNotRecorded {
-                        index,
-                        outcome: None,
-                    });
-                }
+                    .await?
             }
+        };
+        answers.push(answer);
+    }
+    Ok(if awaiting.is_empty() {
+        CallAnswers::Answered {
+            answers,
+            temporary_commands,
         }
-        let handler = dispatch.handler;
-        let arguments = dispatch.arguments;
-        let stopping_handler = handler.clone();
-        let start = ToolStart::with_starting(starting);
+    } else {
+        CallAnswers::Awaiting(awaiting)
+    })
+}
+
+struct AdmittedCall<'a> {
+    site: &'a CallSite<'a>,
+    reference: ToolCallRef,
+    retain_results: bool,
+}
+
+impl AdmittedCall<'_> {
+    async fn apply_job(
+        &self,
+        tools: &ToolExecution,
+        job: Option<JobToolCall>,
+    ) -> Result<String, ToolLoopStop> {
+        let Some(job) = job else {
+            return self
+                .not_applied("the arguments do not fit the job tool".to_owned())
+                .await;
+        };
+        let site = self.site;
+        match site
+            .database
+            .apply_development_job_tool(site.handoff, self.reference, job, self.retain_results)
+            .await
+        {
+            Ok(applied) => {
+                for token in applied.running {
+                    tools.stops.cancel(token);
+                }
+                if let Err(error) = site.database.settle_child_turns(applied.ended).await {
+                    log::warn!("the parents of the turns a job tool ended were not told: {error}");
+                }
+                Ok(applied.value.to_string())
+            }
+            Err(DatabaseError::Rejected(violation)) => {
+                self.not_applied(violation.to_string()).await
+            }
+            Err(_) => Err(ToolLoopStop::EvidenceNotRecorded {
+                index: self.reference.index,
+                outcome: None,
+            }),
+        }
+    }
+
+    async fn invoke(
+        &self,
+        tool: &Registration,
+        arguments: serde_json::Value,
+        start: ToolStart,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<String, ToolLoopStop> {
+        let reference = self.reference;
+        let read_only = tool.effect == ToolEffect::ReadOnly;
+        let index = reference.index;
+        let handler = tool.handler.clone();
         let invocation_start = start.clone();
         let invocation = CatchPanic(Box::pin(async move {
             handler
@@ -463,7 +520,7 @@ pub(crate) async fn answer_calls(
         let timed = async {
             let expires = async {
                 start.wait().await;
-                ntex::time::sleep(start.remaining(limits.handler_timeout)).await;
+                ntex::time::sleep(start.remaining(timeout)).await;
             };
             match select(invocation, expires).await {
                 Either::Left(result) => Ok(result),
@@ -472,112 +529,90 @@ pub(crate) async fn answer_calls(
         };
         let ran = select(cancellation.cancelled(), timed).await;
 
-        let stopped = match &ran {
-            Either::Left(()) | Either::Right(Err(())) | Either::Right(Ok(Err(_))) if stoppable => {
-                stopping_handler.stop(site.handoff_job()).await
-            }
-            _ => Ok(()),
-        };
-        if let Err(failure) = stopped {
+        if !matches!(&ran, Either::Right(Ok(Ok(_))))
+            && tool.handler.spawns()
+            && let Err(failure) = tool.handler.stop(reference.job).await
+        {
             return Err(ToolLoopStop::HandlerUncertain {
                 index,
                 message: failure.message,
             });
         }
-        let read_only = effect == ToolEffect::ReadOnly;
         let (outcome, stop) = match ran {
-            Either::Left(()) if !start.has_started() => (
-                ToolOutcome::NotApplied {
-                    message: "cancelled before the handler started".into(),
-                },
-                ToolLoopStop::Interrupted {
-                    reason: cancellation
-                        .reason()
-                        .unwrap_or(CancellationReason::Unspecified),
-                    effect_unknown: false,
-                },
-            ),
-            Either::Left(()) => (
-                ToolOutcome::Uncertain {
-                    cause: if cancellation.reason() == Some(CancellationReason::Deadline) {
-                        UncertainCause::TimedOut
-                    } else {
-                        UncertainCause::Cancelled
+            Either::Left(()) => {
+                let reason = cancellation
+                    .reason()
+                    .unwrap_or(CancellationReason::Unspecified);
+                let effect_unknown = start.has_started();
+                let outcome = if effect_unknown {
+                    ToolOutcome::Uncertain {
+                        cause: if reason == CancellationReason::Deadline {
+                            UncertainCause::TimedOut
+                        } else {
+                            UncertainCause::Cancelled
+                        },
+                        message: None,
+                    }
+                } else {
+                    ToolOutcome::NotApplied {
+                        message: "cancelled before the handler started".into(),
+                    }
+                };
+                (
+                    outcome,
+                    ToolLoopStop::Interrupted {
+                        reason,
+                        effect_unknown,
                     },
-                    message: None,
-                },
-                ToolLoopStop::Interrupted {
-                    reason: cancellation
-                        .reason()
-                        .unwrap_or(CancellationReason::Unspecified),
-                    effect_unknown: true,
-                },
-            ),
+                )
+            }
             Either::Right(Err(())) => {
+                if read_only {
+                    let message = "the call did not finish within its time limit";
+                    let answer = failed_answer("timed_out", message);
+                    return self
+                        .record_answer(
+                            ToolOutcome::NotApplied {
+                                message: message.to_owned(),
+                            },
+                            answer,
+                        )
+                        .await;
+                }
                 let outcome = ToolOutcome::Uncertain {
                     cause: UncertainCause::TimedOut,
                     message: None,
                 };
-                if read_only {
-                    answer_failed(
-                        site,
-                        reference,
-                        index,
-                        outcome,
-                        "timed_out",
-                        "the call did not finish within its time limit",
-                        &mut answers,
-                    )
-                    .await?;
-                    continue;
-                }
                 (outcome, ToolLoopStop::TimedOut { index })
             }
             Either::Right(Ok(Err(failure))) => match failure.certainty {
                 FailureCertainty::NotApplied => {
-                    let message = failure.message;
-                    let outcome = ToolOutcome::NotApplied {
-                        message: message.clone(),
-                    };
-                    answer_failed(
-                        site,
-                        reference,
-                        index,
-                        outcome,
-                        "not_applied",
-                        &message,
-                        &mut answers,
-                    )
-                    .await?;
-                    continue;
+                    return self.not_applied(failure.message).await;
                 }
-                FailureCertainty::Uncertain if read_only => {
+                FailureCertainty::Uncertain => {
+                    if read_only {
+                        let answer = failed_answer("failed", &failure.message);
+                        return self
+                            .record_answer(
+                                ToolOutcome::NotApplied {
+                                    message: failure.message,
+                                },
+                                answer,
+                            )
+                            .await;
+                    }
                     let outcome = ToolOutcome::Uncertain {
                         cause: UncertainCause::HandlerReported,
                         message: Some(failure.message.clone()),
                     };
-                    answer_failed(
-                        site,
-                        reference,
-                        index,
+                    (
                         outcome,
-                        "failed",
-                        &failure.message,
-                        &mut answers,
+                        ToolLoopStop::HandlerUncertain {
+                            index,
+                            message: failure.message,
+                        },
                     )
-                    .await?;
-                    continue;
                 }
-                FailureCertainty::Uncertain => (
-                    ToolOutcome::Uncertain {
-                        cause: UncertainCause::HandlerReported,
-                        message: Some(failure.message.clone()),
-                    },
-                    ToolLoopStop::HandlerUncertain {
-                        index,
-                        message: failure.message,
-                    },
-                ),
             },
             Either::Right(Ok(Ok(value))) => match serde_json::to_string(&value) {
                 Err(_) => (
@@ -587,7 +622,7 @@ pub(crate) async fn answer_calls(
                     ToolLoopStop::ResultUnserializable { index },
                 ),
                 Ok(content) => {
-                    let outcome = if read_only && !retain_results {
+                    let outcome = if read_only && !self.retain_results {
                         ToolOutcome::CompletedElided {
                             bytes: content.len() as u64,
                             digest: ContentDigest::of(content.as_bytes()),
@@ -597,42 +632,73 @@ pub(crate) async fn answer_calls(
                             result: ToolPayload::new(content.clone()),
                         }
                     };
-                    let kind = outcome.kind();
-                    if site
-                        .database
-                        .record_development_tool_outcome(site.handoff, reference, outcome)
-                        .await
-                        .is_err()
-                    {
-                        return Err(ToolLoopStop::EvidenceNotRecorded {
-                            index,
-                            outcome: Some(kind),
-                        });
-                    }
-                    answers.push(content);
-                    continue;
+                    return self.record_answer(outcome, content).await;
                 }
             },
         };
-        return Err(conclude(site, reference, outcome, stop).await);
+        Err(self.conclude(outcome, stop).await)
     }
-    Ok(if awaiting.is_empty() {
-        CallAnswers::Answered(answers)
-    } else {
-        CallAnswers::Awaiting(awaiting)
-    })
+
+    async fn not_applied(&self, message: String) -> Result<String, ToolLoopStop> {
+        let answer = failed_answer("not_applied", &message);
+        self.record_answer(ToolOutcome::NotApplied { message }, answer)
+            .await
+    }
+
+    async fn record_outcome(&self, outcome: ToolOutcome) -> Result<(), ToolLoopStop> {
+        let kind = outcome.kind();
+        self.site
+            .database
+            .record_development_tool_outcome(self.site.handoff, self.reference, outcome)
+            .await
+            .map_err(|_| ToolLoopStop::EvidenceNotRecorded {
+                index: self.reference.index,
+                outcome: Some(kind),
+            })
+    }
+
+    async fn record_answer(
+        &self,
+        outcome: ToolOutcome,
+        answer: String,
+    ) -> Result<String, ToolLoopStop> {
+        self.record_outcome(outcome).await?;
+        Ok(answer)
+    }
+
+    async fn cancelled_before_invocation(&self, reason: CancellationReason) -> ToolLoopStop {
+        let outcome = ToolOutcome::NotInvoked {
+            reason: NotInvokedReason::Cancelled,
+        };
+        self.conclude(
+            outcome,
+            ToolLoopStop::Interrupted {
+                reason,
+                effect_unknown: false,
+            },
+        )
+        .await
+    }
+
+    async fn conclude(&self, outcome: ToolOutcome, stop: ToolLoopStop) -> ToolLoopStop {
+        match self.record_outcome(outcome).await {
+            Ok(()) => stop,
+            Err(_) if stop.is_unknown() => stop,
+            Err(error) => error,
+        }
+    }
 }
 
 async fn record_decision(
     site: &CallSite<'_>,
     call: &CompletedToolCall,
     decision: ToolDecision,
-) -> Result<(), ToolLoopStop> {
+) -> Result<Option<AutomaticToolAnswer>, ToolLoopStop> {
     let evidence = ToolEvidence {
         call: site.call(call),
         tool_call_id: call.id.clone(),
         name: call.name.clone(),
-        spawns: false,
+        spawns: matches!(&decision, ToolDecision::Admitted(admission) if admission.spawns()),
         decision,
     };
     match site
@@ -640,7 +706,7 @@ async fn record_decision(
         .record_development_tool_decision(site.handoff, evidence)
         .await
     {
-        Ok(()) => Ok(()),
+        Ok(answer) => Ok(answer),
         Err(DatabaseError::Rejected(violation)) => Err(ToolLoopStop::AdmissionRefused {
             index: call.index,
             violation,
@@ -652,29 +718,8 @@ async fn record_decision(
     }
 }
 
-async fn answer_failed(
-    site: &CallSite<'_>,
-    call: ToolCallRef,
-    index: u32,
-    outcome: ToolOutcome,
-    failed: &str,
-    reason: &str,
-    answers: &mut Vec<String>,
-) -> Result<(), ToolLoopStop> {
-    let kind = outcome.kind();
-    if site
-        .database
-        .record_development_tool_outcome(site.handoff, call, outcome)
-        .await
-        .is_err()
-    {
-        return Err(ToolLoopStop::EvidenceNotRecorded {
-            index,
-            outcome: Some(kind),
-        });
-    }
-    answers.push(serde_json::json!({"failed": failed, "reason": reason}).to_string());
-    Ok(())
+fn failed_answer(failed: &str, reason: &str) -> String {
+    serde_json::json!({"failed": failed, "reason": reason}).to_string()
 }
 
 async fn refuse(
@@ -682,69 +727,17 @@ async fn refuse(
     call: &CompletedToolCall,
     refusal: InvalidToolCall,
 ) -> ToolLoopStop {
-    match record_refusal(site, call, &refusal).await {
-        Ok(()) => ToolLoopStop::Refused(refusal),
-        Err(stop) => stop,
-    }
+    let _ = record_decision(site, call, ToolDecision::Refused(refusal.kind)).await;
+    ToolLoopStop::Refused(refusal)
 }
 
 async fn record_refusal(
     site: &CallSite<'_>,
     call: &CompletedToolCall,
     refusal: &InvalidToolCall,
-) -> Result<(), ToolLoopStop> {
-    site.database
-        .record_development_tool_decision(
-            site.handoff,
-            ToolEvidence {
-                call: site.call(call),
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                decision: ToolDecision::Refused(refusal.kind),
-                spawns: false,
-            },
-        )
+) -> Result<String, ToolLoopStop> {
+    record_decision(site, call, ToolDecision::Refused(refusal.kind))
         .await
-        .map_err(|_| ToolLoopStop::Refused(refusal.clone()))
-}
-
-async fn cancelled_before_invocation(
-    site: &CallSite<'_>,
-    call: ToolCallRef,
-    reason: CancellationReason,
-) -> ToolLoopStop {
-    let outcome = ToolOutcome::NotInvoked {
-        reason: NotInvokedReason::Cancelled,
-    };
-    conclude(
-        site,
-        call,
-        outcome,
-        ToolLoopStop::Interrupted {
-            reason,
-            effect_unknown: false,
-        },
-    )
-    .await
-}
-
-async fn conclude(
-    site: &CallSite<'_>,
-    call: ToolCallRef,
-    outcome: ToolOutcome,
-    stop: ToolLoopStop,
-) -> ToolLoopStop {
-    let kind = outcome.kind();
-    match site
-        .database
-        .record_development_tool_outcome(site.handoff, call, outcome)
-        .await
-    {
-        Ok(()) => stop,
-        Err(_) if stop.is_unknown() => stop,
-        Err(_) => ToolLoopStop::EvidenceNotRecorded {
-            index: call.index,
-            outcome: Some(kind),
-        },
-    }
+        .map_err(|_| ToolLoopStop::Refused(refusal.clone()))?;
+    Ok(refusal_answer(refusal))
 }

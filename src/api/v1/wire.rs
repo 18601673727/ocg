@@ -257,7 +257,7 @@ pub(super) fn json_bytes_response(status: StatusCode, body: Vec<u8>) -> HttpResp
         .body(body)
 }
 
-pub(super) fn bounded_json(body: &Value, limit: usize) -> Result<Vec<u8>, Refusal> {
+pub(super) fn bounded_json(body: &impl serde::Serialize, limit: usize) -> Result<Vec<u8>, Refusal> {
     struct Body {
         bytes: Vec<u8>,
         limit: usize,
@@ -335,6 +335,11 @@ pub(super) async fn answer(
             }
             Ok(Route::Subscription(topic)) => {
                 subscriptions::open(shared, request.io().cloned(), topic)
+                    .unwrap_or_else(|refusal| refusal.response())
+            }
+            Ok(Route::ProviderRequest(job, request)) => {
+                super::responses::provider_request(shared, job, request)
+                    .await
                     .unwrap_or_else(|refusal| refusal.response())
             }
             Ok(Route::AttachmentContent(attachment)) => {

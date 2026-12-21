@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
 
 use super::super::{OUTPUT_TOO_LARGE, Refusal, Reply, Shared, dashboard::serialized_len};
-use crate::db::ChatCatalogModel;
 use crate::db::entities::{ConfigId, ModelCapability};
+use crate::db::{ChatCatalog, ChatCatalogModel};
 
 pub(in crate::api::v1) async fn models(
     shared: &Shared,
@@ -11,7 +11,10 @@ pub(in crate::api::v1) async fn models(
     let envelope =
         |models: Vec<Value>, next: Option<ConfigId>| json!({"models": models, "next_before": next});
     let mut size = serialized_len(&envelope(Vec::new(), Some(ConfigId::default())))?;
-    let page = shared.database.gateway_models(before).await?;
+    let page = shared
+        .database
+        .available_models(ChatCatalog::Gateway, before)
+        .await?;
     let mut last_model = None;
     let mut models = Vec::new();
     for record in page.records {

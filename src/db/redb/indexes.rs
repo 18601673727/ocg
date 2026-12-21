@@ -211,23 +211,27 @@ pub(super) fn rebuild_compaction_refs(tx: &WriteTransaction) -> Result<(), Stora
     Ok(())
 }
 
+fn extend_gram(prefix: u64, ch: char) -> u64 {
+    (prefix << 21) | u64::from(u32::from(ch) + 1)
+}
+
 pub(super) fn search_gram(chars: &[char]) -> u64 {
-    chars
-        .iter()
-        .fold(0, |key, ch| (key << 21) | u64::from(u32::from(*ch) + 1))
+    chars.iter().copied().fold(0, extend_gram)
 }
 
 pub(super) fn search_grams(text: &str) -> BTreeSet<u64> {
     let mut grams = BTreeSet::new();
-    let mut window = [char::default(); 3];
-    let mut count = 0;
+    let (mut last, mut pair) = (0, 0);
     for ch in text.to_lowercase().chars() {
-        window.rotate_left(1);
-        window[2] = ch;
-        count = (count + 1).min(3);
-        for length in 1..=count {
-            grams.insert(search_gram(&window[3 - length..]));
+        if pair != 0 {
+            grams.insert(extend_gram(pair, ch));
         }
+        if last != 0 {
+            pair = extend_gram(last, ch);
+            grams.insert(pair);
+        }
+        last = extend_gram(0, ch);
+        grams.insert(last);
     }
     grams
 }
@@ -236,15 +240,20 @@ pub(super) fn update_mutable_turn_search(
     tx: &WriteTransaction,
     conversation: JobId,
     turn: JobId,
-    old: Option<&crate::db::entities::MutableJobInput>,
-    new: &crate::db::entities::MutableJobInput,
+    old: Option<&MutableJobInput>,
+    new: &MutableJobInput,
 ) -> Result<(), StorageError> {
-    let attachments = tx.open_table(ATTACHMENTS)?;
     let grams = |input: &MutableJobInput| {
-        search_input_text(&attachments, input).map(|text| search_grams(&text))
+        if input.attachments().is_empty() {
+            return Ok(search_grams(input.text()));
+        }
+        search_input_text(&tx.open_table(ATTACHMENTS)?, input).map(|text| search_grams(&text))
     };
-    let previous = old.map(grams).transpose()?.unwrap_or_default();
     let next = grams(new)?;
+    let Some(old) = old else {
+        return insert_turn_search_grams(tx, conversation, turn, next);
+    };
+    let previous = grams(old)?;
     let mut index = tx.open_table(CONVERSATION_SEARCH)?;
     for gram in previous.difference(&next) {
         index.remove((conversation.get(), *gram, turn.get()))?;
@@ -255,59 +264,33 @@ pub(super) fn update_mutable_turn_search(
     Ok(())
 }
 
-fn searchable_turn_context(
+pub(super) fn insert_turn_search_grams(
     tx: &WriteTransaction,
     conversation: JobId,
     turn: JobId,
-) -> Result<bool, StorageError> {
-    let conversations = tx.open_table(CONVERSATIONS)?;
-    let jobs = tx.open_table(JOBS)?;
-    let row = conversations
-        .get(conversation.get())?
-        .ok_or_else(|| StorageError::corrupted("search conversation missing"))?;
-    let turn_row = jobs
-        .get(turn.get())?
-        .ok_or_else(|| StorageError::corrupted("search turn missing"))?;
-    let job = jobs::decode_mutable_job(turn.get(), turn_row.value())?;
-    Ok(
-        searchable_conversation(&JobSpec::decode_at(conversation.get(), row.value())?)
-            && job.parent_id == conversation
-            && matches!(
-                job.input.content,
-                crate::db::entities::MutableJobContent::Generative { .. }
-            ),
-    )
-}
-
-fn insert_turn_search_grams(
-    tx: &WriteTransaction,
-    conversation: JobId,
-    turn: JobId,
-    grams: &BTreeSet<u64>,
+    grams: BTreeSet<u64>,
 ) -> Result<(), StorageError> {
-    let mut table = tx.open_table(CONVERSATION_SEARCH)?;
-    for gram in grams {
-        table.insert((conversation.get(), *gram, turn.get()), ())?;
-    }
-    Ok(())
-}
-
-pub(super) fn append_output_search_index(
-    tx: &WriteTransaction,
-    conversation: JobId,
-    turn: JobId,
-    output: &JobOutputRecord,
-    completed: bool,
-) -> Result<(), StorageError> {
-    if output.kind != OutputKind::Result || !searchable_turn_context(tx, conversation, turn)? {
+    let Some((&first, &last)) = grams.first().zip(grams.last()) else {
         return Ok(());
-    }
-    let answer = super::observations::answer_text(tx, turn, output)?;
-    if let Some(text) = answer
-        .as_deref()
-        .or_else(|| search_output_text(output, completed))
+    };
+    let key = |gram| (conversation.get(), gram, turn.get());
+    let mut table = tx.open_table(CONVERSATION_SEARCH)?;
+    let mut cursor = table.lower_bound_mut(std::ops::Bound::Included(key(first)))?;
+    if cursor
+        .peek_next()?
+        .is_none_or(|(next, _)| next.value() > key(last))
     {
-        insert_turn_search_grams(tx, conversation, turn, &search_grams(text))?;
+        for gram in grams {
+            cursor
+                .insert_before(key(gram), ())
+                .map_err(::redb::Error::from)?;
+        }
+        cursor.close()?;
+    } else {
+        cursor.close()?;
+        for gram in grams {
+            table.insert(key(gram), ())?;
+        }
     }
     Ok(())
 }

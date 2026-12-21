@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    NormalizedUsage, ProviderFact, ProviderOutputSink, Timestamp, UsageFinality, Value, announce_at,
+    NormalizedUsage, ProviderFact, ProviderObservation, ProviderOutputSink, Timestamp,
+    UsageFinality, Value, announce_at,
 };
 
 fn counter(value: Option<&Value>) -> Option<u32> {
@@ -128,7 +129,7 @@ impl UsageCapture {
                 .as_ref()
                 .is_some_and(|report| !report.usage_only)
         {
-            self.finish(sink, false).await;
+            self.flush_pending(sink).await;
         }
         let Some(usage) = reported_usage(event) else {
             return;
@@ -186,9 +187,19 @@ impl UsageCapture {
         }
     }
 
-    pub(crate) async fn finish(&mut self, sink: &mut dyn ProviderOutputSink, complete: bool) {
+    pub(crate) fn take_final(&mut self) -> Option<ProviderObservation> {
+        self.pending_final.take().map(|report| ProviderObservation {
+            observed_at: report.at,
+            fact: ProviderFact::Usage {
+                usage: report.usage,
+                finality: UsageFinality::Final,
+            },
+        })
+    }
+
+    pub(crate) async fn flush_pending(&mut self, sink: &mut dyn ProviderOutputSink) {
         if let Some(report) = self.pending_final.take() {
-            let finality = if report.usage_only || complete {
+            let finality = if report.usage_only {
                 UsageFinality::Final
             } else {
                 UsageFinality::Cumulative

@@ -856,29 +856,41 @@ impl JobToolCall {
     }
 
     pub(crate) fn parse(name: &str, arguments: &str) -> Option<Self> {
-        let arguments: serde_json::Value = serde_json::from_str(arguments).ok()?;
-        serde_json::from_value(serde_json::json!({"name": name, "arguments": arguments})).ok()
+        Self::from_arguments(name, serde_json::from_str(arguments).ok()?)
+    }
+
+    pub(crate) fn from_arguments(name: &str, arguments: serde_json::Value) -> Option<Self> {
+        let mut call = serde_json::json!({"name": name});
+        call["arguments"] = arguments;
+        serde_json::from_value(call).ok()
+    }
+
+    fn version(name: &str) -> Option<u8> {
+        match name {
+            "job_plan" => Some(8),
+            "job_assign" | "job_dispatch" => Some(2),
+            "job_limits"
+            | "job_agents"
+            | "job_workers"
+            | "job_message"
+            | "job_report_progress"
+            | "job_ask_parent"
+            | "job_answer_child"
+            | "job_stop"
+            | "job_close"
+            | "job_hold"
+            | "job_unhold"
+            | "job_retry" => Some(1),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_job_tool(name: &str) -> bool {
-        matches!(
-            name,
-            "job_plan"
-                | "job_limits"
-                | "job_agents"
-                | "job_workers"
-                | "job_assign"
-                | "job_dispatch"
-                | "job_message"
-                | "job_report_progress"
-                | "job_ask_parent"
-                | "job_answer_child"
-                | "job_stop"
-                | "job_close"
-                | "job_hold"
-                | "job_unhold"
-                | "job_retry"
-        )
+        Self::version(name).is_some()
+    }
+
+    pub(crate) fn handler_version(name: &str) -> Option<String> {
+        Self::version(name).map(|version| format!("{name}-{version}"))
     }
 
     pub(crate) fn reads_limits(&self) -> bool {
@@ -891,26 +903,6 @@ impl JobToolCall {
                 ..
             }
         )
-    }
-
-    pub(crate) fn handler_version(&self) -> String {
-        let version = match self {
-            Self::JobPlan { .. } => 8,
-            Self::JobDispatch { .. } | Self::JobAssign { .. } => 2,
-            Self::JobLimits { .. }
-            | Self::JobAgents { .. }
-            | Self::JobWorkers { .. }
-            | Self::JobMessage { .. }
-            | Self::JobReportProgress { .. }
-            | Self::JobAskParent { .. }
-            | Self::JobAnswerChild { .. }
-            | Self::JobStop { .. }
-            | Self::JobClose { .. }
-            | Self::JobHold { .. }
-            | Self::JobUnhold { .. }
-            | Self::JobRetry { .. } => 1,
-        };
-        format!("{}-{version}", self.name())
     }
 
     pub(crate) fn name(&self) -> &'static str {

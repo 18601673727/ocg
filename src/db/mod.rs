@@ -9,9 +9,18 @@ use std::time::Duration;
 pub use crate::db::attachments::{AttachmentContent, AttachmentError, Reclamation, StoreError};
 use crate::db::entities::{AvailabilityStatId, JobId, MetricsId};
 pub use crate::db::redb::{StorageError, StorageErrorKind};
-pub(crate) use redb::{CredentialKey, PieceReader, StoredCredential, load_credential_key};
+pub(crate) use redb::{
+    ChatCatalog, CredentialKey, PieceReader, StoredCredential, load_credential_key,
+};
 
 pub const COMMAND_QUEUE_CAPACITY: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum JobChange {
+    #[default]
+    Refresh,
+    Sequence(u64),
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DevelopmentReservationError {
@@ -35,7 +44,7 @@ pub(crate) use redb::{
 #[cfg(unix)]
 pub(crate) use redb::{migrate_storage, verify_storage_migration};
 
-const GROUP_LIMIT: usize = 32;
+const GROUP_LIMIT: usize = 64;
 const COMPACTION_MIN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const COMPACTION_MIN_RECLAIMABLE_BYTES: u64 = 32 * 1024 * 1024;
 const COMPACTION_MIN_RECLAIMABLE_DIVISOR: u64 = 4;

@@ -156,19 +156,26 @@ pub(crate) fn mutable_job_record_in(
     rx: &impl TxRead,
     id: JobId,
 ) -> Result<Option<MutableJobRecord>, StorageError> {
-    let jobs = rx.table(JOBS)?;
-    let Some(bytes) = jobs.get(id.get())? else {
+    Ok(mutable_job_with_conversation(rx, id)?.map(|(record, _)| record))
+}
+
+pub(super) fn mutable_job_with_conversation(
+    rx: &impl TxRead,
+    id: JobId,
+) -> Result<Option<(MutableJobRecord, JobSpec)>, StorageError> {
+    let Some(job) = jobs::mutable_job_in(rx, id)? else {
         return Ok(None);
     };
-    let job = crate::db::redb::jobs::decode_mutable_job(id.get(), bytes.value())?;
-    mutable_job_record(
+    let conversation = read_conversation_row(rx, job.parent_id)?
+        .ok_or_else(|| StorageError::corrupted("mutable Job conversation missing"))?;
+    let record = mutable_job_record(
         job,
         &rx.table(JOB_RUNTIME)?,
         &rx.table(JOB_EVENTS)?,
         &rx.table(EXECUTION_COMMITS)?,
-        |parent| conversation_project(&rx.table(CONVERSATIONS)?, parent),
-    )
-    .map(Some)
+        |_| Ok(conversation.project),
+    )?;
+    Ok(Some((record, conversation)))
 }
 
 fn conversation_project(
@@ -238,8 +245,11 @@ pub(crate) fn read_native_job(
     database: &Database,
     id: JobId,
 ) -> Result<Option<NativeJobItem>, StorageError> {
-    let rx = read(database)?;
-    let Some(record) = mutable_job_record_in(&rx, id)? else {
+    native_job_in(&read(database)?, id)
+}
+
+fn native_job_in(rx: &ReadTransaction, id: JobId) -> Result<Option<NativeJobItem>, StorageError> {
+    let Some(record) = mutable_job_record_in(rx, id)? else {
         return Ok(None);
     };
     if record.job.phase == crate::db::entities::MutableJobPhase::Unsubmitted {
@@ -708,8 +718,17 @@ pub(crate) fn read_outputs(
     after_seq: Option<i64>,
     limit: usize,
 ) -> Result<Vec<JobOutputRecord>, StorageError> {
-    outputs(
-        &read(database)?,
+    let rx = read(database)?;
+    if let Some(conversation) = read_conversation_row(&rx, job)? {
+        if after_seq.is_some_and(|seq| seq >= 1) || limit == 0 {
+            return Ok(Vec::new());
+        }
+        return Ok(conversation_result(&rx, &conversation)?
+            .into_iter()
+            .collect());
+    }
+    native_outputs(
+        &rx,
         job,
         after_seq,
         limit,
@@ -717,32 +736,38 @@ pub(crate) fn read_outputs(
     )
 }
 
-pub(crate) fn read_outputs_with_pieces(
+pub(crate) struct JobEventPage {
+    pub job: NativeJobItem,
+    pub outputs: Vec<JobOutputRecord>,
+    pub pieces: observations::PieceReader,
+}
+
+pub(crate) fn read_job_event_page(
     database: &Database,
     job: JobId,
     after_seq: Option<i64>,
     limit: usize,
     mut pieces: observations::PieceReader,
-) -> Result<(Vec<JobOutputRecord>, observations::PieceReader), StorageError> {
-    let page = outputs(&read(database)?, job, after_seq, limit, &mut pieces)?;
-    Ok((page, pieces))
+) -> Result<Option<JobEventPage>, StorageError> {
+    let rx = read(database)?;
+    let Some(item) = native_job_in(&rx, job)? else {
+        return Ok(None);
+    };
+    let outputs = native_outputs(&rx, job, after_seq, limit, &mut pieces)?;
+    Ok(Some(JobEventPage {
+        job: item,
+        outputs,
+        pieces,
+    }))
 }
 
-fn outputs(
+fn native_outputs(
     rx: &ReadTransaction,
     job: JobId,
     after_seq: Option<i64>,
     limit: usize,
     pieces: &mut observations::PieceReader,
 ) -> Result<Vec<JobOutputRecord>, StorageError> {
-    if let Some(conversation) = read_conversation_row(rx, job)? {
-        if after_seq.is_some_and(|seq| seq >= 1) || limit == 0 {
-            return Ok(Vec::new());
-        }
-        return Ok(conversation_result(rx, &conversation)?
-            .into_iter()
-            .collect());
-    }
     let outputs = rx.open_table(JOB_OUTPUTS)?;
     let start = match after_seq.map(u32::try_from) {
         None => 0,

@@ -63,9 +63,11 @@ function ProjectDecisionSlider(props: { projectId: string }) {
     return requested === undefined ? (project()?.decision?.decision_profile ?? null) : requested;
   });
   const percent = createMemo(() => preview() ?? saved());
-  const valueLabel = createMemo(() =>
-    percent() === 100 ? t("chat.composer.decisionsOff") : `${percent()}%`,
-  );
+  const valueLabel = createMemo(() => {
+    if (percent() === 0) return t("chat.composer.decisionsUnattended");
+    if (percent() === 100) return t("chat.composer.decisionsOff");
+    return `${percent()}%`;
+  });
   const label = createMemo(() => t("chat.composer.approvalThreshold"));
   const pending = new Map<"threshold" | "agent", DecisionEdit>();
 
@@ -149,7 +151,7 @@ function ProjectDecisionSlider(props: { projectId: string }) {
           fallback={!error() && <p class="mt-2 text-xs">{t("common.loading")}</p>}
         >
           <span
-            class={`mt-1 max-w-full text-balance font-semibold tabular-nums [word-break:keep-all] ${percent() === 100 ? "text-xs" : "text-sm"}`}
+            class={`mt-1 max-w-full text-balance font-semibold tabular-nums [word-break:keep-all] ${percent() === 0 || percent() === 100 ? "text-xs" : "text-sm"}`}
           >
             {valueLabel()}
           </span>

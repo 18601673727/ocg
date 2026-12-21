@@ -1,7 +1,7 @@
+use super::generative_model::{CHART_INSTRUCTIONS, agent_instructions, ground_project};
 use super::providers::anthropic;
 use super::providers::openai_compatible::{
-    ChatConversation, ChatMessage, ChatRole, ContentPartWire, ImageInput, MessageContentWire,
-    ToolWire,
+    ChatConversation, ChatMessage, ContentPartWire, MessageContentWire, ToolWire,
 };
 use crate::db::entities::{
     DevelopmentContextRequirements, FrozenExecutionConfig, FrozenLlmConfig, LlmParameters,
@@ -10,45 +10,11 @@ use crate::db::entities::{
 
 pub(super) const ADOPTED_SUMMARY_NOTICE: &str = "Generated context summary (advisory, not an original user instruction). Originals remain available:\n";
 
-pub(crate) const IMAGES_OMITTED_NOTICE: &str = "Images of earlier turns were omitted; a request carries at most 8 images and 16 MiB of images.";
-
-pub(crate) const OMITTED_NOTICE: &str =
-    "Earlier turns of this conversation were omitted to fit the model's context window.";
-
 const INTERNET_NOTICE: &str = "Internet access is available during execution through web_search and web_fetch, using OCG's configured proxy. Workspace filesystem path restrictions do not restrict these web tools.";
-
-fn append_omitted_notice(conversation: &mut ChatConversation) {
-    if let Some(sys_msg) = conversation
-        .messages
-        .iter_mut()
-        .find(|m| m.role == ChatRole::System)
-    {
-        match &mut sys_msg.content {
-            Some(MessageContentWire::Text(text)) => {
-                if !text.is_empty() && !text.ends_with("\n\n") {
-                    if text.ends_with('\n') {
-                        text.push('\n');
-                    } else {
-                        text.push_str("\n\n");
-                    }
-                }
-                text.push_str(OMITTED_NOTICE);
-            }
-            Some(MessageContentWire::Parts(parts)) => {
-                parts.push(ContentPartWire::Text {
-                    text: format!("\n\n{OMITTED_NOTICE}"),
-                });
-            }
-            None => {
-                sys_msg.content = Some(MessageContentWire::Text(OMITTED_NOTICE.to_owned()));
-            }
-        }
-    } else {
-        conversation
-            .messages
-            .insert(0, ChatMessage::system(OMITTED_NOTICE));
-    }
-}
+const COMMAND_REQUEST_NOTICE: &str = "If a needed command is absent from the initial list, call workspace_request_command with its exact argv. After approval, run the returned command name with workspace_run_command.";
+const UNATTENDED_NOTICE: &str = "This Project is in unattended mode (0%). Eligible command requests receive a temporary authorization for the current turn, without a user approval step. \
+    Use the currently offered tools and their actual results to check what is possible. Earlier approval cards or messages describing a blocker may reflect a previous configuration. \
+    On a tool refusal or command failure, correct the call or try an authorized alternative, then continue the remaining work. Use a routed job_plan when dispatch would require manual target selection. Follow the project rules and the user's authorization.";
 
 pub(crate) const IMAGE_TOKEN_WEIGHT: u64 = 1600;
 
@@ -157,12 +123,8 @@ fn message_weights(message: &ChatMessage) -> (usize, usize) {
     (bytes, images)
 }
 
-fn tool_bytes(tool: &ToolWire) -> usize {
-    crate::db::serialized_len(tool).unwrap_or(0)
-}
-
 pub(crate) fn estimate_request_tokens(conversation: &ChatConversation, max_tokens: u32) -> u64 {
-    ContextEstimate::new(conversation, max_tokens).tokens()
+    ContextEstimate::new(conversation, max_tokens, None).tokens()
 }
 
 /// Incremental form of `estimate_request_tokens` for a conversation that only
@@ -176,13 +138,19 @@ pub(crate) struct ContextEstimate {
 }
 
 impl ContextEstimate {
-    pub(crate) fn new(conversation: &ChatConversation, max_tokens: u32) -> Self {
+    pub(crate) fn new(
+        conversation: &ChatConversation,
+        max_tokens: u32,
+        tool_bytes: Option<usize>,
+    ) -> Self {
         let mut estimate = Self {
-            bytes: conversation
-                .tools
-                .iter()
-                .map(tool_bytes)
-                .fold(0, usize::saturating_add),
+            bytes: tool_bytes.unwrap_or_else(|| {
+                conversation
+                    .tools
+                    .iter()
+                    .map(|tool| crate::db::serialized_len(tool).unwrap_or(0))
+                    .fold(0, usize::saturating_add)
+            }),
             images: 0,
             weighed: 0,
             max_tokens,
@@ -290,25 +258,27 @@ pub(crate) fn resolve_compaction_recipe(
     policy.recipe(limits.context_window, limits.max_tokens, 1024, 0)
 }
 
-pub(crate) struct PriorTurnMessages {
-    pub(crate) user: Option<ChatMessage>,
-    pub(crate) assistant: Vec<ChatMessage>,
-}
-
-fn system_messages(
+pub(super) fn system_messages(
     frozen: &FrozenExecutionConfig,
     project: Option<&ProjectRecord>,
     grant: Option<&str>,
     agents_md: Option<&str>,
-    web: bool,
-    omitted_notice: bool,
+    tools: &[ToolWire],
 ) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
-
-    if web {
+    let responses = frozen.llm.provider.transport == LlmTransport::OpenAiResponses;
+    let instructions = agent_instructions(frozen);
+    if responses {
+        let mut stable = CHART_INSTRUCTIONS.to_owned();
+        if let Some(instructions) = instructions {
+            stable.push_str("\n\n");
+            stable.push_str(instructions);
+        }
+        messages.push(ChatMessage::developer(stable));
+    }
+    if tools.iter().any(|tool| tool.function.name == "web_fetch") {
         messages.push(ChatMessage::system(INTERNET_NOTICE));
     }
-
     if let Some(project) = project {
         if grant.is_none() {
             messages.push(ChatMessage::system(format!(
@@ -316,256 +286,29 @@ fn system_messages(
                 project.name, project.root
             )));
         } else {
-            let command_names = crate::db::entities::BUILT_IN_COMMANDS
-                .into_iter()
-                .chain(
-                    project
-                        .commands
-                        .iter()
-                        .filter(|command| {
-                            command.status == crate::db::entities::CommandStatus::Allowed
-                        })
-                        .map(|command| command.name.as_str()),
-                )
-                .collect::<Vec<_>>();
-            messages.push(super::generative_model::ground_project(
-                &project.name,
-                &project.root,
-                grant,
-                &command_names,
-            ));
+            messages.push(ground_project(project, grant));
         }
     }
-    if frozen.llm.provider.transport == LlmTransport::OpenAiResponses {
-        if omitted_notice {
-            messages.push(ChatMessage::system(OMITTED_NOTICE));
-        }
-    } else {
-        messages.push(ChatMessage::system(
-            super::generative_model::CHART_INSTRUCTIONS,
-        ));
-
-        let mut agent_conv = super::generative_model::objective_conversation(frozen, None);
-        agent_conv.messages.pop();
-
-        if omitted_notice {
-            append_omitted_notice(&mut agent_conv);
-        }
-        messages.extend(agent_conv.messages);
+    if tools
+        .iter()
+        .any(|tool| tool.function.name == "workspace_request_command")
+    {
+        messages.push(ChatMessage::system(COMMAND_REQUEST_NOTICE));
     }
-
+    if !tools.is_empty() && project.is_some_and(|project| project.decision_policy().is_unattended())
+    {
+        messages.push(ChatMessage::system(UNATTENDED_NOTICE));
+    }
+    if !responses {
+        messages.push(ChatMessage::system(CHART_INSTRUCTIONS));
+        if let Some(instructions) = instructions {
+            messages.push(ChatMessage::system(instructions));
+        }
+    }
     if let Some(agents_md) = agents_md.filter(|content| !content.is_empty()) {
         messages.push(ChatMessage::system(agents_md));
     }
-
     messages
-}
-
-fn assemble_final_conversation(
-    system_messages: Vec<ChatMessage>,
-    prior_turns: Vec<PriorTurnMessages>,
-    current_message: Option<ChatMessage>,
-    tools: Vec<ToolWire>,
-) -> ChatConversation {
-    let mut messages = system_messages;
-    for turn in prior_turns {
-        if let Some(user) = turn.user {
-            messages.push(user);
-        }
-        messages.extend(turn.assistant);
-    }
-    if let Some(current) = current_message {
-        messages.push(current);
-    }
-    ChatConversation {
-        messages,
-        tools,
-        ..Default::default()
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct ContextNotices<'a> {
-    pub(crate) images_omitted: bool,
-    pub(crate) context_omitted: bool,
-    pub(crate) tree_status: Option<&'a str>,
-    pub(crate) request_messages: &'a [ChatMessage],
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn fit_with_notices(
-    frozen: &FrozenExecutionConfig,
-    prior_turns: Vec<(Option<String>, Vec<ImageInput>, Vec<ChatMessage>)>,
-    current_objective: Option<&str>,
-    current_images: &[ImageInput],
-    project: Option<&ProjectRecord>,
-    grant: Option<&str>,
-    agents_md: Option<&str>,
-    tools: Vec<ToolWire>,
-    context_limits: ContextLimits,
-    notices: ContextNotices<'_>,
-) -> Option<ChatConversation> {
-    let web = tools.iter().any(|tool| tool.function.name == "web_fetch");
-    let with_prefix = |omitted: bool| {
-        let mut system = Vec::new();
-        if frozen.llm.provider.transport == LlmTransport::OpenAiResponses {
-            let mut stable = super::generative_model::CHART_INSTRUCTIONS.to_owned();
-            if let Some(instructions) = frozen
-                .agent
-                .as_ref()
-                .and_then(|agent| agent.instructions.as_deref())
-                .filter(|text| !text.is_empty())
-            {
-                stable.push_str("\n\n");
-                stable.push_str(instructions);
-            }
-            system.push(ChatMessage::developer(stable));
-        }
-        if let Some(status) = notices.tree_status.filter(|status| !status.is_empty()) {
-            system.push(ChatMessage::system(status));
-        }
-        if notices.images_omitted {
-            system.push(ChatMessage::system(IMAGES_OMITTED_NOTICE));
-        }
-        system.extend(system_messages(
-            frozen, project, grant, agents_md, web, omitted,
-        ));
-        system
-    };
-    let prior_messages: Vec<PriorTurnMessages> = prior_turns
-        .into_iter()
-        .map(|(objective, images, assistant)| {
-            let user = super::generative_model::objective_conversation_with_images(
-                frozen,
-                objective.as_deref(),
-                &images,
-            )
-            .messages
-            .pop();
-            PriorTurnMessages { user, assistant }
-        })
-        .collect();
-
-    let current_user_message = super::generative_model::objective_conversation_with_images(
-        frozen,
-        current_objective,
-        current_images,
-    )
-    .messages
-    .pop();
-
-    let Some(window) = context_limits.context_window else {
-        return Some(assemble_final_conversation(
-            with_prefix(notices.context_omitted),
-            prior_messages,
-            current_user_message,
-            tools,
-        ));
-    };
-
-    let system_without_notice = with_prefix(notices.context_omitted);
-    let system_with_notice = with_prefix(true);
-
-    let tools_bytes: usize = tools.iter().map(tool_bytes).sum();
-    let request_bytes: usize = notices
-        .request_messages
-        .iter()
-        .map(|message| message_weights(message).0)
-        .sum();
-    let (current_bytes, current_images_count) = current_user_message
-        .as_ref()
-        .map_or((0, 0), message_weights);
-
-    let system_without_notice_bytes: usize = system_without_notice
-        .iter()
-        .map(|m| message_weights(m).0)
-        .sum();
-    let system_with_notice_bytes: usize = system_with_notice
-        .iter()
-        .map(|m| message_weights(m).0)
-        .sum();
-
-    let rest_without_notice_bytes = system_without_notice_bytes
-        .saturating_add(request_bytes)
-        .saturating_add(current_bytes)
-        .saturating_add(tools_bytes);
-    let rest_with_notice_bytes = system_with_notice_bytes
-        .saturating_add(request_bytes)
-        .saturating_add(current_bytes)
-        .saturating_add(tools_bytes);
-
-    let prior_weights: Vec<(usize, usize)> = prior_messages
-        .iter()
-        .map(|turn| {
-            let (user_b, user_img) = turn.user.as_ref().map_or((0, 0), message_weights);
-            let (asst_b, asst_img) = turn
-                .assistant
-                .iter()
-                .map(message_weights)
-                .fold((0usize, 0usize), |(bytes, images), (b, i)| {
-                    (bytes.saturating_add(b), images.saturating_add(i))
-                });
-            (
-                user_b.saturating_add(asst_b),
-                user_img.saturating_add(asst_img),
-            )
-        })
-        .collect();
-
-    let total_prior_bytes: usize = prior_weights.iter().map(|(b, _)| *b).sum();
-    let total_prior_images: usize = prior_weights.iter().map(|(_, img)| *img).sum();
-
-    let output_tokens = u64::from(context_limits.max_tokens);
-
-    let full_bytes = rest_without_notice_bytes.saturating_add(total_prior_bytes);
-    let full_images = current_images_count.saturating_add(total_prior_images);
-    let full_tokens = (full_bytes.div_ceil(3) as u64)
-        .saturating_add((full_images as u64).saturating_mul(IMAGE_TOKEN_WEIGHT))
-        .saturating_add(output_tokens);
-
-    if full_tokens <= window as u64 {
-        return Some(assemble_final_conversation(
-            system_without_notice,
-            prior_messages,
-            current_user_message,
-            tools,
-        ));
-    }
-
-    let total_priors = prior_messages.len();
-    let mut remaining_prior_bytes = total_prior_bytes;
-    let mut remaining_prior_images = total_prior_images;
-    let mut selected_drop = None;
-
-    for drop_count in 1..=total_priors {
-        let (dropped_b, dropped_img) = prior_weights[drop_count - 1];
-        remaining_prior_bytes = remaining_prior_bytes.saturating_sub(dropped_b);
-        remaining_prior_images = remaining_prior_images.saturating_sub(dropped_img);
-
-        let candidate_bytes = rest_with_notice_bytes.saturating_add(remaining_prior_bytes);
-        let candidate_images = current_images_count.saturating_add(remaining_prior_images);
-        let candidate_tokens = (candidate_bytes.div_ceil(3) as u64)
-            .saturating_add((candidate_images as u64).saturating_mul(IMAGE_TOKEN_WEIGHT))
-            .saturating_add(output_tokens);
-
-        if candidate_tokens <= window as u64 {
-            selected_drop = Some(drop_count);
-            break;
-        }
-    }
-
-    let drop_count = selected_drop?;
-    let mut kept_prior_messages = prior_messages;
-    kept_prior_messages.drain(0..drop_count);
-
-    let mut conversation = assemble_final_conversation(
-        system_with_notice,
-        kept_prior_messages,
-        current_user_message,
-        tools,
-    );
-    conversation.dropped_turns = drop_count as u32;
-    Some(conversation)
 }
 
 pub(crate) struct DevelopmentContextBudget;
@@ -588,38 +331,21 @@ impl DevelopmentContextRequirements for DevelopmentContextBudget {
                 .saturating_add(ADOPTED_SUMMARY_NOTICE.len())
         });
         let mut bytes = summary_bytes
-            .saturating_add(super::generative_model::CHART_INSTRUCTIONS.len())
-            .saturating_add(
-                configuration
-                    .agent
-                    .as_ref()
-                    .and_then(|agent| agent.instructions.as_ref())
-                    .map_or(0, String::len),
-            );
+            .saturating_add(CHART_INSTRUCTIONS.len())
+            .saturating_add(agent_instructions(configuration).map_or(0, str::len));
         if let Some(project) = project {
-            let commands: Vec<_> = crate::db::entities::BUILT_IN_COMMANDS
-                .into_iter()
-                .chain(
-                    project
-                        .commands
-                        .iter()
-                        .filter(|command| {
-                            command.status == crate::db::entities::CommandStatus::Allowed
-                        })
-                        .map(|command| command.name.as_str()),
-                )
-                .collect();
             let grant = configuration
                 .agent
                 .as_ref()
                 .and_then(|agent| agent.workspace_grant());
-            let grounding = super::generative_model::ground_project(
-                &project.name,
-                &project.root,
-                grant,
-                &commands,
-            );
+            let grounding = ground_project(project, grant);
             bytes = bytes.saturating_add(crate::db::serialized_len(&grounding)?);
+            if grant == Some("code") {
+                bytes = bytes.saturating_add(COMMAND_REQUEST_NOTICE.len());
+            }
+            if project.decision_policy().is_unattended() {
+                bytes = bytes.saturating_add(UNATTENDED_NOTICE.len());
+            }
         }
         Ok(bytes)
     }

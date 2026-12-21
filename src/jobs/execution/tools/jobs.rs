@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::registry::{
     ToolFailure, ToolFuture, ToolHandler, ToolRegistry, ToolRegistryError, ToolSpec,
 };
-use crate::db::entities::ToolEffect;
+use crate::db::entities::{JobToolCall, ToolEffect};
 
 const UUID: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 
@@ -64,7 +64,7 @@ fn job_tools() -> Result<Vec<JobTool>, ToolRegistryError> {
                 "required":["title","objective","depends_on"]
             }}}),
             vec!["steps"],
-            "Submit a bounded execution plan before any side-effecting work. Each step lists zero-based indices of earlier prerequisites. Independent steps may run concurrently. A dependent step waits for prerequisite results. To select a suitable target automatically for a step, set route with agent_capability (chat without Workspace access, or coding within the current Project), any required model capabilities, and only the Provider or Model constraints the task needs. Choose reasoning_effort for the step when appropriate, such as low for a simple task, medium for several reasoning steps, or high for a complex analysis. Omit effort when relying on the Model profile default. If any step specifies route, the host selects targets and asks the user to confirm the entire plan once. A step without route inherits this Job's target. One unrouted step continues locally. The host returns the child results together after all steps settle. Use one precise scope per step. A plan cannot be made by one of its own steps.",
+            "Submit a bounded execution plan before any side-effecting work. Each step lists zero-based indices of earlier prerequisites. Independent steps may run concurrently. A dependent step waits for prerequisite results. To select a suitable target automatically for a step, set route with agent_capability (chat without Workspace access, or coding within the current Project), any required model capabilities, and only the Provider or Model constraints the task needs. Choose reasoning_effort for the step when appropriate, such as low for a simple task, medium for several reasoning steps, or high for a complex analysis. Omit effort when relying on the Model profile default. The host selects routed targets and uses the Project decision mode to determine whether confirmation is required. A step without route inherits this Job's target. One unrouted step continues locally. The host returns the child results together after all steps settle. Use one precise scope per step. A plan cannot be made by one of its own steps.",
         ),
         (
             "job_limits",
@@ -88,7 +88,7 @@ fn job_tools() -> Result<Vec<JobTool>, ToolRegistryError> {
             "job_assign",
             json!({"conversation":conversation,"objective":{"type":"string","minLength":1}}),
             vec!["conversation", "objective"],
-            "Assign a task to your own idle, open worker, after the user confirms. Eligibility is checked when the user confirms; a busy, held or user-managed worker is refused. The worker's result returns to this conversation as a message.",
+            "Assign a task to your own idle, open worker. Unattended mode approves eligible assignments automatically. A busy, held or user-managed worker is refused. The worker's result returns to this conversation as a message.",
         ),
         (
             "job_dispatch",
@@ -101,7 +101,7 @@ fn job_tools() -> Result<Vec<JobTool>, ToolRegistryError> {
                 "depends_on":{"type":"array","maxItems":16,"items":{"type":"object","additionalProperties":false,"properties":{"conversation":conversation,"condition":{"type":"string","enum":["settled","success"]}},"required":["conversation","condition"]}}
             }),
             vec!["objective"],
-            "Request dispatch and pause for the user to choose an Agent or model and projects in the transcript. Each selected project creates one child conversation. Dependencies name earlier sibling conversations. The results return to this conversation as a message once the children settle.",
+            "Request dispatch with a user-selected Agent or model and projects. In unattended mode, use a routed job_plan or assign an existing worker. Each selected project creates one child conversation. Dependencies name earlier sibling conversations. The results return to this conversation as a message once the children settle.",
         ),
         (
             "job_message",
@@ -119,7 +119,7 @@ fn job_tools() -> Result<Vec<JobTool>, ToolRegistryError> {
             "job_ask_parent",
             json!({"question":{"type":"string","minLength":1,"maxLength":2000}}),
             vec!["question"],
-            "Ask your immediate parent for a specific missing input or decision when the assignment is blocked. The host delivers the question and pauses this assignment until it is answered. Send the question as a standalone tool call. Continue the assignment after the answer; the host returns your final result as usual.",
+            "Ask your immediate parent for a specific missing input or decision when the assignment is blocked. The host pauses the assignment while an answer is pending. In unattended mode, the tool returns immediately without an answer. Send the question as a standalone tool call. Continue the assignment with the information available; the host returns your final result as usual.",
         ),
         (
             "job_answer_child",
@@ -161,13 +161,8 @@ fn job_tools() -> Result<Vec<JobTool>, ToolRegistryError> {
     }
     let mut tools = Vec::with_capacity(specs.len());
     for (name, properties, required, description) in specs {
-        let version = if USER_DECIDED.contains(&name) {
-            2
-        } else if name == "job_plan" {
-            8
-        } else {
-            1
-        };
+        let version = JobToolCall::handler_version(name)
+            .ok_or_else(|| ToolRegistryError::Unregistered(name.to_owned()))?;
         tools.push(JobTool {
             name,
             spec: ToolSpec::compile(
@@ -176,7 +171,7 @@ fn job_tools() -> Result<Vec<JobTool>, ToolRegistryError> {
                 json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
             )?,
             handler: Applied {
-                version: format!("{name}-{version}").into(),
+                version: version.into(),
                 effect: if READS.contains(&name) {
                     ToolEffect::ReadOnly
                 } else {
@@ -189,7 +184,7 @@ fn job_tools() -> Result<Vec<JobTool>, ToolRegistryError> {
 }
 
 pub(crate) fn register(
-    registry: &ToolRegistry,
+    registry: &mut ToolRegistry,
     decider: bool,
     offer_plan: bool,
     nested: bool,

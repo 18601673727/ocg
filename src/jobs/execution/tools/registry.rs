@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
-use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use jsonschema::Validator;
 use serde_json::Value;
@@ -12,8 +11,8 @@ use crate::ai::providers::openai_compatible::{
     CompletedToolCall, FunctionDefinitionWire, InvalidToolCall, ToolWire,
 };
 use crate::db::entities::{
-    JobId, MAX_TOOL_DEFINITION_BYTES, ToolCallRef, ToolCallRefusal, ToolEffect, is_function_name,
-    is_handler_version,
+    AuthorizationBasis, JobId, MAX_TOOL_DEFINITION_BYTES, ToolAdmission, ToolCallRef,
+    ToolCallRefusal, ToolEffect, ToolPayload, is_function_name, is_handler_version,
 };
 
 pub(crate) type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, ToolFailure>> + 'a>>;
@@ -152,43 +151,34 @@ macro_rules! register_static {
 }
 pub(crate) use register_static;
 
-struct Registration {
-    generation: u64,
+pub(super) struct Registration {
     spec: Arc<ToolSpec>,
     version: String,
-    effect: ToolEffect,
-    handler: Arc<dyn ToolHandler>,
+    pub(super) effect: ToolEffect,
+    pub(super) handler: Arc<dyn ToolHandler>,
     authorized: bool,
 }
 
-#[derive(Default)]
-struct Registry {
-    tools: BTreeMap<String, Registration>,
-    generations: u64,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct ToolRegistry {
-    inner: Arc<Mutex<Registry>>,
-}
-
-impl fmt::Debug for ToolRegistry {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let registry = self.lock();
-        formatter
-            .debug_struct("ToolRegistry")
-            .field("tools", &registry.tools.keys().collect::<Vec<_>>())
-            .finish()
+impl Registration {
+    pub(super) fn admission(&self, call: &CompletedToolCall) -> ToolAdmission {
+        ToolAdmission {
+            handler_version: self.version.clone(),
+            effect: self.effect,
+            parameters: self.spec.schema.clone(),
+            arguments: ToolPayload::new(call.arguments.clone()),
+            authorization: AuthorizationBasis::RegistryGrant,
+        }
     }
+}
+
+#[derive(Default)]
+pub(crate) struct ToolRegistry {
+    tools: BTreeMap<String, Registration>,
 }
 
 impl ToolRegistry {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     pub(crate) fn register(
-        &self,
+        &mut self,
         name: &str,
         description: Option<&str>,
         parameters: Value,
@@ -199,7 +189,7 @@ impl ToolRegistry {
     }
 
     pub(crate) fn register_spec(
-        &self,
+        &mut self,
         spec: Arc<ToolSpec>,
         handler: Arc<dyn ToolHandler>,
     ) -> Result<(), ToolRegistryError> {
@@ -209,16 +199,12 @@ impl ToolRegistry {
             return Err(ToolRegistryError::InvalidVersion(name.to_owned()));
         }
         let effect = handler.effect();
-        let mut registry = self.lock();
-        if registry.tools.contains_key(name) {
+        if self.tools.contains_key(name) {
             return Err(ToolRegistryError::Duplicate(name.to_owned()));
         }
-        registry.generations += 1;
-        let generation = registry.generations;
-        registry.tools.insert(
+        self.tools.insert(
             name.to_owned(),
             Registration {
-                generation,
                 spec,
                 version,
                 effect,
@@ -229,9 +215,8 @@ impl ToolRegistry {
         Ok(())
     }
 
-    pub(crate) fn authorize(&self, name: &str) -> Result<(), ToolRegistryError> {
-        let mut registry = self.lock();
-        let tool = registry
+    pub(crate) fn authorize(&mut self, name: &str) -> Result<(), ToolRegistryError> {
+        let tool = self
             .tools
             .get_mut(name)
             .ok_or_else(|| ToolRegistryError::Unregistered(name.to_owned()))?;
@@ -239,130 +224,86 @@ impl ToolRegistry {
         Ok(())
     }
 
-    pub(crate) fn offer(&self, names: &[&str]) -> Result<ToolOffer, ToolRegistryError> {
-        let registry = self.lock();
-        let mut tools = Vec::with_capacity(names.len());
-        for name in names {
-            if tools.iter().any(|(chosen, _)| chosen == name) {
-                return Err(ToolRegistryError::SelectedTwice((*name).to_owned()));
+    pub(crate) fn offer(mut self, names: &[&str]) -> Result<ToolOffer, ToolRegistryError> {
+        let mut tools: Vec<Registration> = Vec::with_capacity(names.len());
+        for &name in names {
+            if tools
+                .iter()
+                .any(|tool| tool.spec.wire.function.name == name)
+            {
+                return Err(ToolRegistryError::SelectedTwice(name.to_owned()));
             }
-            let tool = registry
+            let tool = self
                 .tools
-                .get(*name)
-                .ok_or_else(|| ToolRegistryError::Unregistered((*name).to_owned()))?;
+                .remove(name)
+                .ok_or_else(|| ToolRegistryError::Unregistered(name.to_owned()))?;
             if !tool.authorized {
-                return Err(ToolRegistryError::Unauthorized((*name).to_owned()));
+                return Err(ToolRegistryError::Unauthorized(name.to_owned()));
             }
-            tools.push(((*name).to_owned(), tool.generation));
+            tools.push(tool);
         }
-        Ok(ToolOffer {
-            registry: self.clone(),
-            tools,
-        })
+        Ok(ToolOffer { tools })
     }
 }
 
-#[derive(Clone, Debug)]
+// Consuming the registry fixes the authorized tool names and their order for this execution.
 pub(crate) struct ToolOffer {
-    registry: ToolRegistry,
-    tools: Vec<(String, u64)>,
-}
-
-pub(crate) struct Dispatch {
-    pub(crate) handler: Arc<dyn ToolHandler>,
-    pub(crate) arguments: Value,
-    pub(crate) version: String,
-    pub(crate) effect: ToolEffect,
-    pub(crate) spawns: bool,
-    pub(crate) schema: String,
+    tools: Vec<Registration>,
 }
 
 impl ToolOffer {
-    pub(crate) fn wires(&self) -> Result<Vec<ToolWire>, ToolRegistryError> {
-        let registry = self.registry.lock();
+    #[cfg(unix)]
+    pub(super) fn replace(
+        &mut self,
+        name: &str,
+        mut registry: ToolRegistry,
+    ) -> Result<(), ToolRegistryError> {
+        let current = self
+            .tools
+            .iter_mut()
+            .find(|tool| tool.spec.wire.function.name == name)
+            .ok_or_else(|| ToolRegistryError::Unregistered(name.to_owned()))?;
+        let mut replacement = registry
+            .tools
+            .remove(name)
+            .ok_or_else(|| ToolRegistryError::Unregistered(name.to_owned()))?;
+        replacement.authorized = current.authorized;
+        *current = replacement;
+        Ok(())
+    }
+
+    pub(crate) fn wires(&self) -> Vec<ToolWire> {
         self.tools
             .iter()
-            .map(|(name, generation)| {
-                let tool = current(&registry, name, *generation)?;
-                Ok(tool.spec.wire.clone())
-            })
+            .map(|tool| tool.spec.wire.clone())
             .collect()
     }
 
     pub(crate) fn matches_wires(&self, wires: &[ToolWire]) -> bool {
-        let registry = self.registry.lock();
-        self.tools.len() == wires.len()
-            && self
-                .tools
-                .iter()
-                .zip(wires)
-                .all(|((name, generation), wire)| {
-                    current(&registry, name, *generation).is_ok_and(|tool| tool.spec.wire == *wire)
-                })
+        self.tools.iter().map(|tool| &tool.spec.wire).eq(wires)
     }
 
-    fn registration<'a>(
+    pub(super) fn resolve(
         &self,
-        registry: &'a Registry,
         call: &CompletedToolCall,
-    ) -> Result<&'a Registration, InvalidToolCall> {
+    ) -> Result<(&Registration, Value), InvalidToolCall> {
         let index = call.index;
-        let refused =
-            |message: String| InvalidToolCall::at(ToolCallRefusal::Unauthorized, index, message);
-        let Some((name, generation)) = self.tools.iter().find(|(name, _)| *name == call.name)
+        let Some(tool) = self
+            .tools
+            .iter()
+            .find(|tool| tool.spec.wire.function.name == call.name)
         else {
-            return Err(refused(format!(
-                "tool call {index} names `{}`, which OCG did not offer",
-                call.name
-            )));
-        };
-        current(registry, name, *generation)
-            .map_err(|error| refused(format!("tool call {index} cannot run: {error}")))
-    }
-
-    pub(crate) fn recheck(&self, call: &CompletedToolCall) -> Result<(), InvalidToolCall> {
-        self.registration(&self.registry.lock(), call).map(|_| ())
-    }
-
-    pub(crate) fn resolve(&self, call: &CompletedToolCall) -> Result<Dispatch, InvalidToolCall> {
-        let (spec, handler, version, effect, spawns) = {
-            let registry = self.registry.lock();
-            let tool = self.registration(&registry, call)?;
-            (
-                tool.spec.clone(),
-                tool.handler.clone(),
-                tool.version.clone(),
-                tool.effect,
-                tool.handler.spawns(),
-            )
+            return Err(InvalidToolCall::at(
+                ToolCallRefusal::Unauthorized,
+                index,
+                format!(
+                    "tool call {index} names `{}`, which OCG did not offer",
+                    call.name
+                ),
+            ));
         };
         let arguments =
-            admission::admit_arguments(call.index, &call.name, &call.arguments, &spec.validator)?;
-        Ok(Dispatch {
-            handler,
-            arguments,
-            version,
-            effect,
-            spawns,
-            schema: spec.schema.clone(),
-        })
+            admission::admit_arguments(index, &call.name, &call.arguments, &tool.spec.validator)?;
+        Ok((tool, arguments))
     }
-}
-
-fn current<'a>(
-    registry: &'a Registry,
-    name: &str,
-    generation: u64,
-) -> Result<&'a Registration, ToolRegistryError> {
-    let tool = registry
-        .tools
-        .get(name)
-        .ok_or_else(|| ToolRegistryError::Unregistered(name.to_owned()))?;
-    if tool.generation != generation {
-        return Err(ToolRegistryError::Changed(name.to_owned()));
-    }
-    if !tool.authorized {
-        return Err(ToolRegistryError::Unauthorized(name.to_owned()));
-    }
-    Ok(tool)
 }

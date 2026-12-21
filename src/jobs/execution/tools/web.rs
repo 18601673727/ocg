@@ -455,7 +455,7 @@ impl ToolHandler for Search {
     }
 }
 
-pub(crate) fn register(registry: &ToolRegistry) -> Result<(), ToolRegistryError> {
+pub(crate) fn register(registry: &mut ToolRegistry) -> Result<(), ToolRegistryError> {
     register_static!(
         registry,
         "web_fetch",

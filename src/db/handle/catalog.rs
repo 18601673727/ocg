@@ -96,31 +96,16 @@ impl DatabaseHandle {
             .await
     }
 
-    pub(crate) async fn gateway_models(
+    pub(crate) async fn available_models(
         &self,
+        catalog: crate::db::ChatCatalog,
         before: Option<ConfigId>,
     ) -> Result<entities::CursorPage<crate::db::ChatCatalogModel, ConfigId>, DatabaseError> {
         let key = self.shared.credential_key();
-        self.read(move |database| redb::read_gateway_models(database, before, key.as_deref()))
-            .await
-    }
-
-    pub(crate) async fn mcp_chat_models(
-        &self,
-        before: Option<ConfigId>,
-    ) -> Result<entities::CursorPage<crate::db::ChatCatalogModel, ConfigId>, DatabaseError> {
-        let key = self.shared.credential_key();
-        self.read(move |database| redb::read_mcp_chat_models(database, before, key.as_deref()))
-            .await
-    }
-
-    pub(crate) async fn speech_models(
-        &self,
-        before: Option<ConfigId>,
-    ) -> Result<entities::CursorPage<crate::db::ChatCatalogModel, ConfigId>, DatabaseError> {
-        let key = self.shared.credential_key();
-        self.read(move |database| redb::read_speech_models(database, before, key.as_deref()))
-            .await
+        self.read(move |database| {
+            redb::read_available_models(database, catalog, before, key.as_deref())
+        })
+        .await
     }
 
     pub(crate) async fn agent_model_configs(
@@ -431,6 +416,7 @@ impl DatabaseHandle {
     }
 
     pub async fn create_project(&self, project: Project) -> Result<ProjectId, DatabaseError> {
+        let resources = self.shared.native_resources.clone();
         self.write_sized(
             project,
             |project| {
@@ -440,7 +426,10 @@ impl DatabaseHandle {
                     .saturating_add(command_bytes(&project.commands))
             },
             OperationKind::CreateProject,
-            mutations::create_project,
+            move |batch, project| {
+                let mut resources = resources.write().unwrap_or_else(PoisonError::into_inner);
+                mutations::create_project(batch, project, &mut resources)
+            },
         )
         .await
     }

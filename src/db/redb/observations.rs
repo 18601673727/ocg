@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,8 +13,8 @@ use crate::db::entities::{
 use crate::db::entities::{
     AvailabilityStatId, ContentDigest, JobId, JobOutputRecord, JobQueuePriority, LlmTarget,
     Measurements, MetricsId, MutableContextSelection, MutableJob, MutableJobContent, OutcomeKind,
-    OutcomeRecord, OutputKind, ProviderResponse, ProviderResponsesPage, RequestNumber,
-    SummaryRejection, Timestamp,
+    OutcomeRecord, OutputKind, ProviderRequestRecord, ProviderResponse, ProviderResponsesPage,
+    RequestNumber, SummaryRejection, Timestamp,
 };
 use crate::db::redb::reads::read;
 use crate::db::redb::rows::ConfigRow;
@@ -22,7 +23,7 @@ use crate::db::redb::schema::{
     MAX_PAGE, MESSAGES, REQUEST_EVENTS, REQUEST_TIMELINE, RequestTimelineKey, SUBMISSIONS,
 };
 use ::redb::{Database, ReadTransaction, ReadableTable};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 
 #[derive(Clone)]
 enum ObservationTarget {
@@ -1815,24 +1816,53 @@ pub(crate) fn read_provider_responses(
     })
 }
 
-pub(crate) fn read_provider_request(
+pub(crate) trait RequestJson: serde::de::DeserializeOwned + Send + 'static {
+    fn decode_tools(bytes: &[u8]) -> serde_json::Result<Self> {
+        serde_json::from_slice(bytes)
+    }
+}
+
+impl RequestJson for Value {}
+
+impl RequestJson for Box<RawValue> {
+    fn decode_tools(bytes: &[u8]) -> serde_json::Result<Self> {
+        const MAX_CACHED_BYTES: usize = 64 * 1024;
+        thread_local! {
+            static LAST_TOOLS: RefCell<Option<Box<RawValue>>> = const { RefCell::new(None) };
+        }
+        LAST_TOOLS.with_borrow_mut(|cached| {
+            if let Some(tools) = cached
+                && tools.get().as_bytes() == bytes
+            {
+                return Ok(tools.clone());
+            }
+            let tools: Self = serde_json::from_slice(bytes)?;
+            if bytes.len() <= MAX_CACHED_BYTES {
+                *cached = Some(tools.clone());
+            }
+            Ok(tools)
+        })
+    }
+}
+
+pub(crate) fn read_provider_request<T: RequestJson>(
     database: &Database,
     job: JobId,
     request: RequestNumber,
-) -> Result<Option<crate::db::entities::ProviderRequestRecord>, StorageError> {
+) -> Result<Option<ProviderRequestRecord<T>>, StorageError> {
     let rx = read(database)?;
     let events = rx.open_table(REQUEST_EVENTS)?;
     let messages = rx.open_table(MESSAGES)?;
-    let value = |digest: ContentDigest| -> Result<serde_json::Value, StorageError> {
+    let decode = |digest: ContentDigest, parse: fn(&[u8]) -> serde_json::Result<T>| {
         let bytes = messages
             .get(digest.as_bytes().as_slice())?
             .ok_or_else(|| StorageError::corrupted("request references a missing message"))?;
-        serde_json::from_slice(bytes.value())
+        parse(bytes.value())
             .map_err(|error| StorageError::corrupted(format!("invalid message JSON: {error}")))
     };
+    let value = |digest| decode(digest, |bytes| serde_json::from_slice(bytes));
     let mut sent = None;
     let mut response = None;
-    let mut dropped_turns = 0;
     for entry in
         events.range((job.get(), request.get(), 0)..=(job.get(), request.get(), u32::MAX))?
     {
@@ -1843,19 +1873,20 @@ pub(crate) fn read_provider_request(
                 messages,
                 tools,
                 parameters,
-                dropped_turns: dropped,
+                dropped_turns,
             } => {
                 if sent.is_some() {
                     return Err(StorageError::corrupted("request has multiple Sent events"));
                 }
-                dropped_turns = dropped.unwrap_or_default();
-                let request_parameters = value(parameters)?;
-                let request_messages = messages
-                    .into_iter()
-                    .map(&value)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let request_tools = tools.map(value).transpose()?;
-                sent = Some((request_messages, request_tools, request_parameters));
+                sent = Some(ProviderRequestRecord {
+                    parameters: value(parameters)?,
+                    messages: messages.into_iter().map(&value).collect::<Result<_, _>>()?,
+                    tools: tools
+                        .map(|digest| decode(digest, T::decode_tools))
+                        .transpose()?,
+                    dropped_turns: dropped_turns.unwrap_or_default(),
+                    response: None,
+                });
             }
             RequestPayload::Received { digest } => response = Some(value(digest)?),
             RequestPayload::Measurement { .. }
@@ -1863,30 +1894,73 @@ pub(crate) fn read_provider_request(
             | RequestPayload::Token { .. } => {}
         }
     }
-    let Some((messages, tools, parameters)) = sent else {
+    let Some(mut record) = sent else {
         return Ok(None);
     };
-    for entry in events.range((job.get(), 0, 0)..=(job.get(), u32::MAX, u32::MAX))? {
-        let (key, bytes) = entry?;
-        let (_, number, seq) = key.value();
-        let number = RequestNumber::new(number)
-            .ok_or_else(|| StorageError::corrupted("zero request number"))?;
-        if let RequestPayload::Sent {
-            dropped_turns: dropped,
-            ..
-        } = decode_request_event(job, number, seq, bytes.value())?.payload
-        {
-            dropped_turns = dropped.unwrap_or_default();
+    if request != RequestNumber::FIRST
+        && let Some(RequestPayload::Sent { dropped_turns, .. }) =
+            event_at_key(&events, job, RequestNumber::FIRST, 1)?.map(|event| event.payload)
+    {
+        record.dropped_turns = dropped_turns.unwrap_or_default();
+    }
+    record.response = response;
+    Ok(Some(record))
+}
+
+pub(super) fn next_request_tool_results(
+    events: &impl ReadableTable<(u128, u32, u32), &'static [u8]>,
+    bodies: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    job: JobId,
+    request: RequestNumber,
+) -> Result<HashMap<String, String>, StorageError> {
+    let mut results = HashMap::new();
+    let Some(next) = request.next() else {
+        return Ok(results);
+    };
+    let Some(RequestPayload::Sent { messages, .. }) =
+        event_at_key(events, job, next, 1)?.map(|event| event.payload)
+    else {
+        return Ok(results);
+    };
+    let mut bytes = 0usize;
+    for digest in messages
+        .into_iter()
+        .rev()
+        .take(crate::ai::providers::openai_compatible::MAX_TOOL_CALLS)
+    {
+        let body = bodies.get(digest.as_bytes().as_slice())?.ok_or_else(|| {
+            StorageError::corrupted("tool result request references a missing message")
+        })?;
+        bytes = bytes.saturating_add(body.value().len());
+        if bytes > 8 * 1024 * 1024 {
             break;
         }
+        let value: Value = serde_json::from_slice(body.value()).map_err(|error| {
+            StorageError::corrupted(format!("invalid tool result JSON: {error}"))
+        })?;
+        let fields = match (value["type"].as_str(), value["role"].as_str()) {
+            (Some("function_call_output"), _) => Some(("call_id", "output")),
+            (_, Some("tool")) => Some(("tool_call_id", "content")),
+            (_, Some("user")) => {
+                if let Some(parts) = value["content"].as_array() {
+                    for part in parts.iter().filter(|part| part["type"] == "tool_result") {
+                        if let (Some(call), Some(content)) =
+                            (part["tool_use_id"].as_str(), part["content"].as_str())
+                        {
+                            results.insert(call.to_owned(), content.to_owned());
+                        }
+                    }
+                }
+                break;
+            }
+            _ => None,
+        };
+        let Some((id, content)) = fields else { break };
+        if let (Some(call), Some(content)) = (value[id].as_str(), value[content].as_str()) {
+            results.insert(call.to_owned(), content.to_owned());
+        }
     }
-    Ok(Some(crate::db::entities::ProviderRequestRecord {
-        messages,
-        tools,
-        parameters,
-        dropped_turns,
-        response,
-    }))
+    Ok(results)
 }
 
 pub(super) fn read_responses_replay(

@@ -15,7 +15,6 @@ mod scheduling;
 mod statistics;
 mod usage;
 
-pub(crate) use approvals::ChildHelpStatus;
 pub use approvals::{
     ApprovalDecision, ApprovalRecord, AuthorizationBasis, ChildNoticeDrop, CommandGroup,
     EffectConclusion, MAX_FUNCTION_NAME_BYTES, MAX_HANDLER_VERSION_BYTES,
@@ -24,6 +23,7 @@ pub use approvals::{
     ToolEffect, ToolEvidence, ToolEvidenceRecord, ToolOutcome, ToolOutcomeKind, ToolPayload,
     ToolReconciliation, UncertainCause, WithheldReason, is_function_name, is_handler_version,
 };
+pub(crate) use approvals::{AutomaticToolAnswer, ChildHelpStatus};
 pub use attachments::*;
 pub(crate) use execution::*;
 pub use headers::*;

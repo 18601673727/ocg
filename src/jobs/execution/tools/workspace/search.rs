@@ -66,7 +66,7 @@ impl Drop for FtsSearch {
 }
 
 pub(crate) fn register_fts(
-    registry: &ToolRegistry,
+    registry: &mut ToolRegistry,
     workspace: Workspace,
 ) -> Result<(), ToolRegistryError> {
     register_static!(
@@ -102,7 +102,7 @@ impl ToolHandler for CodeSearch {
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(crate) fn register_lsp(
-    registry: &ToolRegistry,
+    registry: &mut ToolRegistry,
     workspace: Workspace,
     timeout: Duration,
 ) -> Result<(), ToolRegistryError> {

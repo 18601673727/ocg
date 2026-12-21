@@ -22,6 +22,7 @@ pub(super) fn page_query<T>(
 ) -> Result<(Option<T>, usize), Refusal> {
     page_query_with(
         query,
+        "before",
         parse_before,
         DEFAULT_CONVERSATION_PAGE,
         MAX_CONVERSATION_PAGE,
@@ -29,33 +30,32 @@ pub(super) fn page_query<T>(
     )
 }
 
-fn page_query_with<T>(
+pub(super) fn page_query_with<T>(
     query: &str,
-    parse_before: impl Fn(&str) -> Result<T, Refusal>,
+    cursor_key: &str,
+    parse_cursor: impl Fn(&str) -> Result<T, Refusal>,
     default_limit: usize,
     max_limit: usize,
     mut extra: impl FnMut(&str, &str) -> Result<(), Refusal>,
 ) -> Result<(Option<T>, usize), Refusal> {
-    let (mut before, mut limit) = (None, None);
+    let (mut cursor, mut limit) = (None, None);
     if !query.is_empty() {
         for pair in query.split('&') {
             let (key, value) = pair.split_once('=').ok_or(INVALID_REQUEST)?;
-            match key {
-                "before" if before.is_none() => {
-                    before = Some(parse_before(value)?);
-                }
-                "limit" if limit.is_none() => {
-                    limit = Some(
-                        decimal::<usize>(value)
-                            .filter(|limit| (1..=max_limit).contains(limit))
-                            .ok_or(INVALID_REQUEST)?,
-                    );
-                }
-                _ => extra(key, value)?,
+            if key == cursor_key && cursor.is_none() {
+                cursor = Some(parse_cursor(value)?);
+            } else if key == "limit" && limit.is_none() {
+                limit = Some(
+                    decimal::<usize>(value)
+                        .filter(|limit| (1..=max_limit).contains(limit))
+                        .ok_or(INVALID_REQUEST)?,
+                );
+            } else {
+                extra(key, value)?;
             }
         }
     }
-    Ok((before, limit.unwrap_or(default_limit)))
+    Ok((cursor, limit.unwrap_or(default_limit)))
 }
 
 const MAX_SEARCH_QUERY_BYTES: usize = 500;
@@ -94,6 +94,7 @@ pub(super) fn conversation_query(
     };
     let (before, limit) = page_query_with(
         query,
+        "before",
         routing::job_id,
         DEFAULT_CONVERSATION_PAGE,
         MAX_CONVERSATION_PAGE,
@@ -174,37 +175,26 @@ const MAX_TREE_DEPTH: u8 = 4;
 const DEFAULT_TREE_DEPTH: u8 = 2;
 
 pub(super) fn tree_query(query: &str) -> Result<(Option<JobId>, usize, u8), Refusal> {
-    let (mut after, mut limit, mut depth) = (None, None, None);
-    if !query.is_empty() {
-        for pair in query.split('&') {
-            let (key, value) = pair.split_once('=').ok_or(INVALID_REQUEST)?;
-            match key {
-                "after" if after.is_none() => {
-                    after = Some(routing::job_id(value)?);
-                }
-                "limit" if limit.is_none() => {
-                    limit = Some(
-                        decimal::<usize>(value)
-                            .filter(|limit| (1..=MAX_TREE_PAGE).contains(limit))
-                            .ok_or(INVALID_REQUEST)?,
-                    );
-                }
-                "depth" if depth.is_none() => {
-                    depth = Some(
-                        decimal::<u8>(value)
-                            .filter(|depth| (1..=MAX_TREE_DEPTH).contains(depth))
-                            .ok_or(INVALID_REQUEST)?,
-                    );
-                }
-                _ => return Err(INVALID_REQUEST),
+    let mut depth = None;
+    let (after, limit) = page_query_with(
+        query,
+        "after",
+        routing::job_id,
+        DEFAULT_TREE_PAGE,
+        MAX_TREE_PAGE,
+        |key, value| {
+            if key != "depth" || depth.is_some() {
+                return Err(INVALID_REQUEST);
             }
-        }
-    }
-    Ok((
-        after,
-        limit.unwrap_or(DEFAULT_TREE_PAGE),
-        depth.unwrap_or(DEFAULT_TREE_DEPTH),
-    ))
+            depth = Some(
+                decimal::<u8>(value)
+                    .filter(|depth| (1..=MAX_TREE_DEPTH).contains(depth))
+                    .ok_or(INVALID_REQUEST)?,
+            );
+            Ok(())
+        },
+    )?;
+    Ok((after, limit, depth.unwrap_or(DEFAULT_TREE_DEPTH)))
 }
 
 pub(super) const MAX_PROFILE_PAGE: usize = 100;
@@ -213,6 +203,7 @@ const DEFAULT_PROFILE_PAGE: usize = 50;
 pub(super) fn agent_profile_query(query: &str) -> Result<(Option<ProfileId>, usize), Refusal> {
     page_query_with(
         query,
+        "before",
         profiles::profile_id,
         DEFAULT_PROFILE_PAGE,
         MAX_PROFILE_PAGE,

@@ -466,7 +466,7 @@ pub(crate) fn read_profile_page(
 }
 
 #[derive(Clone, Copy)]
-enum ChatCatalog {
+pub(crate) enum ChatCatalog {
     Gateway,
     Mcp,
     Speech,
@@ -593,38 +593,17 @@ pub(crate) fn read_gateway_model(
     Ok(Some(GatewayModel { llm, credentials }))
 }
 
-pub(crate) fn read_gateway_models(
+pub(crate) fn read_available_models(
     database: &Database,
-    before: Option<ConfigId>,
-    key: Option<&CredentialKey>,
-) -> Result<CursorPage<ChatCatalogModel, ConfigId>, StorageError> {
-    read_available_chat_models(database, before, MAX_PAGE, key, ChatCatalog::Gateway)
-}
-
-pub(crate) fn read_mcp_chat_models(
-    database: &Database,
-    before: Option<ConfigId>,
-    key: Option<&CredentialKey>,
-) -> Result<CursorPage<ChatCatalogModel, ConfigId>, StorageError> {
-    read_available_chat_models(database, before, 40, key, ChatCatalog::Mcp)
-}
-
-pub(crate) fn read_speech_models(
-    database: &Database,
-    before: Option<ConfigId>,
-    key: Option<&CredentialKey>,
-) -> Result<CursorPage<ChatCatalogModel, ConfigId>, StorageError> {
-    read_available_chat_models(database, before, 40, key, ChatCatalog::Speech)
-}
-
-fn read_available_chat_models(
-    database: &Database,
-    before: Option<ConfigId>,
-    limit: usize,
-    key: Option<&CredentialKey>,
     catalog: ChatCatalog,
+    before: Option<ConfigId>,
+    key: Option<&CredentialKey>,
 ) -> Result<CursorPage<ChatCatalogModel, ConfigId>, StorageError> {
     let tx = read(database)?;
+    let limit = match catalog {
+        ChatCatalog::Gateway => MAX_PAGE,
+        ChatCatalog::Mcp | ChatCatalog::Speech => 40,
+    };
     let page = configs_in(&tx, Some(ConfigKind::Model), before, limit)?;
     let mut lookup = ChatModelLookup::new(&tx, key);
     let mut records = Vec::new();

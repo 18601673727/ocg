@@ -28,6 +28,7 @@ use crate::db::{entities, redb};
 use crate::host::data_directory::DataDirectory;
 use crate::host::disk::{self, FilesystemConfig};
 use ::redb::Database;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -41,10 +42,6 @@ pub(super) struct StorageFailure {
 
 pub(super) type Answer = Box<dyn FnOnce(Option<&StorageError>) + Send>;
 
-fn send_reply<T>(reply: &flume::Sender<T>, value: T) {
-    let _ = reply.send(value);
-}
-
 pub(super) struct Executed {
     operation: OperationId,
     staged: bool,
@@ -52,7 +49,7 @@ pub(super) struct Executed {
     scheduling_dirty: bool,
     catalog_changed: bool,
     generative_config_changed: bool,
-    pub(super) output_changed: Option<JobId>,
+    changed_jobs: BTreeMap<JobId, super::JobChange>,
     pub(super) observations: Vec<ObservationChange>,
     pub(super) committed: bool,
     probe: Option<Probe>,
@@ -96,7 +93,6 @@ pub(super) fn settle<T: Send + 'static>(
     let scheduling_dirty = committed
         && (affects_scheduling(kind) || outcome.scheduling_wake || outcome.capacity_freed);
     let catalog_changed = committed && (outcome.catalog_changed || outcome.scheduling_wake);
-    let output_changed = None;
     let answer: Answer = Box::new(move |lost| {
         let result = match (result, lost) {
             (Ok(_), Some(error)) if declined => Err(DatabaseError::RolledBack(error.clone())),
@@ -118,7 +114,7 @@ pub(super) fn settle<T: Send + 'static>(
         scheduling_dirty,
         catalog_changed,
         generative_config_changed: committed && outcome.generative_config_changed,
-        output_changed,
+        changed_jobs: outcome.changed_jobs,
         observations: Vec::new(),
         committed,
         probe: outcome.probe,
@@ -256,7 +252,7 @@ impl DatabaseWorker {
                     catalog_changes: Default::default(),
                     generative_config_changes: Default::default(),
                     observation_changes: Default::default(),
-                    output_changes: Default::default(),
+                    job_changes: Default::default(),
                     scheduler_wake,
                     native_stops: Default::default(),
                     scheduler_subscription: std::sync::Mutex::new(Some(scheduler_subscription)),
@@ -264,6 +260,7 @@ impl DatabaseWorker {
                     update_pauses: AtomicUsize::new(0),
                     database: RwLock::new(Some(Opened { database, epoch })),
                     staging: RwLock::new(()),
+                    read_activity: AtomicBool::new(false),
                     epoch: AtomicU64::new(epoch),
                     next_operation: AtomicU64::new(next_operation),
                     durable_commits: AtomicU64::new(0),
@@ -303,6 +300,7 @@ impl DatabaseWorker {
                     storage_failure: None,
                     needs_full_verification: false,
                     last_compaction: None,
+                    next_group: None,
                     shutdown_requested: false,
                 };
                 worker.check_all_paths();
@@ -445,6 +443,12 @@ pub(super) fn space_shortfalls(
         .collect()
 }
 
+struct GroupWindow {
+    target: usize,
+    expires: Instant,
+    max_wait: Duration,
+}
+
 pub(super) struct WriteWorker {
     pub(super) shared: Arc<Shared>,
     pub(super) receiver: flume::Receiver<Message>,
@@ -456,6 +460,7 @@ pub(super) struct WriteWorker {
     pub(super) storage_failure: Option<StorageError>,
     needs_full_verification: bool,
     pub(super) last_compaction: Option<Instant>,
+    next_group: Option<GroupWindow>,
     pub(super) shutdown_requested: bool,
 }
 
@@ -522,7 +527,7 @@ impl WriteWorker {
                 } else {
                     self.compact_storage()
                 };
-                send_reply(&reply, result);
+                reply.send(result).ok();
             }
         }
     }
@@ -598,27 +603,74 @@ impl WriteWorker {
         }
     }
 
-    pub(super) fn execute_group(&mut self, first: Envelope) {
-        let mut group = vec![first];
-        while group.len() < GROUP_LIMIT {
-            match self.receiver.try_recv() {
-                Ok(Message::Run(envelope)) => group.push(*envelope),
-                Ok(Message::Shutdown) => {
-                    self.shutdown_requested = true;
-                    break;
-                }
-                Err(_) => break,
+    fn record_commit(&mut self, commit_us: u64, writers: usize, job_activity: bool) {
+        self.shared.record_durable_commit(commit_us);
+        // Only coalesce bursts. Leave a lone writer on the immediate path and
+        // expire the window after one commit interval of inactivity.
+        let burst = writers + self.receiver.len();
+        let read_activity = self.shared.read_activity.swap(false, Ordering::Relaxed);
+        if burst > 1 {
+            let cost = Duration::from_micros(commit_us);
+            let divisor = if job_activity {
+                4
+            } else if burst <= 8 {
+                16
+            } else {
+                8
+            };
+            self.next_group = Some(GroupWindow {
+                // Leave readers time to run between consecutive staging barriers.
+                target: if read_activity { GROUP_LIMIT } else { burst },
+                expires: Instant::now() + cost,
+                max_wait: cost.min(Duration::from_millis(4)) / divisor,
+            });
+        }
+    }
+
+    fn next_write(&mut self, deadline: Option<Instant>) -> Option<Envelope> {
+        let message = self.receiver.try_recv().ok().or_else(|| {
+            let deadline = deadline?;
+            if !self.maintenance.is_empty() || Instant::now() >= deadline {
+                return None;
+            }
+            self.receiver.recv_deadline(deadline).ok()
+        })?;
+        match message {
+            Message::Run(envelope) => Some(*envelope),
+            Message::Shutdown => {
+                self.shutdown_requested = true;
+                None
             }
         }
+    }
+
+    fn collect_group(&mut self, first: Envelope) -> Vec<Envelope> {
+        let mut group = vec![first];
+        // Wait only on the dedicated writer, before taking a barrier or transaction.
+        // New arrivals never extend the deadline.
+        let window = self.next_group.take().map(|window| {
+            let deadline = window.expires.min(Instant::now() + window.max_wait);
+            (window.target, deadline)
+        });
+        while group.len() < GROUP_LIMIT {
+            let deadline =
+                window.and_then(|(target, deadline)| (group.len() < target).then_some(deadline));
+            let Some(envelope) = self.next_write(deadline) else {
+                break;
+            };
+            group.push(envelope);
+        }
+        group
+    }
+
+    fn execute_group(&mut self, first: Envelope) {
+        let group = self.collect_group(first);
         let commit = if group.len() > 1 {
             Commit::Staged
         } else {
             Commit::Durable
         };
         let shared = self.shared.clone();
-        // Keep staged writes hidden until they are durable or the database is released.
-        let staging = (commit == Commit::Staged).then(|| StagingBarrier::raise(&shared));
-
         // A failed aggregate estimate must leave protection and individual refusals
         // to the original per-command admission path.
         let space_checked = group.len() > 1
@@ -635,20 +687,35 @@ impl WriteWorker {
             .is_ok();
 
         let mut executed = Vec::with_capacity(group.len());
-        let mut unrun = Vec::new();
+        let mut job_activity = false;
+        let mut unrun = group.into_iter();
         let mut failure: Option<StorageFailure> = None;
         let mut lost: Option<StorageError> = None;
+        // Readers can run during the space query. Hide staged writes until they
+        // are durable or the database is released.
+        let staging = (commit == Commit::Staged).then(|| StagingBarrier::raise(&shared));
         {
             let guard = shared
                 .database
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            for envelope in group {
-                if failure.is_some() {
-                    unrun.push(envelope);
-                    continue;
-                }
-                let Some(envelope) = self.admit(envelope, space_checked) else {
+            for _ in 0..GROUP_LIMIT {
+                let (envelope, checked) = if let Some(envelope) = unrun.next() {
+                    (envelope, space_checked)
+                } else {
+                    if commit != Commit::Staged
+                        || !job_activity
+                        || self.shutdown_requested
+                        || !self.maintenance.is_empty()
+                    {
+                        break;
+                    }
+                    let Some(envelope) = self.next_write(None) else {
+                        break;
+                    };
+                    (envelope, false)
+                };
+                let Some(envelope) = self.admit(envelope, checked) else {
                     continue;
                 };
                 let Envelope {
@@ -675,8 +742,9 @@ impl WriteWorker {
                         catalog.apply(delta);
                     }
                 }
+                job_activity |= !ran.changed_jobs.is_empty();
                 if let Some(commit_us) = ran.durable_commit_us {
-                    shared.record_durable_commit(commit_us);
+                    self.record_commit(commit_us, 1, job_activity);
                 }
                 failure = ran.failure.take();
                 executed.push((
@@ -685,12 +753,15 @@ impl WriteWorker {
                         .as_ref()
                         .is_some_and(|failure| failure.outcome_unknown),
                 ));
+                if failure.is_some() {
+                    break;
+                }
             }
             if executed.iter().any(|(ran, _)| ran.staged)
                 && let Some(opened) = guard.as_ref()
             {
                 match flush_staged(&shared, &opened.database) {
-                    Ok(commit_us) => shared.record_durable_commit(commit_us),
+                    Ok(commit_us) => self.record_commit(commit_us, executed.len(), job_activity),
                     Err(error) => lost = Some(error),
                 }
             }
@@ -740,8 +811,16 @@ impl WriteWorker {
                     for observation in &ran.observations {
                         self.shared.observation_changes.publish(*observation);
                     }
-                    if let Some(job) = ran.output_changed {
-                        self.shared.output_changes.publish(job.get());
+                    if !ran.changed_jobs.is_empty() {
+                        self.shared.job_changes.publish_with(|job| {
+                            let change = *ran.changed_jobs.get(job)?;
+                            // A multi-job commit can end beyond this job's last event.
+                            Some(if ran.changed_jobs.len() == 1 {
+                                change
+                            } else {
+                                super::JobChange::Refresh
+                            })
+                        });
                     }
                 }
             }
@@ -952,6 +1031,7 @@ impl WriteWorker {
             Admission::Open => {
                 self.publish_scheduling_change();
                 self.shared.catalog_changes.publish();
+                self.shared.job_changes.publish_all();
                 return Ok(RecoveryReport::default());
             }
             Admission::Protected(_) => {}
@@ -985,6 +1065,7 @@ impl WriteWorker {
         } else {
             self.publish_scheduling_change();
             self.shared.catalog_changes.publish();
+            self.shared.job_changes.publish_all();
         }
         result
     }

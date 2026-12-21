@@ -36,7 +36,8 @@ function compactionNotice(reason: string, t: TranslateFn): string {
       return t("context.sourceUnavailable");
     case "recent turns are protected":
       return t("context.recentProtected");
-    case "summary source tool evidence is not supported":
+    case "summary source has an unresolved tool approval":
+    case "summary source has an unresolved tool outcome":
       return t("context.sourceTools");
     case "summary source attachment unavailable":
       return t("context.sourceAttachment");

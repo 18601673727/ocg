@@ -1,11 +1,11 @@
 use super::rows::{decode_request_event, encode_request_event};
 use super::{StorageError, jobs, observations};
 use crate::db::entities::{
-    AppendedOutput, AvailabilityStatId, ConfigId, ContentDigest, ExecutionEventKind,
+    AnswerUsage, AppendedOutput, AvailabilityStatId, ConfigId, ContentDigest, ExecutionEventKind,
     ExecutionOperation, FinalResult, JobId, JobOutputId, JobOutputRecord, Measurements, Metrics,
-    MetricsId, MetricsRecord, MutableJob, OutcomeKind, OutputKind, RecordRef, RequestEventRecord,
-    RequestNumber, RequestPayload, RequestRef, Timestamp, TokenAnnotation, TokenEvidence,
-    ToolCallRef, Violation,
+    MetricsId, MetricsRecord, MutableJob, MutableJobContent, OutcomeKind, OutputKind, RecordRef,
+    RequestEventRecord, RequestNumber, RequestPayload, RequestRef, StreamUsage, Timestamp,
+    TokenAnnotation, TokenEvidence, ToolCallRef, Violation,
 };
 use crate::db::handoff::DevelopmentUsageCheckpoint;
 use crate::db::redb::batch::{Batch, BatchError, Failure, Probe};
@@ -13,7 +13,7 @@ use crate::db::redb::jobs::encode_mutable_job;
 use crate::db::redb::reads::execution_context::summary_history_job;
 use crate::db::redb::rows::encode_output;
 use crate::db::redb::schema::{
-    JOB_OBSERVATIONS, JOB_OUTPUTS, JOB_RUNTIME, JOBS, REQUEST_EVENTS, REQUEST_TIMELINE, TOOL_CALLS,
+    JOB_OBSERVATIONS, JOB_OUTPUTS, JOBS, MESSAGES, REQUEST_EVENTS, REQUEST_TIMELINE, TOOL_CALLS,
     USAGE_TOTALS,
 };
 use crate::db::redb::{indexes, reads, rows, state};
@@ -29,6 +29,8 @@ const PREDICTION_USAGE_UNVERIFIED: (&str, &str) = (
 );
 
 struct PreparedUsage {
+    measurement_seq: u32,
+    token_seq: u32,
     measurement_id: u128,
     token_id: u128,
     observed_at: Timestamp,
@@ -40,78 +42,111 @@ fn hand_over_pieces(
     tx: &::redb::WriteTransaction,
     job: JobId,
     request: RequestNumber,
-    body: &[u8],
+    received: &serde_json::Value,
 ) -> Result<(), StorageError> {
-    let received = serde_json::from_slice(body)
-        .map_err(|e| StorageError::corrupted(format!("invalid recorded answer: {e}")))?;
     let mut groups = std::collections::BTreeMap::new();
     let mut outputs = tx.open_table(JOB_OUTPUTS)?;
-    let mut first = None;
+    // Match each part from the end so the first older request ends the scan.
     for entry in outputs.range((job.get(), 0)..=(job.get(), u32::MAX))?.rev() {
         let (key, bytes) = entry?;
-        let row = super::rows::decode_output(key.value(), bytes.value())?;
-        if let Some((number, _, _)) = row.part {
-            if number < request.get() {
-                break;
-            }
-            if number == request.get() {
-                first = Some(key.value().1);
-            }
-        }
-    }
-    let Some(first) = first else {
-        return Ok(());
-    };
-    for entry in outputs.range((job.get(), first)..=(job.get(), u32::MAX))? {
-        let (key, bytes) = entry?;
-        let row = super::rows::decode_output(key.value(), bytes.value())?;
-        let Some((n, output, part)) = row.part else {
+        let mut row = rows::decode_output(key.value(), bytes.value())?;
+        let Some((number, output, part)) = row.part else {
             continue;
         };
-        if n != request.get() {
+        if number < request.get() {
+            break;
+        }
+        if number != request.get() {
             continue;
         }
-        let Some(text) = super::observations::received_part(&received, row.kind, output, part)
-        else {
+        let Some(text) = observations::received_part(received, row.kind, output, part) else {
             continue;
         };
-        let (expected, offset, matches, spans) = groups
+        let (remaining, updates) = groups
             .entry((row.kind, output, part))
-            .or_insert_with(|| (text, 0usize, true, Vec::new()));
+            .or_insert_with(|| (Some(text), Vec::new()));
         let piece = row
             .summary
-            .as_deref()
+            .take()
             .ok_or_else(|| StorageError::corrupted("streaming piece has no text"))?;
-        let end = offset
-            .checked_add(piece.len())
-            .ok_or_else(|| StorageError::corrupted("streamed part exceeds limit"))?;
-        *matches &= expected.get(*offset..end) == Some(piece);
-        let span = u32::try_from(*offset)
-            .ok()
-            .zip(u32::try_from(piece.len()).ok())
-            .ok_or_else(|| StorageError::corrupted("streamed part exceeds limit"))?;
-        spans.push((key.value(), span));
-        *offset = end;
+        *remaining = remaining.and_then(|text| text.strip_suffix(piece.as_str()));
+        if let Some(prefix) = remaining {
+            let span = u32::try_from(prefix.len())
+                .ok()
+                .zip(u32::try_from(piece.len()).ok())
+                .ok_or_else(|| StorageError::corrupted("streamed part exceeds limit"))?;
+            row.span = Some(span);
+            updates.push((key.value(), encode_output(&row)));
+        }
     }
-    for ((kind, output, part), (text, end, matches, spans)) in groups {
-        if !matches || end != text.len() {
+    for ((kind, output, part), (remaining, updates)) in groups {
+        if remaining != Some("") {
             log::warn!(
                 "Job {job} request {} {kind:?} part ({output}, {part}) differs from the recorded answer",
                 request.get()
             );
             continue;
         }
-        for (key, span) in spans {
-            let mut row = {
-                let bytes = outputs
-                    .get(key)?
-                    .ok_or_else(|| StorageError::corrupted("streaming piece missing"))?;
-                super::rows::decode_output(key, bytes.value())?
-            };
-            row.summary = None;
-            row.span = Some(span);
-            outputs.insert(key, encode_output(&row).as_slice())?;
+        for (key, bytes) in updates.into_iter().rev() {
+            outputs.insert(key, bytes.as_slice())?;
         }
+    }
+    Ok(())
+}
+
+fn prepare_result(
+    tx: &::redb::WriteTransaction,
+    record: &mut JobOutputRecord,
+) -> Result<(), StorageError> {
+    let id = record.job;
+    let Some(job) = jobs::mutable_job_in(tx, id)? else {
+        return Ok(());
+    };
+    let completed = state::read(tx, id)?
+        .and_then(|runtime| runtime.state.outcome)
+        .is_some_and(|outcome| outcome.kind == OutcomeKind::Completed);
+    let conversation = reads::jobs::read_conversation_row(tx, job.parent_id)?
+        .ok_or_else(|| StorageError::corrupted("search conversation missing"))?;
+    let generative = matches!(job.input.content, MutableJobContent::Generative { .. });
+    if generative
+        && indexes::searchable_conversation(&conversation)
+        && let Some(text) = indexes::search_output_text(record, completed)
+    {
+        indexes::insert_turn_search_grams(tx, job.parent_id, id, indexes::search_grams(text))?;
+    }
+    if record.model_text().is_none() || record.code.is_some() {
+        return Ok(());
+    }
+    let events = tx.open_table(REQUEST_EVENTS)?;
+    record.answer_request = observations::latest_request(&events, id)?;
+    let answer = observations::answer_text_for_turn(
+        &events,
+        &tx.open_table(MESSAGES)?,
+        id,
+        record,
+        generative && job.summary_source.is_none(),
+        !conversation.is_chunk_group(),
+        completed,
+    )?;
+    if answer.as_deref() == record.model_text()
+        && record
+            .summary
+            .as_deref()
+            .is_none_or(|summary| Some(summary) == answer.as_deref())
+    {
+        if let Some(object) = record
+            .value
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            object.remove("text");
+        }
+        record.summary = None;
+    } else {
+        record.answer_request = None;
+        log::warn!(
+            "Job {id} recorded answer or summary does not match Result text; retaining Result text"
+        );
     }
     Ok(())
 }
@@ -123,8 +158,17 @@ impl Batch {
         expected_seq: u32,
         output: crate::db::entities::JobOutput,
     ) -> Result<crate::db::entities::AppendedOutput, BatchError> {
-        use crate::db::entities::IntermediateOutputKind;
         self.require_development_write_for(proof, Some(ExecutionOperation::LlmRequest))?;
+        self.append_stream_output(proof.token().job, expected_seq, output)
+    }
+
+    fn append_stream_output(
+        &mut self,
+        job: JobId,
+        expected_seq: u32,
+        output: crate::db::entities::JobOutput,
+    ) -> Result<crate::db::entities::AppendedOutput, BatchError> {
+        use crate::db::entities::IntermediateOutputKind;
         if !matches!(
             output.kind,
             IntermediateOutputKind::Progress
@@ -133,24 +177,10 @@ impl Batch {
         ) {
             return self.reject(Violation::InvalidValue("output", "unsupported output kind"));
         }
-        let job = proof.token().job;
-        let last = self.step(|tx| {
-            Ok(tx
-                .open_table(JOB_OUTPUTS)?
-                .range((job.get(), 0)..=(job.get(), u32::MAX))?
-                .next_back()
-                .transpose()?
-                .map_or(0, |(key, _)| key.value().1))
-        })?;
-        if last.checked_add(1) != Some(expected_seq) {
-            return self.reject(Violation::InvalidValue(
-                "output",
-                "sequence is not the next output",
-            ));
-        }
         let (seq, id) = self.write_output(
             job,
             output.kind.into(),
+            Some(expected_seq),
             output.part,
             output.summary,
             output.code,
@@ -203,15 +233,9 @@ impl Batch {
                 "the request is not the next one, or its evidence already exists",
             ));
         }
-        for body in &sent.bodies {
-            self.put_message(body)?;
-        }
-        self.require_messages(
-            sent.bodies
-                .iter()
-                .map(crate::db::entities::MessageBody::digest)
-                .chain(sent.messages.iter().copied())
-                .chain(sent.required_messages.iter().copied()),
+        self.put_messages(
+            &sent.bodies,
+            sent.messages.iter().chain(&sent.required_messages).copied(),
         )?;
         let event = RequestEventRecord {
             id: crate::db::entities::RequestEventId::new(self.next_id()?),
@@ -243,6 +267,13 @@ impl Batch {
         let Some(row) = self.mutable_job(job)? else {
             return self.reject(Violation::NotFound(RecordRef::Job(job)));
         };
+        self.usage_identity_from(row)
+    }
+
+    fn usage_identity_from(
+        &mut self,
+        row: MutableJob,
+    ) -> Result<reads::jobs::UsageIdentity, BatchError> {
         let identity = match row.frozen {
             Some(crate::db::entities::MutableFrozenConfiguration::Generative(frozen)) => {
                 reads::jobs::UsageIdentity {
@@ -270,19 +301,25 @@ impl Batch {
         &mut self,
         proof: &crate::db::handoff::DevelopmentWriteProof,
         answer: crate::db::entities::ProviderAnswer,
-        usages: Vec<(u32, crate::db::entities::Metrics)>,
-        checkpoint: crate::db::handoff::DevelopmentUsageCheckpoint,
+        response: &serde_json::Value,
+        usage: Option<AnswerUsage>,
+        checkpoint: DevelopmentUsageCheckpoint,
     ) -> Result<
         (
             MetricsId,
             AvailabilityStatId,
-            Vec<MetricsId>,
-            crate::db::handoff::DevelopmentUsageCheckpoint,
+            Option<MetricsId>,
+            DevelopmentUsageCheckpoint,
         ),
         BatchError,
     > {
-        self.require_development_write_for(proof, None)?;
-        let job = proof.token().job;
+        let operation = match &usage {
+            Some(AnswerUsage::Stream(_)) => Some(ExecutionOperation::LlmRequest),
+            Some(AnswerUsage::Decision { .. }) => Some(ExecutionOperation::Decision),
+            None => None,
+        };
+        let row = self.require_development_write_for(proof, operation)?;
+        let job = row.id;
         let stat = answer.stat;
         if stat.job != job {
             return self.reject(Violation::InvalidValue(
@@ -296,8 +333,8 @@ impl Batch {
                 "missing measurements or availability",
             ));
         }
-        let usage = &answer.measurements.usage;
-        if let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens)
+        let counts = &answer.measurements.usage;
+        if let (Some(input), Some(output)) = (counts.input_tokens, counts.output_tokens)
             && input.checked_add(output).is_none()
         {
             return self.reject(Violation::ValueOutOfRange("usage"));
@@ -309,138 +346,140 @@ impl Batch {
                 "request missing or answer already recorded",
             ));
         }
+        let identity = self.usage_identity_from(row)?;
+        let request = RequestRef {
+            job,
+            request: stat.request,
+        };
+        let (stream_id, checkpoint, decision) = match usage {
+            Some(AnswerUsage::Stream(stream)) => {
+                let (id, next) = self.write_stream_usage(&identity, request, stream, checkpoint)?;
+                (Some(id), next, None)
+            }
+            Some(AnswerUsage::Decision {
+                expected_seq,
+                metrics,
+            }) => (None, checkpoint, Some((expected_seq, metrics))),
+            None => (None, checkpoint, None),
+        };
         let mut evidence = checkpoint.evidence();
         let ids = [self.next_id()?, self.next_id()?, self.next_id()?];
-        let mut prepared_usages = Vec::with_capacity(usages.len());
         let Some(first_answer_seq) = checkpoint.last_sequence().checked_add(1) else {
             return self.reject(Violation::ValueOutOfRange("seq"));
         };
-        let Some(mut next_seq) = first_answer_seq.checked_add(3) else {
+        let Some(next_seq) = first_answer_seq.checked_add(3) else {
             return self.reject(Violation::ValueOutOfRange("seq"));
         };
-        for (expected_seq, metrics) in usages {
-            if metrics.job != job || metrics.request != stat.request || expected_seq != next_seq {
+        let prepared = if let Some((expected_seq, metrics)) = decision {
+            if expected_seq != next_seq {
                 return self.reject(Violation::InvalidValue(
                     "usage",
                     "wrong Job, request or event sequence",
                 ));
             }
-            let Some(token) = metrics.token else {
-                return self.reject(Violation::InvalidValue(
-                    "usage",
-                    "Token annotation required",
-                ));
-            };
-            let Some(token_seq) = expected_seq.checked_add(1) else {
-                return self.reject(Violation::ValueOutOfRange("seq"));
-            };
-            let Some(next_expected) = expected_seq.checked_add(2) else {
-                return self.reject(Violation::ValueOutOfRange("seq"));
-            };
-            next_seq = next_expected;
-            let usage = self.prepare_development_usage(metrics, token, &mut evidence)?;
-            prepared_usages.push((expected_seq, token_seq, usage));
+            Some(self.prepare_development_usage(request, next_seq, metrics, &mut evidence)?)
+        } else {
+            None
+        };
+        if stream_id.is_none() {
+            let new = evidence.sample();
+            self.step(|_| indexes::validate_native_sample(new.as_ref()))?;
         }
-        let new = evidence.sample();
-        self.step(|_| indexes::validate_native_sample(new.as_ref()))?;
-        let identity = self.development_usage_identity(job)?;
         self.put_message(&answer.response)?;
-        self.step(|tx| hand_over_pieces(tx, job, stat.request, &answer.response.bytes))?;
-        let observed_at = stat.observed_at;
-        let payloads = [
-            RequestPayload::Measurement {
-                measurements: answer.measurements,
-            },
-            RequestPayload::Received {
-                digest: answer.response.digest(),
-            },
-            RequestPayload::Availability {
-                status_code: stat.observation.status_code,
-                finish_reason: stat.observation.finish_reason,
-                raw_finish_reason: stat.observation.raw_finish_reason,
-                failure: stat.observation.failure,
-            },
-        ];
-        for ((offset, payload), id) in [0u32, 1, 2].into_iter().zip(payloads).zip(ids) {
-            let Some(seq) = first_answer_seq.checked_add(offset) else {
-                return self.reject(Violation::ValueOutOfRange("seq"));
-            };
-            self.insert_development_request_event_with_id(
-                &identity,
-                job,
-                stat.request,
-                id,
-                seq,
-                observed_at,
-                payload,
-            )?;
-        }
-        let (usage_ids, next_checkpoint) = self.write_development_usages(
+        self.step(|tx| hand_over_pieces(tx, job, stat.request, response))?;
+        self.insert_development_request_events(
             &identity,
-            RequestRef {
-                job,
-                request: stat.request,
-            },
-            prepared_usages,
-            checkpoint,
-            evidence,
+            request,
+            stat.observed_at,
+            [
+                (
+                    ids[0],
+                    first_answer_seq,
+                    RequestPayload::Measurement {
+                        measurements: answer.measurements,
+                    },
+                ),
+                (
+                    ids[1],
+                    first_answer_seq + 1,
+                    RequestPayload::Received {
+                        digest: answer.response.digest(),
+                    },
+                ),
+                (
+                    ids[2],
+                    first_answer_seq + 2,
+                    RequestPayload::Availability {
+                        status_code: stat.observation.status_code,
+                        finish_reason: stat.observation.finish_reason,
+                        raw_finish_reason: stat.observation.raw_finish_reason,
+                        failure: stat.observation.failure,
+                    },
+                ),
+            ],
         )?;
+        let (usage_id, next_checkpoint) = match prepared {
+            Some(usage) => {
+                let (id, next) =
+                    self.write_development_usage(&identity, request, usage, checkpoint, evidence)?;
+                (Some(id), next)
+            }
+            None => (stream_id, checkpoint),
+        };
         Ok((
             MetricsId::new(ids[0]),
             AvailabilityStatId::new(ids[2]),
-            usage_ids,
+            usage_id,
             next_checkpoint,
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn insert_development_request_event_with_id(
+    fn insert_development_request_events<const N: usize>(
         &mut self,
-        identity: &crate::db::redb::reads::jobs::UsageIdentity,
-        job: JobId,
-        request: RequestNumber,
-        id: u128,
-        seq: u32,
+        identity: &reads::jobs::UsageIdentity,
+        RequestRef { job, request }: RequestRef,
         observed_at: Timestamp,
-        payload: RequestPayload,
+        entries: [(u128, u32, RequestPayload); N],
     ) -> Result<(), BatchError> {
-        let event = RequestEventRecord {
-            id: crate::db::entities::RequestEventId::new(id),
-            job_id: job,
-            request,
-            seq,
-            observed_at,
-            recorded_at: self.now,
-            payload,
-        };
-        let timeline = indexes::request_timeline_key(Some(identity), &event);
-        let model = indexes::usage_model_key(Some(identity), &event);
+        let recorded_at = self.now;
+        let seqs = entries.each_ref().map(|entry| entry.1);
         self.step(|tx| {
             let mut events = tx.open_table(REQUEST_EVENTS)?;
-            if events
-                .insert(
-                    (job.get(), request.get(), seq),
-                    encode_request_event(&event).as_slice(),
-                )?
-                .is_some()
-            {
-                return Err(StorageError::corrupted(
-                    "request evidence would overwrite history",
-                ));
-            }
-            if let Some(key) = observations::request_observation_key(&events, &event)? {
-                tx.open_table(JOB_OBSERVATIONS)?
-                    .insert(key, (request.get(), seq))?;
-            }
-            if let Some(key) = timeline {
-                tx.open_table(REQUEST_TIMELINE)?.insert(key, ())?;
-            }
-            if let Some(key) = model {
-                indexes::record_usage_model(tx, key, job)?;
+            for (id, seq, payload) in entries {
+                let event = RequestEventRecord {
+                    id: crate::db::entities::RequestEventId::new(id),
+                    job_id: job,
+                    request,
+                    seq,
+                    observed_at,
+                    recorded_at,
+                    payload,
+                };
+                if events
+                    .insert(
+                        (job.get(), request.get(), seq),
+                        encode_request_event(&event).as_slice(),
+                    )?
+                    .is_some()
+                {
+                    return Err(StorageError::corrupted(
+                        "request evidence would overwrite history",
+                    ));
+                }
+                if let Some(key) = observations::request_observation_key(&events, &event)? {
+                    tx.open_table(JOB_OBSERVATIONS)?
+                        .insert(key, (request.get(), seq))?;
+                }
+                if let Some(key) = indexes::request_timeline_key(Some(identity), &event) {
+                    tx.open_table(REQUEST_TIMELINE)?.insert(key, ())?;
+                }
+                if let Some(key) = indexes::usage_model_key(Some(identity), &event) {
+                    indexes::record_usage_model(tx, key, job)?;
+                }
             }
             Ok(())
         })?;
-        self.record_request_reference(job, request, seq)
+        self.record_request_references(job, request, seqs)
     }
 
     pub(super) fn record_request_reference(
@@ -449,83 +488,94 @@ impl Batch {
         request: RequestNumber,
         seq: u32,
     ) -> Result<(), BatchError> {
+        self.record_request_references(job, request, [seq])
+    }
+
+    fn record_request_references<const N: usize>(
+        &mut self,
+        job: JobId,
+        request: RequestNumber,
+        seqs: [u32; N],
+    ) -> Result<(), BatchError> {
         if self.pool_allocation(job)?.is_none() {
             return self.corrupted("request evidence has no Job allocation".into());
         }
-        if request == RequestNumber::FIRST && seq == 1 {
+        if request == RequestNumber::FIRST && seqs.first() == Some(&1) {
             self.step(|tx| observations::index_compaction_job(tx, job))?;
         }
-        self.record_execution_event(job, ExecutionEventKind::RequestRecorded { request, seq })?;
-        Ok(())
+        self.record_execution_events(
+            job,
+            seqs.map(|seq| ExecutionEventKind::RequestRecorded { request, seq }),
+        )
     }
 
     pub(in crate::db) fn record_development_partial_usage(
         &mut self,
         proof: &crate::db::handoff::DevelopmentWriteProof,
         request: RequestNumber,
-        usages: Vec<crate::db::entities::Metrics>,
-        checkpoint: crate::db::handoff::DevelopmentUsageCheckpoint,
-    ) -> Result<
-        (
-            Vec<MetricsId>,
-            crate::db::handoff::DevelopmentUsageCheckpoint,
-        ),
-        BatchError,
-    > {
-        self.require_development_write_for(proof, None)?;
-        let job = proof.token().job;
+        usage: StreamUsage,
+        checkpoint: DevelopmentUsageCheckpoint,
+    ) -> Result<(MetricsId, DevelopmentUsageCheckpoint), BatchError> {
+        let operation = usage
+            .output
+            .as_ref()
+            .map(|_| ExecutionOperation::LlmRequest);
+        let row = self.require_development_write_for(proof, operation)?;
+        let job = row.id;
         if self.development_usage_prefix(job, request)? != Some(checkpoint.last_sequence()) {
             return self.reject(Violation::InvalidValue(
                 "usage",
                 "request missing or response evidence already recorded",
             ));
         }
-        let identity = self.development_usage_identity(job)?;
+        let identity = self.usage_identity_from(row)?;
+        self.write_stream_usage(&identity, RequestRef { job, request }, usage, checkpoint)
+    }
+
+    fn write_stream_usage(
+        &mut self,
+        identity: &reads::jobs::UsageIdentity,
+        request: RequestRef,
+        stream: StreamUsage,
+        checkpoint: DevelopmentUsageCheckpoint,
+    ) -> Result<(MetricsId, DevelopmentUsageCheckpoint), BatchError> {
         let mut evidence = checkpoint.evidence();
-        let mut prepared = Vec::with_capacity(usages.len());
-        let Some(mut seq) = checkpoint.last_sequence().checked_add(1) else {
+        let Some(seq) = checkpoint.last_sequence().checked_add(1) else {
             return self.reject(Violation::ValueOutOfRange("seq"));
         };
-        for metrics in usages {
-            if metrics.job != job || metrics.request != request {
-                return self.reject(Violation::InvalidValue(
-                    "usage",
-                    "wrong Job or request identity",
-                ));
-            }
-            let Some(token) = metrics.token else {
-                return self.reject(Violation::InvalidValue(
-                    "usage",
-                    "Token annotation required",
-                ));
-            };
-            let usage = self.prepare_development_usage(metrics, token, &mut evidence)?;
-            let Some(token_seq) = seq.checked_add(1) else {
-                return self.reject(Violation::ValueOutOfRange("seq"));
-            };
-            prepared.push((seq, token_seq, usage));
-            let Some(next) = token_seq.checked_add(1) else {
-                return self.reject(Violation::ValueOutOfRange("seq"));
-            };
-            seq = next;
-        }
+        let usage = self.prepare_development_usage(request, seq, stream.metrics, &mut evidence)?;
         let new = evidence.sample();
         self.step(|_| indexes::validate_native_sample(new.as_ref()))?;
-        self.write_development_usages(
-            &identity,
-            RequestRef { job, request },
-            prepared,
-            checkpoint,
-            evidence,
-        )
+        let result =
+            self.write_development_usage(identity, request, usage, checkpoint, evidence)?;
+        if let Some((seq, output)) = stream.output {
+            self.append_stream_output(request.job, seq, output)?;
+        }
+        Ok(result)
     }
 
     fn prepare_development_usage(
         &mut self,
+        request: RequestRef,
+        measurement_seq: u32,
         metrics: Metrics,
-        token: TokenAnnotation,
         evidence: &mut TokenEvidence,
     ) -> Result<PreparedUsage, BatchError> {
+        if metrics.job != request.job || metrics.request != request.request {
+            return self.reject(Violation::InvalidValue(
+                "usage",
+                "wrong Job or request identity",
+            ));
+        }
+        let Some(token) = metrics.token else {
+            return self.reject(Violation::InvalidValue(
+                "usage",
+                "Token annotation required",
+            ));
+        };
+        let Some(token_seq) = measurement_seq.checked_add(1).filter(|seq| *seq < u32::MAX) else {
+            return self.reject(Violation::ValueOutOfRange("seq"));
+        };
         let measurement_id = self.next_id()?;
         let token_id = self.next_id()?;
         let record = MetricsRecord {
@@ -552,6 +602,8 @@ impl Batch {
             ));
         }
         Ok(PreparedUsage {
+            measurement_seq,
+            token_seq,
             measurement_id,
             token_id,
             observed_at: record.observed_at,
@@ -560,55 +612,45 @@ impl Batch {
         })
     }
 
-    fn write_development_usages(
+    fn write_development_usage(
         &mut self,
         identity: &reads::jobs::UsageIdentity,
         request: RequestRef,
-        prepared: Vec<(u32, u32, PreparedUsage)>,
+        usage: PreparedUsage,
         checkpoint: DevelopmentUsageCheckpoint,
         evidence: TokenEvidence,
-    ) -> Result<(Vec<MetricsId>, DevelopmentUsageCheckpoint), BatchError> {
-        let mut usage_ids = Vec::with_capacity(prepared.len());
-        let mut last_token_seq = None;
-        for (measurement_seq, token_seq, usage) in prepared {
-            self.insert_development_request_event_with_id(
-                identity,
-                request.job,
-                request.request,
-                usage.measurement_id,
-                measurement_seq,
-                usage.observed_at,
-                RequestPayload::Measurement {
-                    measurements: usage.measurements,
-                },
-            )?;
-            self.insert_development_request_event_with_id(
-                identity,
-                request.job,
-                request.request,
-                usage.token_id,
-                token_seq,
-                usage.observed_at,
-                RequestPayload::Token {
-                    eligibility: usage.token.eligibility,
-                    finality: usage.token.finality,
-                },
-            )?;
-            usage_ids.push(MetricsId::new(usage.measurement_id));
-            last_token_seq = Some(token_seq);
-        }
-        let next_checkpoint = match last_token_seq {
-            Some(token_seq) => {
-                self.replace_development_usage_total(
-                    request.job,
-                    checkpoint.evidence().sample(),
-                    evidence.sample(),
-                )?;
-                DevelopmentUsageCheckpoint::advanced(token_seq, evidence)
-            }
-            None => checkpoint,
-        };
-        Ok((usage_ids, next_checkpoint))
+    ) -> Result<(MetricsId, DevelopmentUsageCheckpoint), BatchError> {
+        self.insert_development_request_events(
+            identity,
+            request,
+            usage.observed_at,
+            [
+                (
+                    usage.measurement_id,
+                    usage.measurement_seq,
+                    RequestPayload::Measurement {
+                        measurements: usage.measurements,
+                    },
+                ),
+                (
+                    usage.token_id,
+                    usage.token_seq,
+                    RequestPayload::Token {
+                        eligibility: usage.token.eligibility,
+                        finality: usage.token.finality,
+                    },
+                ),
+            ],
+        )?;
+        self.replace_development_usage_total(
+            request.job,
+            checkpoint.evidence().sample(),
+            evidence.sample(),
+        )?;
+        Ok((
+            MetricsId::new(usage.measurement_id),
+            DevelopmentUsageCheckpoint::advanced(usage.token_seq, evidence),
+        ))
     }
 
     fn development_usage_prefix(
@@ -711,19 +753,23 @@ impl Batch {
         };
         let identity = self.development_usage_identity(job)?;
         let id = self.next_id()?;
-        self.insert_development_request_event_with_id(
+        self.insert_development_request_events(
             &identity,
-            job,
-            stat.request,
-            id,
-            seq,
-            stat.observed_at,
-            RequestPayload::Availability {
-                status_code: observation.status_code,
-                finish_reason: observation.finish_reason,
-                raw_finish_reason: observation.raw_finish_reason,
-                failure: observation.failure,
+            RequestRef {
+                job,
+                request: stat.request,
             },
+            stat.observed_at,
+            [(
+                id,
+                seq,
+                RequestPayload::Availability {
+                    status_code: observation.status_code,
+                    finish_reason: observation.finish_reason,
+                    raw_finish_reason: observation.raw_finish_reason,
+                    failure: observation.failure,
+                },
+            )],
         )
     }
 
@@ -813,11 +859,24 @@ impl Batch {
         Ok(())
     }
 
+    pub(super) fn next_output_sequence(&mut self, job: JobId) -> Result<Option<u32>, BatchError> {
+        self.step(|tx| {
+            let last = tx
+                .open_table(JOB_OUTPUTS)?
+                .range((job.get(), 0)..=(job.get(), u32::MAX))?
+                .next_back()
+                .transpose()?
+                .map_or(0, |(key, _)| key.value().1);
+            Ok(last.checked_add(1))
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_output(
         &mut self,
         job: JobId,
         kind: OutputKind,
+        expected_seq: Option<u32>,
         part: Option<(u32, u32, u32)>,
         summary: Option<String>,
         code: Option<String>,
@@ -841,16 +900,14 @@ impl Batch {
                 std::borrow::Cow::Owned(filtered) => filtered,
             },
         );
-        let seq = self.step(|tx| {
-            let outputs = tx.open_table(JOB_OUTPUTS)?;
-            let last = outputs
-                .range((job.get(), 0)..=(job.get(), u32::MAX))?
-                .next_back()
-                .transpose()?
-                .map_or(0, |(key, _)| key.value().1);
-            Ok(last)
-        })?;
-        let Some(seq) = seq.checked_add(1) else {
+        let next = self.next_output_sequence(job)?;
+        if expected_seq.is_some() && next != expected_seq {
+            return self.reject(Violation::InvalidValue(
+                "output",
+                "sequence is not the next output",
+            ));
+        }
+        let Some(seq) = next else {
             return self.reject(Violation::ValueOutOfRange("seq"));
         };
         let id = JobOutputId::new(self.next_id()?);
@@ -869,48 +926,11 @@ impl Batch {
             created_at: self.now,
         };
         self.step(|tx| {
-            if kind == OutputKind::Result && record.model_text().is_some() && record.code.is_none()
-            {
-                record.answer_request =
-                    super::observations::latest_request(&tx.open_table(REQUEST_EVENTS)?, job)?;
-                let answer = super::observations::answer_text(tx, job, &record)?;
-                if answer.as_deref() == record.model_text()
-                    && record.summary.as_deref().is_none_or(|summary| Some(summary) == record.model_text())
-                {
-                    if let Some(object) = record
-                        .value
-                        .as_mut()
-                        .and_then(serde_json::Value::as_object_mut)
-                    {
-                        object.remove("text");
-                    }
-                    record.summary = None;
-                } else {
-                    record.answer_request = None;
-                    log::warn!("Job {job} recorded answer or summary does not match Result text; retaining Result text");
-                }
+            if kind == OutputKind::Result {
+                prepare_result(tx, &mut record)?;
             }
             tx.open_table(JOB_OUTPUTS)?
                 .insert((job.get(), seq), encode_output(&record).as_slice())?;
-            if record.kind == OutputKind::Result {
-                let conversation = tx
-                    .open_table(JOBS)?
-                    .get(job.get())?
-                    .map(|bytes| {
-                        jobs::decode_mutable_job(job.get(), bytes.value()).map(|job| job.parent_id)
-                    })
-                    .transpose()?;
-                if let Some(conversation) = conversation {
-                    let completed = tx
-                        .open_table(JOB_RUNTIME)?
-                        .get(job.get())?
-                        .map(|bytes| state::decode_state(job.get(), bytes.value()))
-                        .transpose()?
-                        .and_then(|state| state.outcome)
-                        .is_some_and(|outcome| outcome.kind == OutcomeKind::Completed);
-                    indexes::append_output_search_index(tx, conversation, job, &record, completed)?;
-                }
-            }
             Ok(())
         })?;
         if seq == 1 && observations::summary_rejection(&record)?.is_some() {

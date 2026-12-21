@@ -48,6 +48,10 @@ impl ProjectDecisionConfig {
     pub fn is_enabled(&self) -> bool {
         self.enabled && self.minimum_confidence_millis < 1000
     }
+
+    pub(crate) fn is_unattended(&self) -> bool {
+        self.enabled && self.minimum_confidence_millis == 0
+    }
 }
 
 impl Default for ProjectDecisionConfig {
@@ -106,34 +110,13 @@ pub fn validate_project_commands(commands: &[ProjectCommand]) -> Result<(), &'st
     }
     let mut encoded = 4usize;
     for (index, command) in commands.iter().enumerate() {
+        validate_project_command(command)?;
         encoded = encoded.saturating_add(3 + if command.proposal.is_some() { 16 } else { 0 });
-        let mut name = command.name.bytes();
-        let well_formed = command.name.len() <= MAX_COMMAND_NAME_BYTES
-            && name.next().is_some_and(|byte| byte.is_ascii_lowercase())
-            && name.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
-        if !well_formed {
-            return Err("a command name matches [a-z][a-z0-9_]{0,63}");
-        }
-        if BUILT_IN_COMMANDS.contains(&command.name.as_str()) {
-            return Err("cargo_check and cargo_test are built in");
-        }
         if commands[..index]
             .iter()
             .any(|earlier| earlier.name == command.name)
         {
             return Err("command names are unique");
-        }
-        if command.argv.is_empty() || command.argv.len() > MAX_ARGV_ENTRIES {
-            return Err("a command has 1 to 64 argv entries");
-        }
-        if command.argv.iter().any(|entry| {
-            entry.is_empty() || entry.len() > MAX_ARGV_ENTRY_BYTES || entry.contains('\0')
-        }) {
-            return Err("each argv entry is 1 to 4096 bytes without NUL");
-        }
-        let program = &command.argv[0];
-        if program.contains('/') && !program.starts_with('/') {
-            return Err("argv[0] is a bare program name or an absolute path");
         }
         encoded += 4 + command.name.len() + 4;
         encoded += command
@@ -144,6 +127,34 @@ pub fn validate_project_commands(commands: &[ProjectCommand]) -> Result<(), &'st
     }
     if encoded > MAX_PROJECT_COMMANDS_BYTES {
         return Err("the commands take at most 16 KiB");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_project_command(command: &ProjectCommand) -> Result<(), &'static str> {
+    let mut name = command.name.bytes();
+    let well_formed = command.name.len() <= MAX_COMMAND_NAME_BYTES
+        && name.next().is_some_and(|byte| byte.is_ascii_lowercase())
+        && name.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    if !well_formed {
+        return Err("a command name matches [a-z][a-z0-9_]{0,63}");
+    }
+    if BUILT_IN_COMMANDS.contains(&command.name.as_str()) {
+        return Err("cargo_check and cargo_test are built in");
+    }
+    if command.argv.is_empty() || command.argv.len() > MAX_ARGV_ENTRIES {
+        return Err("a command has 1 to 64 argv entries");
+    }
+    if command
+        .argv
+        .iter()
+        .any(|entry| entry.is_empty() || entry.len() > MAX_ARGV_ENTRY_BYTES || entry.contains('\0'))
+    {
+        return Err("each argv entry is 1 to 4096 bytes without NUL");
+    }
+    let program = &command.argv[0];
+    if program.contains('/') && !program.starts_with('/') {
+        return Err("argv[0] is a bare program name or an absolute path");
     }
     Ok(())
 }

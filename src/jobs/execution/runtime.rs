@@ -16,9 +16,9 @@ use crate::ai::providers::{
     ProviderOutputSink,
 };
 use crate::db::entities::{
-    AppendedOutput, AvailabilityStat, FinalResult, IntermediateOutputKind, JobFinalization,
-    JobOutput, Measurements, MessageBody, Metrics, RequestNumber, Timestamp, TokenAnnotation,
-    Violation,
+    AnswerUsage, AppendedOutput, AvailabilityStat, FinalResult, IntermediateOutputKind,
+    JobFinalization, JobOutput, Measurements, MessageBody, Metrics, RequestNumber, StreamUsage,
+    Timestamp, TokenAnnotation, Violation,
 };
 use crate::db::{DatabaseError, DatabaseHandle};
 use crate::jobs::authorization::scheduled::ScheduledExternalGrant;
@@ -161,12 +161,19 @@ pub(crate) async fn supervise_speech(
         .await
 }
 
+fn incomplete_evidence() -> DatabaseError {
+    DatabaseError::Rejected(Violation::InvalidValue(
+        "execution",
+        "incomplete execution evidence; ownership remains held",
+    ))
+}
+
 pub(crate) async fn supervise_development_generative(
     database: &DatabaseHandle,
     mut execution: DevelopmentExecution,
     config: &ProviderExecutionConfig,
     policy: EndpointPolicy<'_>,
-    tools: Option<ToolExecution>,
+    mut tools: Option<ToolExecution>,
 ) -> Result<AppendedOutput, DatabaseError> {
     let handoff = &execution.handoff;
     let (frozen, prepared, token) =
@@ -209,6 +216,7 @@ pub(crate) async fn supervise_development_generative(
         .as_ref()
         .map_or(1, |tools| tools.limits.max_provider_requests);
     let mut estimate = None;
+    let mut tool_bytes = execution.chat_tool_bytes();
     let mut body = Cow::Borrowed(prepared);
     let mut request = RequestNumber::FIRST;
     loop {
@@ -224,6 +232,7 @@ pub(crate) async fn supervise_development_generative(
             sent: false,
             evidence_incomplete: false,
             persisted_usage: false,
+            stream_end: None,
             secret_stream: handoff.secret_stream(),
         };
         let result = crate::ai::generative_model::execute_conversation(
@@ -235,9 +244,6 @@ pub(crate) async fn supervise_development_generative(
             Some(&mut sink),
         )
         .await;
-        output_seq = sink.output_seq;
-        let (sent, incomplete) = (sink.sent, sink.evidence_incomplete);
-        drop(sink);
         let result = match result {
             Ok(result) if tools.is_none() => result.admitted(),
             other => other,
@@ -245,39 +251,52 @@ pub(crate) async fn supervise_development_generative(
         let result = match result {
             Ok(result) if tools.is_some() || !result.requests_tools() => result,
             Ok(_) => {
+                sink.flush_stream_end()
+                    .await
+                    .map_err(|_| incomplete_evidence())?;
                 return Err(DatabaseError::Rejected(Violation::InvalidValue(
                     "execution",
                     "the response requested tools, which this execution does not run; ownership remains held",
                 )));
             }
             Err(error) => {
-                if incomplete {
-                    return Err(DatabaseError::Rejected(Violation::InvalidValue(
-                        "execution",
-                        "incomplete execution evidence; ownership remains held",
-                    )));
+                let error = match sink.flush_stream_end().await {
+                    Ok(()) => error,
+                    Err(output) => ProviderExecutionError::OutputPersistence {
+                        message: output.message,
+                        stream: Box::new(error),
+                    },
+                };
+                if sink.evidence_incomplete {
+                    return Err(incomplete_evidence());
                 }
                 return settle_development_error(
-                    database, handoff, request, output_seq, config, sent, error,
+                    database,
+                    handoff,
+                    request,
+                    sink.output_seq,
+                    config,
+                    sink.sent,
+                    error,
                 )
                 .await;
             }
         };
-        if !sent || incomplete {
-            return Err(DatabaseError::Rejected(Violation::InvalidValue(
-                "execution",
-                "incomplete execution evidence; ownership remains held",
-            )));
+        if !sink.sent || sink.evidence_incomplete {
+            return Err(incomplete_evidence());
         }
-        record_answered_request(
-            database,
-            &execution,
-            token.job,
-            request,
-            &result,
-            frozen.llm.provider.transport,
-        )
-        .await?;
+        let recorded = record_answered_request(&sink, &result, frozen.llm.provider.transport).await;
+        if matches!(
+            recorded,
+            Err(DatabaseError::Rejected(_) | DatabaseError::InsufficientSpace { .. })
+        ) {
+            sink.flush_stream_end()
+                .await
+                .map_err(|_| incomplete_evidence())?;
+        }
+        recorded?;
+        output_seq = sink.output_seq;
+        drop(sink);
         if let Some(failure) = result.terminal_failure(frozen.llm.provider.transport) {
             return database
                 .finalize_development_failure(
@@ -288,7 +307,7 @@ pub(crate) async fn supervise_development_generative(
                 )
                 .await;
         }
-        let Some(tools) = tools.as_ref().filter(|_| result.requests_tools()) else {
+        let Some(tools) = tools.as_mut().filter(|_| result.requests_tools()) else {
             let mut value = providers::result_value(&result);
             #[cfg(unix)]
             if let Some(workspace) = tools.as_ref().and_then(|tools| tools.workspace.as_ref()) {
@@ -309,7 +328,7 @@ pub(crate) async fn supervise_development_generative(
             handoff,
             request,
         };
-        let answers = match answer_calls(
+        let (answers, temporary_commands) = match answer_calls(
             tools,
             &site,
             &conversation,
@@ -319,7 +338,10 @@ pub(crate) async fn supervise_development_generative(
         )
         .await
         {
-            Ok(CallAnswers::Answered(answers)) => answers,
+            Ok(CallAnswers::Answered {
+                answers,
+                temporary_commands,
+            }) => (answers, temporary_commands),
             Ok(CallAnswers::Awaiting(awaiting)) => {
                 let finalization = JobFinalization::Completed(FinalResult {
                     summary: Some(awaiting_summary(&result, &awaiting)),
@@ -335,6 +357,26 @@ pub(crate) async fn supervise_development_generative(
                 return settle_tool_stop(database, handoff, output_seq, Some(&result), stop).await;
             }
         };
+        if !temporary_commands.is_empty() {
+            #[cfg(unix)]
+            let offer_changed = match tools.add_temporary_commands(temporary_commands) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    let stop = ToolLoopStop::ResponseUnserializable {
+                        message: error.to_string(),
+                    };
+                    return settle_tool_stop(database, handoff, output_seq, Some(&result), stop)
+                        .await;
+                }
+            };
+            #[cfg(not(unix))]
+            let offer_changed = false;
+            if offer_changed {
+                conversation.tools = tools.offer.wires();
+                estimate = None;
+                tool_bytes = None;
+            }
+        }
         conversation
             .messages
             .push(assistant_message(&result, frozen.llm.provider.transport));
@@ -356,8 +398,9 @@ pub(crate) async fn supervise_development_generative(
             }
         };
         if let Some(window) = limits.context_window {
-            let estimate = estimate
-                .get_or_insert_with(|| ContextEstimate::new(&conversation, limits.max_tokens));
+            let estimate = estimate.get_or_insert_with(|| {
+                ContextEstimate::new(&conversation, limits.max_tokens, tool_bytes)
+            });
             estimate.extend(&conversation);
             if estimate.tokens() > u64::from(window) {
                 return settle_tool_stop(
@@ -620,10 +663,7 @@ fn offer_mismatch(
 }
 
 async fn record_answered_request(
-    database: &DatabaseHandle,
-    execution: &DevelopmentExecution,
-    job: crate::db::entities::JobId,
-    request: RequestNumber,
+    sink: &DevelopmentLoopbackSink<'_>,
     result: &ProviderExecutionResult,
     transport: crate::db::entities::LlmTransport,
 ) -> Result<(), DatabaseError> {
@@ -647,20 +687,20 @@ async fn record_answered_request(
             "response cannot be recorded",
         ))
     })?;
-    execution
+    sink.execution
         .record_answer(
-            database,
+            sink.database,
             crate::db::entities::ProviderAnswer {
                 stat: AvailabilityStat {
-                    job,
-                    request,
+                    job: sink.execution.handoff.job(),
+                    request: sink.request,
                     observed_at: Timestamp::now(),
                     observation: providers::success_observation(result),
                 },
                 measurements: providers::metrics(result),
                 response,
             },
-            Vec::new(),
+            sink.stream_end.clone().map(AnswerUsage::Stream),
         )
         .await
 }
@@ -759,6 +799,7 @@ pub(crate) async fn supervise_development_decision(
         sent: false,
         evidence_incomplete: false,
         persisted_usage: false,
+        stream_end: None,
         secret_stream: handoff.secret_stream(),
     };
     let result = crate::ai::decisive_model::execute_decision_with_sink(
@@ -778,10 +819,7 @@ pub(crate) async fn supervise_development_decision(
         Ok(result) => result,
         Err(error) => {
             if sink.evidence_incomplete {
-                return Err(DatabaseError::Rejected(Violation::InvalidValue(
-                    "execution",
-                    "incomplete execution evidence; ownership remains held",
-                )));
+                return Err(incomplete_evidence());
             }
             return settle_development_error(
                 database,
@@ -807,10 +845,10 @@ pub(crate) async fn supervise_development_decision(
             "Decision response cannot be recorded",
         ))
     })?;
-    let usages = if !sink.persisted_usage && result.usage.has_counts() {
-        vec![(
-            5,
-            Metrics {
+    let usage = if !sink.persisted_usage && result.usage.has_counts() {
+        Some(AnswerUsage::Decision {
+            expected_seq: 5,
+            metrics: Metrics {
                 job,
                 request: RequestNumber::FIRST,
                 observed_at: Timestamp::now(),
@@ -822,9 +860,9 @@ pub(crate) async fn supervise_development_decision(
                     crate::db::entities::UsageFinality::Final,
                 )),
             },
-        )]
+        })
     } else {
-        Vec::new()
+        None
     };
     execution
         .record_answer(
@@ -844,7 +882,7 @@ pub(crate) async fn supervise_development_decision(
                 },
                 response,
             },
-            usages,
+            usage,
         )
         .await?;
     match result.result {
@@ -1122,6 +1160,7 @@ struct DevelopmentLoopbackSink<'a> {
     sent: bool,
     evidence_incomplete: bool,
     persisted_usage: bool,
+    stream_end: Option<StreamUsage>,
     secret_stream: SecretStream<'a, IntermediateOutputKind>,
 }
 
@@ -1131,7 +1170,7 @@ impl ProviderOutputSink for DevelopmentLoopbackSink<'_> {
         body: &'a serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<(), OutputSinkError>> + 'a>> {
         Box::pin(async move {
-            if self.sent || body != self.prepared {
+            if self.sent || (!std::ptr::eq(body, self.prepared) && body != self.prepared) {
                 return Err(OutputSinkError {
                     message: "prepared request mismatch".into(),
                 });
@@ -1213,73 +1252,163 @@ impl ProviderOutputSink for DevelopmentLoopbackSink<'_> {
         part: (u32, u32),
         text: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), OutputSinkError>> + 'a>> {
-        Box::pin(async move {
-            if self.secret_stream.push(kind, text.as_bytes()) {
-                return Err(OutputSinkError {
-                    message: "output contains credential material".into(),
-                });
-            }
-            self.database
-                .append_development_output(
-                    &self.execution.handoff,
-                    self.output_seq,
-                    JobOutput {
-                        part: Some((self.request.get(), part.0, part.1)),
-                        kind,
-                        summary: Some(text.to_owned()),
-                        code: None,
-                        goal_reached: None,
-                        value: None,
-                    },
-                )
-                .await
-                .map_err(|_| OutputSinkError {
-                    message: "output evidence unavailable".into(),
-                })?;
-            self.output_seq = self.output_seq.checked_add(1).ok_or(OutputSinkError {
-                message: "output sequence exhausted".into(),
-            })?;
-            Ok(())
-        })
+        Box::pin(self.append_progress(None, kind, part, text))
     }
+
+    fn finish_stream<'a>(
+        &'a mut self,
+        observation: ProviderObservation,
+        kind: IntermediateOutputKind,
+        part: (u32, u32),
+        text: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OutputSinkError>> + 'a>> {
+        Box::pin(self.append_progress(Some(observation), kind, part, text))
+    }
+
     fn observe<'a>(
         &'a mut self,
         observation: ProviderObservation,
     ) -> Pin<Box<dyn Future<Output = ()> + 'a>> {
         Box::pin(async move {
-            let ProviderFact::Usage { usage, finality } = observation.fact else {
-                return;
-            };
-            if !usage.has_counts() {
-                return;
+            if let Some(metrics) = self.usage_metrics(observation) {
+                self.persist_usage(metrics).await;
             }
-            let metrics = Metrics {
-                job: self.execution.handoff.job(),
-                request: self.request,
-                observed_at: observation.observed_at,
-                measurements: Measurements {
-                    usage,
-                    ..Measurements::default()
-                },
-                token: Some(TokenAnnotation::eligible(finality)),
-            };
-            if self
-                .database
-                .record_development_partial_usage(
-                    &self.execution.handoff,
-                    self.request,
-                    vec![metrics],
-                )
-                .await
-                .is_err()
-            {
-                self.evidence_incomplete = true;
-                self.cancellation
-                    .cancel_for(CancellationReason::EvidenceUnavailable);
-                return;
-            }
-            self.persisted_usage = true;
         })
+    }
+}
+
+impl DevelopmentLoopbackSink<'_> {
+    fn usage_metrics(&self, observation: ProviderObservation) -> Option<Metrics> {
+        let ProviderFact::Usage { usage, finality } = observation.fact else {
+            return None;
+        };
+        usage.has_counts().then(|| Metrics {
+            job: self.execution.handoff.job(),
+            request: self.request,
+            observed_at: observation.observed_at,
+            measurements: Measurements {
+                usage,
+                ..Measurements::default()
+            },
+            token: Some(TokenAnnotation::eligible(finality)),
+        })
+    }
+
+    async fn persist_usage(&mut self, metrics: Metrics) {
+        let result = self
+            .database
+            .record_development_partial_usage(
+                &self.execution.handoff,
+                self.request,
+                StreamUsage {
+                    metrics,
+                    output: None,
+                },
+            )
+            .await;
+        self.note_usage(result.is_ok());
+    }
+
+    fn note_usage(&mut self, committed: bool) {
+        if committed {
+            self.persisted_usage = true;
+        } else {
+            self.evidence_incomplete = true;
+            self.cancellation
+                .cancel_for(CancellationReason::EvidenceUnavailable);
+        }
+    }
+
+    async fn append_progress(
+        &mut self,
+        observation: Option<ProviderObservation>,
+        kind: IntermediateOutputKind,
+        part: (u32, u32),
+        text: &str,
+    ) -> Result<(), OutputSinkError> {
+        if !text.is_empty() && self.secret_stream.push(kind, text.as_bytes()) {
+            if let Some(observation) = observation {
+                self.observe(observation).await;
+            }
+            return Err(OutputSinkError {
+                message: "output contains credential material".into(),
+            });
+        }
+        let output = (!text.is_empty()).then(|| {
+            (
+                self.output_seq,
+                JobOutput {
+                    part: Some((self.request.get(), part.0, part.1)),
+                    kind,
+                    summary: Some(text.to_owned()),
+                    code: None,
+                    goal_reached: None,
+                    value: None,
+                },
+            )
+        });
+        let next_seq = self
+            .output_seq
+            .checked_add(u32::from(output.is_some()))
+            .ok_or(OutputSinkError {
+                message: "output sequence exhausted".into(),
+            })?;
+        if let Some(metrics) = observation.and_then(|obs| self.usage_metrics(obs)) {
+            self.stream_end = Some(StreamUsage { metrics, output });
+            if !self.sent
+                || self.evidence_incomplete
+                || self.execution.handoff.generative_inputs().is_none()
+            {
+                self.flush_stream_end().await?;
+            }
+        } else if let Some((seq, output)) = output {
+            self.persist_output(seq, output).await?;
+        }
+        self.output_seq = next_seq;
+        Ok(())
+    }
+
+    async fn flush_stream_end(&mut self) -> Result<(), OutputSinkError> {
+        let Some(usage) = self.stream_end.take() else {
+            return Ok(());
+        };
+        let Some((seq, output)) = &usage.output else {
+            self.persist_usage(usage.metrics).await;
+            return Ok(());
+        };
+        match self
+            .database
+            .record_development_partial_usage(&self.execution.handoff, self.request, usage.clone())
+            .await
+        {
+            Ok(()) => self.note_usage(true),
+            Err(DatabaseError::Rejected(_) | DatabaseError::InsufficientSpace { .. }) => {
+                self.persist_usage(usage.metrics).await;
+                self.persist_output(*seq, output.clone()).await?;
+            }
+            Err(_) => {
+                self.note_usage(false);
+                return Err(OutputSinkError {
+                    message: "output evidence unavailable".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn persist_output(&mut self, seq: u32, output: JobOutput) -> Result<(), OutputSinkError> {
+        if self
+            .database
+            .append_development_output(&self.execution.handoff, seq, output)
+            .await
+            .is_err()
+        {
+            self.output_seq = seq;
+            return Err(OutputSinkError {
+                message: "output evidence unavailable".into(),
+            });
+        }
+        Ok(())
     }
 }
 

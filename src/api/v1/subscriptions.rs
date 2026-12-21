@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::{
     INVALID_REQUEST, Refusal, SHUTTING_DOWN, Shared, catalog, dashboard, events, projects,
 };
-use crate::db::entities::{JobId, ProjectId};
+use crate::db::entities::{JobId, ObservationCursor, ProjectId};
 use crate::support::notification::JournalCursor;
 use crate::support::notification::Subscription;
 
@@ -114,12 +114,7 @@ enum Page {
     Jobs {
         before: Option<JobId>,
     },
-    Usage {
-        after: Option<String>,
-    },
-    Availability {
-        after: Option<String>,
-    },
+    Observations(Option<ObservationCursor>),
     Logs,
     Catalog,
     ObservationChanges,
@@ -131,8 +126,7 @@ impl Topic {
         match self {
             Self::Sidebar(_) => Page::Projects(None),
             Self::Jobs(_) => Page::Jobs { before: None },
-            Self::Usage(_) => Page::Usage { after: None },
-            Self::Availability(_) => Page::Availability { after: None },
+            Self::Usage(_) | Self::Availability(_) => Page::Observations(None),
             Self::Logs(_) => Page::Logs,
             Self::Catalog => Page::Catalog,
             Self::ObservationChanges(_) => Page::ObservationChanges,
@@ -321,48 +315,26 @@ impl Feed {
                 };
                 ("jobs", None, before.is_none(), next.is_none(), body)
             }
-            Page::Usage { after } => {
-                let Topic::Usage(query) = &self.topic else {
-                    return Err(super::INTERNAL);
+            Page::Observations(after) => {
+                let (topic, (reply, next)) = match &self.topic {
+                    Topic::Usage(query) => (
+                        "usage",
+                        dashboard::usage(&self.shared, query.page(after)).await?,
+                    ),
+                    Topic::Availability(query) => (
+                        "availability",
+                        dashboard::availability(&self.shared, query.page(after)).await?,
+                    ),
+                    Topic::Sidebar(_)
+                    | Topic::Jobs(_)
+                    | Topic::Logs(_)
+                    | Topic::Catalog
+                    | Topic::ObservationChanges(_) => return Err(super::INTERNAL),
                 };
-                let reply = dashboard::usage(&self.shared, query.page(after.clone())?).await?;
-                let next = reply
-                    .body
-                    .get("next_after")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                self.page = match next {
-                    Some(ref cursor) => Page::Usage {
-                        after: Some(cursor.clone()),
-                    },
-                    None => Page::Wait,
-                };
-                ("usage", None, after.is_none(), next.is_none(), reply.body)
-            }
-            Page::Availability { after } => {
-                let Topic::Availability(query) = &self.topic else {
-                    return Err(super::INTERNAL);
-                };
-                let reply =
-                    dashboard::availability(&self.shared, query.page(after.clone())?).await?;
-                let next = reply
-                    .body
-                    .get("next_after")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                self.page = match next {
-                    Some(ref cursor) => Page::Availability {
-                        after: Some(cursor.clone()),
-                    },
-                    None => Page::Wait,
-                };
-                (
-                    "availability",
-                    None,
-                    after.is_none(),
-                    next.is_none(),
-                    reply.body,
-                )
+                if next.is_some() {
+                    self.page = Page::Observations(next);
+                }
+                (topic, None, after.is_none(), next.is_none(), reply.body)
             }
             Page::Logs => {
                 let Topic::Logs(query) = &self.topic else {

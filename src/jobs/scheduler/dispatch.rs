@@ -357,25 +357,6 @@ async fn dispatch_admitted(
     finish_dispatch(database, token, detail).await
 }
 
-async fn finish_dispatch(
-    database: &DatabaseHandle,
-    token: AllocationToken,
-    detail: String,
-) -> Dispatched {
-    let dispatched = reported(database, token, detail).await;
-    if dispatched
-        .outcome
-        .is_some_and(|outcome| outcome != OutcomeKind::Unknown)
-        && let Err(error) = database.settle_child_turns(vec![token.job]).await
-    {
-        log::warn!(
-            "native scheduler: the settling of Job {} was not passed on ({error})",
-            token.job
-        );
-    }
-    dispatched
-}
-
 async fn start_and_exchange(
     database: &DatabaseHandle,
     token: AllocationToken,
@@ -516,6 +497,7 @@ async fn start_and_exchange(
                                 crate::ai::development::DevelopmentExecution::new(
                                     handoff,
                                     prepared.conversation,
+                                    prepared.recorder,
                                 ),
                                 policy,
                             )
@@ -586,24 +568,34 @@ async fn start_and_exchange(
     }
 }
 
-async fn reported(database: &DatabaseHandle, token: AllocationToken, detail: String) -> Dispatched {
+async fn finish_dispatch(
+    database: &DatabaseHandle,
+    token: AllocationToken,
+    detail: String,
+) -> Dispatched {
     match database.development_trial_job(token.job).await {
-        Ok(Some((record, Some(allocation)))) if allocation.token == token => {
+        Ok(Some(trial)) if trial.allocation.token == token => {
+            let allocation = trial.allocation;
             if allocation.phase == AllocationPhase::Released {
                 crate::workspace::process::stop_settled(token.job);
             }
+            if trial.needs_settlement
+                && let Err(error) = database.settle_prechecked_turns(vec![token.job]).await
+            {
+                log::warn!(
+                    "native scheduler: the settling of Job {} was not passed on ({error})",
+                    token.job
+                );
+            }
             let cancelled_before_start = allocation.phase == AllocationPhase::Released
-                && allocation.job_revision == record.job.revision
+                && allocation.job_revision == trial.revision
                 && allocation.started_at.is_none()
-                && record
-                    .outcome
-                    .as_ref()
-                    .is_some_and(|outcome| outcome.kind == OutcomeKind::Cancelled);
+                && trial.outcome == Some(OutcomeKind::Cancelled);
             Dispatched {
                 job: token.job,
                 allocation_phase: Some(allocation.phase),
                 started: allocation.started_at.is_some(),
-                outcome: record.outcome.as_ref().map(|outcome| outcome.kind),
+                outcome: trial.outcome,
                 detail: if cancelled_before_start {
                     "the reservation was cancelled before start; nothing was sent".to_owned()
                 } else {
