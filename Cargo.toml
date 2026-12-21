@@ -10,6 +10,9 @@ default-run = "ocg"
 [features]
 benchmarks = []
 
+[profile.dev.package.redb]
+opt-level = 2
+
 [[bin]]
 name = "ocg-rs-ts"
 path = "src/generate_typescript.rs"
@@ -37,25 +40,26 @@ required-features = ["benchmarks"]
 [dependencies]
 uuid = { version = "=1.29.3", default-features = false, features = ["std", "v7"] }
 ts-rs = { version = "=12.0.1", default-features = false, features = ["serde-compat", "serde-json-impl"] }
-redb = { version = "=5.0.0", default-features = false, features = ["std"] }
+redb = { version = "=5.0.1", default-features = false, features = ["std"] }
 flume = "0.12"
-ntex = { version = "4.11.1", default-features = false, features = ["rustls", "neon-polling"] }
-ntex-h2 = "4.7.1"
+oneshot = { version = "0.2.1", features = ["std", "async"] }
+ntex = { version = "4.12.4", default-features = false, features = ["rustls", "neon-polling"] }
+ntex-h2 = "4.7.2"
 aws-lc-rs = "1"
 webpki-roots = "=1.0.12"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-fs4 = { version = "=1.1.0", default-features = false, features = ["sync"] }
-serde_json = "1"
+fs4 = { version = "=1.1.1", default-features = false, features = ["sync"] }
+serde_json = { version = "1", features = ["raw_value"] }
 # Image content parts: standard base64 data URLs; the version the tree
 # already builds.
 base64 = "0.23"
 # Tool-call argument admission; no remote or file schema resolution.
-jsonschema = { version = "=0.63.2", default-features = false }
+jsonschema = { version = "=0.65.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 log = { version = "=0.4.35", default-features = false, features = ["std"] }
 time = { version = "=0.3.55", default-features = false, features = ["std"] }
-regex = "1.13.1"
+regex = "1.13.2"
 memchr = "2"
 
 [target.'cfg(unix)'.dependencies]

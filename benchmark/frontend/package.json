@@ -7,7 +7,7 @@
     "regression": "node regression.mjs"
   },
   "devDependencies": {
-    "playwright-core": "1.65.1"
+    "playwright-core": "1.66.0"
   },
-  "packageManager": "pnpm@12.15.0"
+  "packageManager": "pnpm@12.29.0"
 }
