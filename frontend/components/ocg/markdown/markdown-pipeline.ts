@@ -172,10 +172,36 @@ function sanitizeCss(css: string): string {
   return css
     .replace(/@import(?:"[^"]*"|'[^']*'|[^;"'])*;?/gi, " ")
     .replace(/url\((?!\s*["']?#[\w-]+["']?\s*\))(?:"[^"]*"|'[^']*'|[^)"'])*\)?/gi, " ")
-    .replace(/(?:expression|image-set)\(/gi, " ");
+    .replace(/(?:expression|image-set|src)\(/gi, " ");
 }
 
-function sanitizeSvgElement(element: Element) {
+// A style element applies to the whole page, so keep only rules for the diagram itself.
+function scopeCss(css: string, rootId: string): string {
+  if (!/^[\w-]+$/.test(rootId)) return "";
+  const sheet = new CSSStyleSheet();
+  try {
+    sheet.replaceSync(css);
+  } catch {
+    return "";
+  }
+  const root = `#${rootId}`;
+  return [...sheet.cssRules]
+    .filter(
+      (rule) =>
+        rule instanceof CSSStyleRule &&
+        // Nested rules and sibling combinators can select elements outside the root.
+        !rule.cssRules?.length &&
+        !/[~+]/.test(rule.selectorText) &&
+        rule.selectorText.split(",").every((part) => {
+          const selector = part.trim();
+          return selector.startsWith(root) && /^(?:$|[\s>.:[])/.test(selector.slice(root.length));
+        }),
+    )
+    .map((rule) => rule.cssText)
+    .join("\n");
+}
+
+function sanitizeSvgElement(element: Element, rootId: string) {
   for (const attribute of [...element.attributes]) {
     // Presentation attributes such as fill and marker-end also accept url().
     if (!SVG_ATTRIBUTES.has(attribute.name) || sanitizeCss(attribute.value) !== attribute.value) {
@@ -183,7 +209,9 @@ function sanitizeSvgElement(element: Element) {
     }
   }
   if (element.nodeName === "style") {
-    element.textContent = sanitizeCss(element.textContent ?? "");
+    const css = scopeCss(sanitizeCss(element.textContent ?? ""), rootId);
+    if (css) element.textContent = css;
+    else element.remove();
     return;
   }
   for (const child of [...element.childNodes]) {
@@ -193,7 +221,7 @@ function sanitizeSvgElement(element: Element) {
       child.namespaceURI === SVG_NAMESPACE &&
       SVG_ELEMENTS.has(child.nodeName)
     ) {
-      sanitizeSvgElement(child);
+      sanitizeSvgElement(child, rootId);
     } else {
       // Comments and processing instructions go too: HTML ends them earlier than XML.
       child.remove();
@@ -208,7 +236,7 @@ export function sanitizeSvg(markup: string): string | null {
   const root = parsed.documentElement;
   if (parsed.querySelector("parsererror")) return null;
   if (root.nodeName !== "svg" || root.namespaceURI !== SVG_NAMESPACE) return null;
-  sanitizeSvgElement(root);
+  sanitizeSvgElement(root, root.id);
   return new XMLSerializer().serializeToString(root);
 }
 
