@@ -136,6 +136,82 @@ export function sanitizeUrl(rawUrl: string): string | null {
   }
 }
 
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+
+// Everything @crafter/mermaid emits. Scripts, links, event handlers, embedded
+// content and animation are absent, so they are removed.
+const SVG_ELEMENTS = new Set([
+  "circle",
+  "defs",
+  "ellipse",
+  "g",
+  "line",
+  "marker",
+  "path",
+  "pattern",
+  "polygon",
+  "rect",
+  "style",
+  "svg",
+  "text",
+  "tspan",
+]);
+const SVG_ATTRIBUTES = new Set(
+  (
+    "cx cy d dominant-baseline fill font-family font-size font-style font-weight height id " +
+    "marker-end marker-start markerHeight markerUnits markerWidth orient patternTransform " +
+    "patternUnits points r refX refY rx ry stroke stroke-dasharray stroke-linecap " +
+    "stroke-linejoin stroke-width text-anchor transform viewBox width x x1 x2 xmlns y y1 y2"
+  ).split(" "),
+);
+
+function sanitizeCss(css: string): string {
+  // An escape could spell any name below, and mermaid never emits one.
+  if (css.includes("\\")) return "";
+  // Replace with a space so that the text on either side cannot join up.
+  return css
+    .replace(/@import(?:"[^"]*"|'[^']*'|[^;"'])*;?/gi, " ")
+    .replace(/url\((?!\s*["']?#[\w-]+["']?\s*\))(?:"[^"]*"|'[^']*'|[^)"'])*\)?/gi, " ")
+    .replace(/(?:expression|image-set)\(/gi, " ");
+}
+
+function sanitizeSvgElement(element: Element) {
+  for (const attribute of [...element.attributes]) {
+    // Presentation attributes such as fill and marker-end also accept url().
+    if (!SVG_ATTRIBUTES.has(attribute.name) || sanitizeCss(attribute.value) !== attribute.value) {
+      element.removeAttributeNode(attribute);
+    }
+  }
+  if (element.nodeName === "style") {
+    element.textContent = sanitizeCss(element.textContent ?? "");
+    return;
+  }
+  for (const child of [...element.childNodes]) {
+    if (child.nodeType === Node.TEXT_NODE) continue;
+    if (
+      child instanceof Element &&
+      child.namespaceURI === SVG_NAMESPACE &&
+      SVG_ELEMENTS.has(child.nodeName)
+    ) {
+      sanitizeSvgElement(child);
+    } else {
+      // Comments and processing instructions go too: HTML ends them earlier than XML.
+      child.remove();
+    }
+  }
+}
+
+export function sanitizeSvg(markup: string): string | null {
+  // Mermaid's font URL has a bare "&", which is not well-formed XML.
+  const xml = markup.replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-fA-F]+);)/g, "&amp;");
+  const parsed = new DOMParser().parseFromString(xml, "image/svg+xml");
+  const root = parsed.documentElement;
+  if (parsed.querySelector("parsererror")) return null;
+  if (root.nodeName !== "svg" || root.namespaceURI !== SVG_NAMESPACE) return null;
+  sanitizeSvgElement(root);
+  return new XMLSerializer().serializeToString(root);
+}
+
 export interface HighlightedCode {
   language: string;
   html: string;

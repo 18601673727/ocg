@@ -11,6 +11,7 @@ import {
   highlightCode,
   KATEX_OPTIONS,
   markdownParser,
+  sanitizeSvg,
   sanitizeUrl,
   type Token,
 } from "./markdown-pipeline";
@@ -77,10 +78,13 @@ function MermaidDiagram(props: {
       void import("@crafter/mermaid")
         .then(({ render, THEMES }) => {
           if (cancelled || attempt.current !== token) return;
-          const rendered = render(props.code, {
-            theme: theme === "dark" ? THEMES["zinc-dark"] : THEMES["zinc-light"],
-            transparent: true,
-          });
+          const rendered = sanitizeSvg(
+            render(props.code, {
+              theme: theme === "dark" ? THEMES["zinc-dark"] : THEMES["zinc-light"],
+              transparent: true,
+            }),
+          );
+          if (rendered === null) throw new Error(props.errorLabel);
           container.innerHTML = rendered;
           setSvg(rendered);
           setError(null);
