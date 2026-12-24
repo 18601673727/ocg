@@ -195,7 +195,11 @@ pub(crate) fn prepare_gateway(
                 };
             ("chat/completions", cap_field, requested)
         }
-        LlmTransport::AnthropicMessages => return Err(GatewayPrepareError::Configuration),
+        LlmTransport::AnthropicMessages => {
+            // The gateway translation has already applied the profile to this body.
+            let requested = object.get("max_tokens").and_then(Value::as_u64);
+            ("messages", "max_tokens", requested)
+        }
     };
     // Preserve a client's smaller output bound when the profile also specifies a limit.
     if let Some(limit) = requested

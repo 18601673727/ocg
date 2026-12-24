@@ -1,6 +1,7 @@
 use super::Admission;
 use super::chat::ResponseStream;
 use super::guard::{OutputGuard, encode};
+use super::messages::MessagesStream;
 use crate::ai::providers::observe::Redactor;
 use crate::api::v1::{HttpResponse, events};
 use ntex::http::Payload;
@@ -16,6 +17,7 @@ const MAX_WIRE_BYTES: usize = 64 * 1024 * 1024;
 pub(super) enum Protocol {
     Responses { alias: String },
     Chat(Box<ResponseStream>),
+    Messages(Box<MessagesStream>),
 }
 
 #[derive(Default)]
@@ -168,6 +170,9 @@ impl Transform {
                 return Err("Provider stream ended without a terminal Responses event");
             }
             Protocol::Chat(state) => self.pending.extend(state.finish()?),
+            Protocol::Messages(_) => {
+                return Err("Provider stream ended without message_stop");
+            }
         }
         self.ended = true;
         Ok(())
@@ -214,6 +219,12 @@ impl Transform {
                 let (translated, progress) = state.chunk(&event)?;
                 self.has_progress |= progress;
                 self.pending.extend(translated);
+            }
+            Protocol::Messages(state) => {
+                let step = state.event(&event)?;
+                self.has_progress |= step.progress;
+                self.ended = step.ended;
+                self.pending.extend(step.events);
             }
         }
         Ok(())

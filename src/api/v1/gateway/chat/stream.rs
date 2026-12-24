@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::{Result, Tool};
 use crate::ai::providers::openai_compatible::ToolCallAssembler;
-use crate::db::entities::{ChatFinishReason, Timestamp};
+use crate::db::entities::{ChatFinishReason, NormalizedUsage, Timestamp};
 
 const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -195,6 +195,51 @@ impl ResponseStream {
         }
         events.push(event);
         Ok(())
+    }
+
+    /// Uses the provider's own response id, so that its records can be matched.
+    pub(in super::super) fn identify(&mut self, id: &str) {
+        self.response_id = id.to_owned();
+    }
+
+    pub(in super::super) fn text(&mut self, delta: &str) -> Result<Vec<Value>> {
+        let mut events = Vec::new();
+        self.append(PartKind::Text, &json!(delta), &mut events)?;
+        Ok(self.number(events))
+    }
+
+    pub(in super::super) fn report(&mut self, usage: &NormalizedUsage) {
+        if !usage.has_counts() {
+            return;
+        }
+        let input = u64::from(usage.input_tokens.unwrap_or(0));
+        let output = u64::from(usage.output_tokens.unwrap_or(0));
+        self.usage = json!({"input_tokens":input,"output_tokens":output,"total_tokens":input.saturating_add(output),
+            "input_tokens_details":{
+                "cached_tokens":usage.cache_read_tokens.unwrap_or(0),
+                "cache_write_tokens":usage.cache_write_tokens.unwrap_or(0)
+            },
+            "output_tokens_details":{"reasoning_tokens":usage.reasoning_tokens.unwrap_or(0)}});
+    }
+
+    /// Finishes a response whose stop reason and tool calls another protocol collected.
+    pub(in super::super) fn conclude(
+        &mut self,
+        reason: ChatFinishReason,
+        calls: ToolCallAssembler,
+    ) -> Result<Vec<Value>> {
+        self.finish_reason = Some(reason);
+        self.calls = calls;
+        self.finish()
+    }
+
+    pub(in super::super) fn fail(&mut self, code: &str, message: &str) -> Vec<Value> {
+        let mut events = Vec::new();
+        self.close_part(&mut events, "incomplete");
+        let mut response = self.response("failed", &self.output);
+        response["error"] = json!({"code":code,"message":message});
+        events.push(json!({"type":"response.failed","response":response}));
+        self.number(events)
     }
 
     pub(in super::super) fn chunk(&mut self, chunk: &Value) -> Result<(Vec<Value>, bool)> {

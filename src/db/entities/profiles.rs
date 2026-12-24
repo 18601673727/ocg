@@ -31,13 +31,6 @@ impl LlmTransport {
         }
     }
 
-    pub(crate) const fn supports_responses_gateway(self) -> bool {
-        match self {
-            Self::OpenAiResponses | Self::OpenAiChatCompletions => true,
-            Self::AnthropicMessages => false,
-        }
-    }
-
     pub(crate) fn effective_endpoint(self, configured: Option<&str>) -> &str {
         configured.unwrap_or(match self {
             Self::OpenAiChatCompletions | Self::OpenAiResponses => "https://api.openai.com/v1",
