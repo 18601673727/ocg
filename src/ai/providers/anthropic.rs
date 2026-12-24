@@ -11,22 +11,30 @@ use super::{
 };
 use crate::db::entities::{
     ChatFinishReason, FrozenLlmConfig, IntermediateOutputKind, LlmParameters, ModelCapability,
-    NormalizedUsage, ProviderFailure, ReasoningEffort, UsageFinality,
+    NormalizedUsage, ProviderFailure, ProviderSnapshot, ReasoningEffort, UsageFinality,
 };
 
 pub(crate) const API_VERSION: &str = "2023-06-01";
 pub(crate) const MAX_TEMPERATURE: f64 = 1.0;
 // Thinking counts toward this limit along with the answer.
 pub(crate) const DEFAULT_MAX_TOKENS: u32 = 32_000;
+// Compatible endpoints often have smaller windows and output limits.
+const COMPATIBLE_DEFAULT_MAX_TOKENS: u32 = 16_384;
 pub(super) const BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 // These models reject adaptive thinking.
 const WITHOUT_ADAPTIVE_THINKING: [&str; 2] = ["claude-opus-4-5", "claude-haiku-4-5"];
 
-pub(crate) fn max_tokens(parameters: &LlmParameters) -> u32 {
+pub(crate) fn max_tokens(provider: &ProviderSnapshot, parameters: &LlmParameters) -> u32 {
     parameters
         .max_tokens
         .or(parameters.max_completion_tokens)
-        .unwrap_or(DEFAULT_MAX_TOKENS)
+        .unwrap_or_else(|| {
+            if super::is_official_anthropic(provider) {
+                DEFAULT_MAX_TOKENS
+            } else {
+                COMPATIBLE_DEFAULT_MAX_TOKENS
+            }
+        })
 }
 
 pub(crate) fn supports_effort(effort: ReasoningEffort) -> bool {
@@ -144,7 +152,7 @@ pub(crate) fn request_body(
         "model": frozen.config.model,
         "messages": messages,
         "stream": true,
-        "max_tokens": max_tokens(parameters),
+        "max_tokens": max_tokens(&frozen.provider, parameters),
     });
     if super::is_official_anthropic(&frozen.provider) {
         body["cache_control"] = json!({"type": "ephemeral"});

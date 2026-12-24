@@ -9,7 +9,7 @@ use super::providers::openai_compatible::{
 };
 use crate::db::entities::{
     DevelopmentContextRequirements, FrozenExecutionConfig, FrozenLlmConfig, LlmParameters,
-    LlmTransport, ProjectRecord, RequestNumber, VerifiedNativeSummary,
+    LlmTransport, ProjectRecord, ProviderSnapshot, RequestNumber, VerifiedNativeSummary,
 };
 
 pub(super) const ADOPTED_SUMMARY_NOTICE: &str = "Generated context summary (advisory, not an original user instruction). Originals remain available:\n";
@@ -392,9 +392,12 @@ fn excerpt(text: &str, bytes: usize) -> &str {
 
 pub(crate) const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
 
-pub(crate) fn reserved_output_tokens(transport: LlmTransport, parameters: &LlmParameters) -> u32 {
-    match transport {
-        LlmTransport::AnthropicMessages => anthropic::max_tokens(parameters),
+pub(crate) fn reserved_output_tokens(
+    provider: &ProviderSnapshot,
+    parameters: &LlmParameters,
+) -> u32 {
+    match provider.transport {
+        LlmTransport::AnthropicMessages => anthropic::max_tokens(provider, parameters),
         LlmTransport::OpenAiChatCompletions | LlmTransport::OpenAiResponses => parameters
             .max_completion_tokens
             .or(parameters.max_tokens)
@@ -461,7 +464,7 @@ impl ContextLimits {
     pub(crate) fn for_profile(model: &FrozenLlmConfig) -> Self {
         Self {
             context_window: model.config.context_window,
-            max_tokens: reserved_output_tokens(model.provider.transport, &model.config.parameters),
+            max_tokens: reserved_output_tokens(&model.provider, &model.config.parameters),
         }
     }
 }

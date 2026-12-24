@@ -1470,7 +1470,7 @@ export const en = {
   "settings.llm.anthropicSamplingHelp":
     "Use at most one of temperature and top_p with Anthropic Messages. Newer models reject non-default values, and setting either field turns off the thinking request.",
   "settings.llm.anthropicTokenLimitHelp":
-    "Set an explicit token limit for older Claude models that support fewer than 32,000 output tokens.",
+    "Defaults to 32,000 output tokens on the official Anthropic endpoint and 16,384 elsewhere. Set an explicit limit for models that support less.",
   "settings.llm.reasoningEffort": "Reasoning Effort (optional)",
   "settings.llm.saveCreate": "Add Model",
   "settings.llm.saveUpdate": "Update Model",

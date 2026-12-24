@@ -1248,7 +1248,7 @@ pub(super) async fn conversation_context(
             }
             .to_owned(),
             reserved_output_tokens: reserved_output_tokens(
-                model.provider.transport,
+                &model.provider,
                 &model.config.parameters,
             ),
         }),
