@@ -507,9 +507,6 @@ impl<'a, Tx: TxRead> ChatModelLookup<'a, Tx> {
         };
         let transport = llm.provider.transport;
         if matches!(catalog, ChatCatalog::Gateway) {
-            if !transport.supports_responses_gateway() {
-                return Ok(None);
-            }
             llm.provider.credential_ref =
                 llm.provider.credential_ref.take().and_then(|reference| {
                     let reference = reference.trim();
@@ -622,6 +619,7 @@ pub(crate) fn read_available_models(
                 name: record.name,
                 provider: llm.provider.name,
                 model,
+                transport: llm.provider.transport,
             });
         }
     }

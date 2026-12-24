@@ -40,6 +40,7 @@ fn entry(record: ChatCatalogModel) -> Result<Value, Refusal> {
         name,
         provider,
         model,
+        transport,
     } = record;
     let window = model
         .context_window
@@ -82,6 +83,7 @@ fn entry(record: ChatCatalogModel) -> Result<Value, Refusal> {
     let instructions = "Assist the user with their questions and coding tasks. Follow the workspace instructions and respect the user's permissions.";
     Ok(json!({
         "slug": format!("ocg-{id}"),
+        "transport": transport.as_str(),
         "display_name": format!("{name} ({provider})"),
         "description": format!("{} via {provider}. OCG profile {}.", model.model, id),
         "base_instructions": instructions,

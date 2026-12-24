@@ -16,6 +16,7 @@ use std::time::Duration;
 pub(super) mod catalog;
 mod chat;
 mod guard;
+mod messages;
 mod stream;
 
 pub(super) const MAX_REQUEST_BYTES: usize = 24 * 1024 * 1024;
@@ -197,7 +198,11 @@ impl ParsedRequest {
                     .map_err(|message| INVALID_BODY.with_message(message))?;
                 (body, stream::Protocol::Chat(Box::new(state)))
             }
-            LlmTransport::AnthropicMessages => return Err(UNKNOWN_MODEL),
+            LlmTransport::AnthropicMessages => {
+                let (body, state) = messages::request(&request, llm, supports_tools)
+                    .map_err(|message| INVALID_BODY.with_reason(message))?;
+                (body, stream::Protocol::Messages(Box::new(state)))
+            }
         };
         let body = providers::prepare_gateway(llm, body).map_err(|error| match error {
             GatewayPrepareError::Client(message) => INVALID_BODY.with_message(message),
@@ -339,7 +344,7 @@ async fn open(
         .await
         .map_err(|_| UPSTREAM_UNAVAILABLE)?;
     if !upstream.status().is_success() {
-        return Ok(upstream_error(upstream, &redactor).await);
+        return Ok(upstream_error(upstream, &redactor, target.llm.provider.transport).await);
     }
     if !upstream
         .header("content-type")
@@ -367,12 +372,19 @@ async fn open(
     ))
 }
 
-async fn upstream_error(upstream: ClientResponse, redactor: &observe::Redactor) -> HttpResponse {
+async fn upstream_error(
+    upstream: ClientResponse,
+    redactor: &observe::Redactor,
+    transport: LlmTransport,
+) -> HttpResponse {
     let status = upstream.status();
     let status_for_client = if status.is_redirection()
         || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
     {
         StatusCode::BAD_GATEWAY
+    } else if transport == LlmTransport::AnthropicMessages && status.as_u16() == 529 {
+        // Messages reports overload with a status that clients do not know to retry.
+        StatusCode::SERVICE_UNAVAILABLE
     } else {
         status
     };

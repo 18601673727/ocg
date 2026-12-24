@@ -110,6 +110,29 @@ impl Api {
         .await
         .unwrap_or_else(|_| panic!("HTTP timeout on {path}"))
     }
+    /// Calls the Responses gateway, returning the status, `Retry-After` and raw body.
+    pub async fn respond(&self, body: &Value) -> (u16, Option<String>, String) {
+        let url = format!("{}/api/v1/responses", self.address);
+        let request = self
+            .client
+            .post(url)
+            .set_header("Authorization", format!("Bearer {}", self.token));
+        ntex::time::timeout(TIMEOUT, async {
+            let resp = request.send_json(body).await.unwrap();
+            let status = resp.status().as_u16();
+            let retry_after = resp
+                .header("retry-after")
+                .map(|value| value.to_str().unwrap().to_owned());
+            let bytes = resp.body().limit(8 * 1024 * 1024).await.unwrap();
+            (
+                status,
+                retry_after,
+                String::from_utf8(bytes.to_vec()).unwrap(),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("HTTP timeout on responses"))
+    }
     fn ok(path: &str, (status, value): (u16, Value)) -> Value {
         assert!(
             (200..300).contains(&status),

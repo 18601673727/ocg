@@ -103,6 +103,26 @@ pub(crate) fn request_body(
     frozen: &FrozenLlmConfig,
     conversation: &ChatConversation,
 ) -> Result<Value, ProviderExecutionError> {
+    let mut body = messages_body(frozen, conversation)?;
+    if super::is_official_anthropic(&frozen.provider) {
+        body["cache_control"] = json!({"type": "ephemeral"});
+        if wants_thinking(frozen, &body["messages"]) {
+            // Compaction and tool or instruction changes edit what precedes earlier thinking.
+            body["thinking"] = json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            });
+        }
+    }
+    Ok(body)
+}
+
+/// The request without the caching and thinking settings that OCG's own Jobs add.
+pub(crate) fn messages_body(
+    frozen: &FrozenLlmConfig,
+    conversation: &ChatConversation,
+) -> Result<Value, ProviderExecutionError> {
     let parameters = &frozen.config.parameters;
     if let Some((setting, reason)) = parameter_refusal(parameters) {
         return Err(build(&format!("{setting}: {reason}")));
@@ -154,17 +174,6 @@ pub(crate) fn request_body(
         "stream": true,
         "max_tokens": max_tokens(&frozen.provider, parameters),
     });
-    if super::is_official_anthropic(&frozen.provider) {
-        body["cache_control"] = json!({"type": "ephemeral"});
-        if wants_thinking(frozen, &body["messages"]) {
-            // Compaction and tool or instruction changes edit what precedes earlier thinking.
-            body["thinking"] = json!({
-                "type": "adaptive",
-                "display": "summarized",
-                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
-            });
-        }
-    }
     if let Some(effort) = &parameters.reasoning_effort {
         body["output_config"] = json!({"effort": effort});
     }

@@ -120,7 +120,7 @@ fn functions<'a>(
             "web_search" | "web_search_preview" | "tool_search" => {
                 omitted.insert(kind);
             }
-            _ => return Err("this Responses tool is unsupported by Chat Completions models"),
+            _ => return Err("this Responses tool is unsupported by this model"),
         }
     }
     Ok(response_tools)
@@ -149,7 +149,7 @@ fn message_content(content: &Value, role: &str) -> Result<Value> {
                 }
                 json!({"type":"image_url","image_url":image})
             }
-            _ => return Err("message content cannot be sent to this Chat Completions model"),
+            _ => return Err("message content cannot be sent to this model"),
         };
         parts.push(next);
     }
@@ -185,7 +185,7 @@ fn flush_calls(messages: &mut Vec<Value>, calls: &mut Vec<Value>, reasoning: &mu
     messages.push(assistant);
 }
 
-fn history(body: &Value) -> Result<Vec<Value>> {
+pub(super) fn history(body: &Value) -> Result<Vec<Value>> {
     let mut messages = Vec::new();
     if let Some(instructions) = body["instructions"].as_str() {
         messages.push(json!({"role":"system","content":instructions}));
@@ -240,11 +240,69 @@ fn history(body: &Value) -> Result<Vec<Value>> {
                     }
                 }
             }
-            _ => return Err("Responses input item cannot be replayed by a Chat Completions model"),
+            _ => return Err("Responses input item cannot be replayed by this model"),
         }
     }
     flush_calls(&mut messages, &mut calls, &mut reasoning);
     Ok(messages)
+}
+
+/// The client's tools as Chat function declarations, with what is needed to name its calls.
+pub(super) struct Offer {
+    pub(super) declarations: Vec<Value>,
+    names: BTreeMap<String, Tool>,
+    response_tools: Vec<Value>,
+    offered: bool,
+    omitted_tools: Option<String>,
+}
+
+impl Offer {
+    pub(super) fn new(body: &Value, supports_tools: bool) -> Result<Self> {
+        let mut names = BTreeMap::new();
+        let mut declarations = Vec::new();
+        let mut omitted = BTreeSet::new();
+        let offered = match body.get("tools") {
+            Some(tools) => tools.as_array().ok_or("tools must be an array")?.as_slice(),
+            None => &[],
+        };
+        let response_tools = if supports_tools {
+            functions(offered, None, &mut declarations, &mut names, &mut omitted)?
+        } else {
+            Vec::new()
+        };
+        let omitted_tools = if !supports_tools && !offered.is_empty() {
+            Some("all".to_owned())
+        } else if omitted.is_empty() {
+            None
+        } else {
+            Some(omitted.into_iter().collect::<Vec<_>>().join(","))
+        };
+        Ok(Self {
+            declarations,
+            names,
+            response_tools,
+            offered: !offered.is_empty(),
+            omitted_tools,
+        })
+    }
+
+    /// The Responses events for this request, reporting its model and tool settings.
+    pub(super) fn into_stream(self, body: &Value) -> Result<ResponseStream> {
+        let parallel_tool_calls = !self.response_tools.is_empty()
+            && body["parallel_tool_calls"].as_bool().unwrap_or(true);
+        let tool_choice = body
+            .get("tool_choice")
+            .cloned()
+            .unwrap_or_else(|| json!(if self.offered { "auto" } else { "none" }));
+        Ok(ResponseStream::new(
+            required(body, "model")?,
+            self.names,
+            self.response_tools,
+            tool_choice,
+            parallel_tool_calls,
+            self.omitted_tools,
+        ))
+    }
 }
 
 pub(super) fn request(
@@ -255,18 +313,9 @@ pub(super) fn request(
     if !body["previous_response_id"].is_null() || !body["conversation"].is_null() {
         return Err("Chat Completions requires complete input history for every request");
     }
-    let mut names = BTreeMap::new();
-    let mut declarations = Vec::new();
-    let mut omitted = BTreeSet::new();
-    let offered = match body.get("tools") {
-        Some(tools) => tools.as_array().ok_or("tools must be an array")?.as_slice(),
-        None => &[],
-    };
-    let response_tools = if supports_tools {
-        functions(offered, None, &mut declarations, &mut names, &mut omitted)?
-    } else {
-        Vec::new()
-    };
+    let mut offer = Offer::new(body, supports_tools)?;
+    let declarations = std::mem::take(&mut offer.declarations);
+    let names = &offer.names;
     let mut request = json!({"model":model,"messages":history(body)?,"stream":true,"stream_options":{"include_usage":true}});
     if !declarations.is_empty() {
         request["tools"] = Value::Array(declarations);
@@ -331,26 +380,6 @@ pub(super) fn request(
             _ => return Err("unsupported output format for Chat Completions"),
         };
     }
-    let parallel_tool_calls =
-        !response_tools.is_empty() && body["parallel_tool_calls"].as_bool().unwrap_or(true);
-    let tool_choice = body
-        .get("tool_choice")
-        .cloned()
-        .unwrap_or_else(|| json!(if offered.is_empty() { "none" } else { "auto" }));
-    let omitted_tools = if !supports_tools && !offered.is_empty() {
-        Some("all".to_owned())
-    } else if omitted.is_empty() {
-        None
-    } else {
-        Some(omitted.into_iter().collect::<Vec<_>>().join(","))
-    };
-    let stream = ResponseStream::new(
-        required(body, "model")?,
-        names,
-        response_tools,
-        tool_choice,
-        parallel_tool_calls,
-        omitted_tools,
-    );
+    let stream = offer.into_stream(body)?;
     Ok((request, stream))
 }

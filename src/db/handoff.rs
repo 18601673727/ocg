@@ -18,6 +18,7 @@ pub(crate) struct ChatCatalogModel {
     pub(crate) name: String,
     pub(crate) provider: String,
     pub(crate) model: entities::ModelConfig,
+    pub(crate) transport: entities::LlmTransport,
 }
 
 impl GatewayModel {
