@@ -52,6 +52,31 @@ impl RequestHeaders {
         request
     }
 
+    /// Adds a beta to the user's own `anthropic-beta` list, if any.
+    pub(super) fn add_anthropic_beta(&mut self, beta: &str) -> Result<(), ProviderExecutionError> {
+        let invalid = |_| ProviderExecutionError::Build {
+            message: "the anthropic-beta header is invalid".to_owned(),
+        };
+        let name = HeaderName::from_static("anthropic-beta");
+        let Some((_, value)) = self.fields.iter_mut().find(|(field, _)| *field == name) else {
+            self.fields
+                .push((name, HeaderValue::try_from(beta).map_err(invalid)?));
+            return Ok(());
+        };
+        let current = value.as_bytes();
+        if current
+            .split(|byte| *byte == b',')
+            .any(|listed| listed.trim_ascii() == beta.as_bytes())
+        {
+            return Ok(());
+        }
+        let mut merged =
+            HeaderValue::from_bytes(&[current, b",", beta.as_bytes()].concat()).map_err(invalid)?;
+        merged.set_sensitive(value.is_sensitive());
+        *value = merged;
+        Ok(())
+    }
+
     pub(crate) fn secrets(&self) -> &[String] {
         &self.secrets
     }

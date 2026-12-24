@@ -229,23 +229,36 @@ pub(crate) async fn send_gateway(
     .await
 }
 
-pub(super) fn input_token_count_endpoint(
-    provider: &crate::db::entities::ProviderSnapshot,
-) -> Option<Url> {
-    use crate::db::entities::LlmTransport;
+/// The lowercased host and path of a provider reached over HTTPS on port 443.
+fn https_target(provider: &crate::db::entities::ProviderSnapshot) -> Option<(String, String)> {
     let target = provider_uri(provider.effective_endpoint())?;
     if target.scheme_str() != Some("https") || target.port_u16().unwrap_or(443) != 443 {
         return None;
     }
     let host = target.host()?.to_ascii_lowercase();
-    let path = target.path().as_str().trim_end_matches('/');
-    let resource = match (provider.transport, host.as_str(), path) {
+    let path = target.path().as_str().trim_end_matches('/').to_owned();
+    Some((host, path))
+}
+
+fn is_official_anthropic(provider: &crate::db::entities::ProviderSnapshot) -> bool {
+    provider.transport == crate::db::entities::LlmTransport::AnthropicMessages
+        && https_target(provider).is_some_and(|(host, path)| {
+            host == "api.anthropic.com" && matches!(path.as_str(), "/v1" | "/v1/messages")
+        })
+}
+
+pub(super) fn input_token_count_endpoint(
+    provider: &crate::db::entities::ProviderSnapshot,
+) -> Option<Url> {
+    use crate::db::entities::LlmTransport;
+    let (host, path) = https_target(provider)?;
+    let resource = match (provider.transport, host.as_str(), path.as_str()) {
         (
             LlmTransport::OpenAiResponses,
             "api.openai.com" | "us.api.openai.com" | "eu.api.openai.com",
             "/v1" | "/v1/responses",
         ) => "responses/input_tokens",
-        (LlmTransport::AnthropicMessages, "api.anthropic.com", "/v1" | "/v1/messages") => {
+        (LlmTransport::AnthropicMessages, _, _) if is_official_anthropic(provider) => {
             "messages/count_tokens"
         }
         (
@@ -300,6 +313,7 @@ pub(super) async fn count_input_tokens(
             "tools",
             "tool_choice",
             "thinking",
+            "output_config",
         ],
         LlmTransport::OpenAiChatCompletions => return EndpointUnavailable,
     };
@@ -459,7 +473,13 @@ async fn send_body(
         "decision"
     };
     let credential = resolver.resolve(credential_ref).await?;
-    let headers = resolve_request_headers(frozen_headers, resolver).await?;
+    let mut headers = resolve_request_headers(frozen_headers, resolver).await?;
+    if anthropic
+        && matches!(&body, ProviderBody::Json { body, .. }
+            if !body["thinking"]["block_binding"].is_null())
+    {
+        headers.add_anthropic_beta(anthropic::BINDING_CONTROLS_BETA)?;
+    }
     let redactor = observe::Redactor::new(credential.as_deref()).with_secrets(headers.secrets());
     let authorization = credential_header(credential.as_deref(), anthropic)?;
     let cancelled = || ProviderExecutionError::NotDelivered {

@@ -1361,9 +1361,9 @@ export const zh: Dictionary = {
   "settings.llm.topP": "Top-P（0..1，可选）",
   "settings.llm.maxTokens": "最大 Token 数（可选）",
   "settings.llm.anthropicSamplingHelp":
-    "Anthropic Messages 的 temperature 和 top_p 最多只能设置一项。",
+    "Anthropic Messages 的 temperature 和 top_p 最多只能设置一项。较新的模型会拒绝非默认值，且设置任意一项都会停止请求思考。",
   "settings.llm.anthropicTokenLimitHelp":
-    "如果旧版 Claude 模型的最大输出少于 16,384 个 Token，请明确设置 Token 上限。",
+    "如果旧版 Claude 模型的最大输出少于 32,000 个 Token，请明确设置 Token 上限。",
   "settings.llm.reasoningEffort": "推理强度（Effort，可选）",
   "settings.llm.saveCreate": "添加模型",
   "settings.llm.saveUpdate": "更新模型",

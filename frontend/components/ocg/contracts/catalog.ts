@@ -11,7 +11,8 @@ export type Project = Omit<Api.Project, "commands"> & {
 };
 export type Projects = Omit<Api.Projects, "projects"> & { projects: Project[] };
 export type AgentProfile = Omit<Api.AgentProfile, "llm_targets"> & {
-  llm_targets: (Omit<Api.LlmTarget, "parameters" | "declared_capabilities"> & {
+  llm_targets: (Omit<Api.LlmTarget, "parameters" | "declared_capabilities" | "protocol"> & {
+    protocol: Protocol | null;
     default_effort: string | null;
     declared_capabilities: Capability[];
   })[];
@@ -50,15 +51,21 @@ export function projectDecisionAgents(profiles: ProfilesSnapshot | null) {
 export type LlmProfile = ProfilesSnapshot["llm_profiles"][number];
 export type ManagedAgentProfile = ProfilesSnapshot["agent_profiles"][number];
 
-const WIRE_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const MESSAGES_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const WIRE_EFFORTS = ["none", "minimal", ...MESSAGES_EFFORTS];
+
+export function protocolEfforts(protocol?: Protocol | null) {
+  return protocol === "anthropic_messages" ? MESSAGES_EFFORTS : WIRE_EFFORTS;
+}
 
 export function reasoningEffortOptions(model?: {
+  protocol: Protocol | null;
   reasoning_efforts: string[] | null;
   declared_capabilities: Capability[];
 }) {
   return (
     model?.reasoning_efforts ??
-    (model?.declared_capabilities.includes("reasoning") ? WIRE_EFFORTS : [])
+    (model?.declared_capabilities.includes("reasoning") ? protocolEfforts(model.protocol) : [])
   );
 }
 
@@ -69,6 +76,7 @@ export function projectAgentProfiles(page: Api.AgentProfiles): AgentProfiles {
       ...agent,
       llm_targets: agent.llm_targets.map(({ parameters, ...target }) => ({
         ...target,
+        protocol: target.protocol as Protocol | null,
         declared_capabilities: target.declared_capabilities as Capability[],
         default_effort: parameters.reasoning_effort,
       })),

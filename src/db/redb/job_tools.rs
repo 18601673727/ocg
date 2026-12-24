@@ -222,7 +222,8 @@ fn choose_plan_target(
                 || !selected_model_matches(route.model.as_deref(), model.id, &model_body.model)
                 || !selected_model_matches(route.provider.as_deref(), provider.id, &provider.name)
                 || effort.is_some_and(|effort| {
-                    connection.protocol == LlmTransport::AnthropicMessages
+                    (connection.protocol == LlmTransport::AnthropicMessages
+                        && !crate::ai::providers::anthropic::supports_effort(effort))
                         || !model_body
                             .declared_capabilities
                             .contains(&ModelCapability::Reasoning)

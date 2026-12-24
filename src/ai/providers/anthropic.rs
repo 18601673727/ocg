@@ -10,13 +10,17 @@ use super::{
     incomplete_tool_calls,
 };
 use crate::db::entities::{
-    ChatFinishReason, FrozenLlmConfig, IntermediateOutputKind, LlmParameters, NormalizedUsage,
-    ProviderFailure, UsageFinality,
+    ChatFinishReason, FrozenLlmConfig, IntermediateOutputKind, LlmParameters, ModelCapability,
+    NormalizedUsage, ProviderFailure, ReasoningEffort, UsageFinality,
 };
 
 pub(crate) const API_VERSION: &str = "2023-06-01";
 pub(crate) const MAX_TEMPERATURE: f64 = 1.0;
-pub(crate) const DEFAULT_MAX_TOKENS: u32 = 16_384;
+// Thinking counts toward this limit along with the answer.
+pub(crate) const DEFAULT_MAX_TOKENS: u32 = 32_000;
+pub(super) const BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
+// These models reject adaptive thinking.
+const WITHOUT_ADAPTIVE_THINKING: [&str; 2] = ["claude-opus-4-5", "claude-haiku-4-5"];
 
 pub(crate) fn max_tokens(parameters: &LlmParameters) -> u32 {
     parameters
@@ -25,12 +29,30 @@ pub(crate) fn max_tokens(parameters: &LlmParameters) -> u32 {
         .unwrap_or(DEFAULT_MAX_TOKENS)
 }
 
+pub(crate) fn supports_effort(effort: ReasoningEffort) -> bool {
+    match effort {
+        ReasoningEffort::None | ReasoningEffort::Minimal => false,
+        ReasoningEffort::Low
+        | ReasoningEffort::Medium
+        | ReasoningEffort::High
+        | ReasoningEffort::Xhigh
+        | ReasoningEffort::Max => true,
+    }
+}
+
 pub(crate) fn parameter_refusal(
     parameters: &LlmParameters,
 ) -> Option<(&'static str, &'static str)> {
     const UNSUPPORTED: &str = "Anthropic Messages does not support this setting";
-    if parameters.reasoning_effort.is_some() {
-        return Some(("reasoning_effort", UNSUPPORTED));
+    if parameters
+        .reasoning_effort
+        .as_deref()
+        .is_some_and(|effort| !ReasoningEffort::parse(effort).is_some_and(supports_effort))
+    {
+        return Some((
+            "reasoning_effort",
+            "Anthropic Messages accepts only low, medium, high, xhigh or max effort",
+        ));
     }
     if parameters.presence_penalty.is_some() {
         return Some(("presence_penalty", UNSUPPORTED));
@@ -124,6 +146,20 @@ pub(crate) fn request_body(
         "stream": true,
         "max_tokens": max_tokens(parameters),
     });
+    if super::is_official_anthropic(&frozen.provider) {
+        body["cache_control"] = json!({"type": "ephemeral"});
+        if wants_thinking(frozen, &body["messages"]) {
+            // Compaction and tool or instruction changes edit what precedes earlier thinking.
+            body["thinking"] = json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            });
+        }
+    }
+    if let Some(effort) = &parameters.reasoning_effort {
+        body["output_config"] = json!({"effort": effort});
+    }
     if !system.is_empty() {
         body["system"] = Value::String(system.join("\n\n"));
     }
@@ -160,6 +196,34 @@ pub(crate) fn request_body(
         );
     }
     Ok(body)
+}
+
+fn wants_thinking(frozen: &FrozenLlmConfig, messages: &Value) -> bool {
+    let config = &frozen.config;
+    // Models that accept sampling values accept them only without thinking.
+    if config.parameters.temperature.is_some()
+        || config.parameters.top_p.is_some()
+        || WITHOUT_ADAPTIVE_THINKING
+            .iter()
+            .any(|prefix| config.model.starts_with(prefix))
+    {
+        return false;
+    }
+    config
+        .declared_capabilities
+        .contains(&ModelCapability::Reasoning)
+        || messages
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .any(|block| {
+                matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                )
+            })
 }
 
 fn message_blocks(message: &ChatMessage) -> Result<Vec<Value>, ProviderExecutionError> {
@@ -242,6 +306,7 @@ pub(crate) struct Stream<'a> {
     pub(crate) text: String,
     pub(crate) usage: NormalizedUsage,
     pub(crate) reason: Option<(ChatFinishReason, String)>,
+    stop_details: Value,
 }
 
 impl<'a> Stream<'a> {
@@ -260,7 +325,59 @@ impl<'a> Stream<'a> {
             text: String::new(),
             usage: NormalizedUsage::default(),
             reason: None,
+            stop_details: Value::Null,
         }
+    }
+
+    pub(crate) fn is_thinking(&self) -> bool {
+        matches!(self.active, Some(Block::Thinking))
+    }
+
+    /// Explains a stop reason that leaves no usable answer.
+    pub(crate) fn stop_failure(&self) -> Option<ProviderFailure> {
+        let (finish, raw) = self.reason.as_ref()?;
+        let message = match finish {
+            ChatFinishReason::Stop | ChatFinishReason::ToolCalls => return None,
+            ChatFinishReason::Length => {
+                let limit = if raw == "max_tokens" {
+                    "the max_tokens limit"
+                } else {
+                    "the model's context window limit"
+                };
+                if !self.calls.is_empty() {
+                    format!("the response reached {limit} during a tool call; no tool was run")
+                } else if self.text.trim().is_empty() {
+                    format!("the response reached {limit} before any answer text")
+                } else {
+                    return None;
+                }
+            }
+            ChatFinishReason::ContentFilter => {
+                let detail = |key: &str| {
+                    self.stop_details[key]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                };
+                let mut message = "the provider refused the request".to_owned();
+                if let Some(category) = detail("category") {
+                    message.push_str(&format!(" (category: {category})"));
+                }
+                if let Some(explanation) = detail("explanation") {
+                    message.push_str(&format!(": {explanation}"));
+                }
+                message
+            }
+            ChatFinishReason::Error | ChatFinishReason::Other => {
+                format!("the provider ended the response with an unknown stop reason: {raw}")
+            }
+        };
+        Some(ProviderFailure {
+            message,
+            provider_code: Some(raw.clone()),
+            request_id: self.request_id.map(str::to_owned),
+            ..ProviderFailure::default()
+        })
     }
 
     fn facts(&self) -> ResponseFacts {
@@ -279,18 +396,43 @@ impl<'a> Stream<'a> {
     }
 
     fn error(&self, error: &Value) -> ProviderExecutionError {
+        let kind = error["type"].as_str();
+        let failure = ProviderFailure {
+            message: error["message"]
+                .as_str()
+                .unwrap_or("Anthropic request failed")
+                .to_owned(),
+            status_code: match kind {
+                Some("invalid_request_error") => Some(400),
+                Some("authentication_error") => Some(401),
+                Some("permission_error") => Some(403),
+                Some("not_found_error") => Some(404),
+                Some("rate_limit_error") => Some(429),
+                _ => None,
+            },
+            provider_code: kind.map(str::to_owned),
+            request_id: self.request_id.map(str::to_owned),
+            ..ProviderFailure::default()
+        };
+        if failure.status_code.is_some() {
+            return ProviderExecutionError::Rejected { failure };
+        }
         ProviderExecutionError::StreamFailure {
-            failure: Box::new(ProviderFailure {
-                message: error["message"]
-                    .as_str()
-                    .unwrap_or("Anthropic request failed")
-                    .to_owned(),
-                provider_code: error["type"].as_str().map(str::to_owned),
-                request_id: self.request_id.map(str::to_owned),
-                ..ProviderFailure::default()
-            }),
+            failure: Box::new(failure),
             facts: self.facts(),
             finished: false,
+        }
+    }
+
+    fn log_dropped_thinking(message: &Value) {
+        let dropped = message["input_transformations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["type"] == "thinking_dropped")
+            .count();
+        if dropped > 0 {
+            log::info!("the provider dropped {dropped} earlier thinking blocks");
         }
     }
 
@@ -340,7 +482,12 @@ impl<'a> Stream<'a> {
     ) -> Result<Event, ProviderExecutionError> {
         let text = text.as_str().ok_or_else(|| self.malformed())?;
         if text.is_empty() {
-            return Ok(Event::Ignore);
+            // Models can think for minutes while sending only empty thinking deltas.
+            return Ok(if kind == IntermediateOutputKind::Reasoning {
+                Event::Progress
+            } else {
+                Event::Ignore
+            });
         }
         if kind == IntermediateOutputKind::Progress {
             self.text.push_str(text);
@@ -375,17 +522,17 @@ impl<'a> Stream<'a> {
         self.count_bytes(crate::db::serialized_len(block).unwrap_or(usize::MAX))?;
         self.blocks.push(block.clone());
         self.last_index = Some(index);
-        let (active, event) = match block["type"].as_str().ok_or_else(|| self.malformed())? {
-            "text" => (
-                Block::Text,
+        let active = match block["type"].as_str().ok_or_else(|| self.malformed())? {
+            "text" => {
                 self.append(IntermediateOutputKind::Progress, &block["text"], sink)
-                    .await?,
-            ),
-            "thinking" => (
-                Block::Thinking,
+                    .await?;
+                Block::Text
+            }
+            "thinking" => {
                 self.append(IntermediateOutputKind::Reasoning, &block["thinking"], sink)
-                    .await?,
-            ),
+                    .await?;
+                Block::Thinking
+            }
             "tool_use" => {
                 let call = self.next_call;
                 let input = block["input"].as_object().ok_or_else(|| self.malformed())?;
@@ -397,18 +544,15 @@ impl<'a> Stream<'a> {
                 };
                 self.apply_call(json!({"index":call, "id":block["id"], "function":{"name":block["name"], "arguments": arguments}}))?;
                 self.next_call += 1;
-                (
-                    Block::Tool {
-                        call,
-                        complete_input,
-                    },
-                    Event::Progress,
-                )
+                Block::Tool {
+                    call,
+                    complete_input,
+                }
             }
-            _ => (Block::Other, Event::Ignore),
+            _ => Block::Other,
         };
         self.active = Some(active);
-        Ok(event)
+        Ok(Event::Progress)
     }
 
     async fn delta(
@@ -466,7 +610,14 @@ impl<'a> Stream<'a> {
                 citations.push(citation.clone());
                 Ok(Event::Ignore)
             }
-            _ => Err(self.malformed()),
+            (Block::Other, _) => Ok(Event::Ignore),
+            (
+                Block::Text | Block::Thinking | Block::Tool { .. },
+                "text_delta" | "thinking_delta" | "input_json_delta" | "signature_delta"
+                | "citations_delta",
+            ) => Err(self.malformed()),
+            // The API can add delta types within a version.
+            (Block::Text | Block::Thinking | Block::Tool { .. }, _) => Ok(Event::Ignore),
         }
     }
 
@@ -510,6 +661,16 @@ impl<'a> Stream<'a> {
                 raw[key] = json!(count);
             }
         }
+        if let Some(count) = reported
+            .get("output_tokens_details")
+            .and_then(|details| details["thinking_tokens"].as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            changed |= self.usage.reasoning_tokens != Some(count);
+            // A subset of output_tokens.
+            self.usage.reasoning_tokens = Some(count);
+            raw["output_tokens_details"] = json!({"thinking_tokens": count});
+        }
         let count = |key: &str| raw[key].as_u64().and_then(|v| u32::try_from(v).ok());
         self.usage.cache_read_tokens = count("cache_read_input_tokens");
         self.usage.cache_write_tokens = count("cache_creation_input_tokens");
@@ -546,6 +707,7 @@ impl<'a> Stream<'a> {
                     return Err(self.malformed());
                 }
                 self.started = true;
+                Self::log_dropped_thinking(&event["message"]);
                 if self.merge_usage(&event["message"]["usage"]) {
                     self.report_usage(UsageFinality::Cumulative, sink).await;
                 }
@@ -577,6 +739,7 @@ impl<'a> Stream<'a> {
                         return Err(self.malformed());
                     }
                     self.set_reason(&event["delta"]["stop_reason"])?;
+                    self.stop_details = event["delta"]["stop_details"].clone();
                 }
                 if self.merge_usage(&event["usage"]) {
                     self.report_usage(UsageFinality::Cumulative, sink).await;
@@ -608,6 +771,7 @@ impl<'a> Stream<'a> {
         if message["type"] != "message" {
             return Err(self.malformed());
         }
+        Self::log_dropped_thinking(message);
         for (index, block) in message["content"]
             .as_array()
             .ok_or_else(|| self.malformed())?
@@ -623,6 +787,7 @@ impl<'a> Stream<'a> {
             self.active = None;
         }
         self.set_reason(&message["stop_reason"])?;
+        self.stop_details = message["stop_details"].clone();
         self.merge_usage(&message["usage"]);
         self.report_usage(UsageFinality::Final, sink).await;
         Ok(())

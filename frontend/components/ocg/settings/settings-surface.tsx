@@ -1,11 +1,12 @@
 import { Moon, Sun } from "@lucide/solid";
 import { createEffect, createMemo, createSignal } from "solid-js";
-import type {
-  AgentCapability,
-  Capability,
-  LlmProfile,
-  ManagedAgentProfile,
-  ProfilesSnapshot,
+import {
+  type AgentCapability,
+  type Capability,
+  type LlmProfile,
+  type ManagedAgentProfile,
+  type ProfilesSnapshot,
+  protocolEfforts,
 } from "@/components/ocg/contracts";
 import type { DecisionLimits as DecisionLimits } from "@/components/ocg/contracts/api";
 import { PageSurface, Pill, SELECTED_OPTION } from "@/components/ocg/primitives";
@@ -150,6 +151,9 @@ export function SettingsSurface(props: {
   const [llmProtocol, setLlmProtocol] = createSignal<LlmProtocol>("openai_chat_completions");
   const isAnthropic = () => llmProtocol() === "anthropic_messages";
   const maxTemperature = () => (isAnthropic() ? 1 : 2);
+  const llmEfforts = () =>
+    snapshot()?.llm_profiles.find((profile) => profile.id === editingLlmId())?.reasoning_efforts ??
+    protocolEfforts(llmProtocol());
   const [llmEndpoint, setLlmEndpoint] = createSignal("");
   const [llmCredentialRef, setLlmCredentialRef] = createSignal("");
   const [llmSecret, setLlmSecret] = createSignal("");
@@ -450,7 +454,7 @@ export function SettingsSurface(props: {
           temperature: parsedTemp,
           top_p: parsedTopP,
           max_tokens: parsedMaxTokens,
-          reasoning_effort: isAnthropic() ? null : llmReasoningEffort() || null,
+          reasoning_effort: llmReasoningEffort() || null,
           ...(isAnthropic() ? { presence_penalty: null, frequency_penalty: null } : {}),
         },
       };
@@ -1077,26 +1081,14 @@ export function SettingsSurface(props: {
                                   spellcheck="false"
                                 />
                               </label>
-                              <label
-                                hidden={isAnthropic()}
-                                class={cn(
-                                  "flex-col gap-1 text-xs font-medium text-muted-foreground",
-                                  !isAnthropic() && "flex",
-                                )}
-                              >
+                              <label class="flex flex-col gap-1 text-xs font-medium text-muted-foreground">
                                 {i18n.t("settings.llm.reasoningEffort")}
                                 <Select
                                   value={llmReasoningEffort()}
                                   items={[
                                     { value: "", label: i18n.t("chat.providerDefault") },
                                     ...(llmReasoningEffort() &&
-                                    snapshot()
-                                      ?.llm_profiles.find(
-                                        (profile) => profile.id === editingLlmId(),
-                                      )
-                                      ?.reasoning_efforts?.every(
-                                        (value) => value !== llmReasoningEffort(),
-                                      )
+                                    !llmEfforts().includes(llmReasoningEffort())
                                       ? [
                                           {
                                             value: llmReasoningEffort(),
@@ -1104,19 +1096,7 @@ export function SettingsSurface(props: {
                                           },
                                         ]
                                       : []),
-                                    ...(
-                                      snapshot()?.llm_profiles.find(
-                                        (profile) => profile.id === editingLlmId(),
-                                      )?.reasoning_efforts ?? [
-                                        "none",
-                                        "minimal",
-                                        "low",
-                                        "medium",
-                                        "high",
-                                        "xhigh",
-                                        "max",
-                                      ]
-                                    ).map((value) => ({ value, label: value })),
+                                    ...llmEfforts().map((value) => ({ value, label: value })),
                                   ]}
                                   disabled={llmSaving()}
                                   onValueChange={(next) => {
@@ -1126,30 +1106,12 @@ export function SettingsSurface(props: {
                                 >
                                   <SelectItem value="">{i18n.t("chat.providerDefault")}</SelectItem>
                                   {llmReasoningEffort() &&
-                                    snapshot()
-                                      ?.llm_profiles.find(
-                                        (profile) => profile.id === editingLlmId(),
-                                      )
-                                      ?.reasoning_efforts?.every(
-                                        (value) => value !== llmReasoningEffort(),
-                                      ) && (
+                                    !llmEfforts().includes(llmReasoningEffort()) && (
                                       <SelectItem value={llmReasoningEffort()} disabled>
                                         {llmReasoningEffort()} ({i18n.t("chat.effortUnsupported")})
                                       </SelectItem>
                                     )}
-                                  {(
-                                    snapshot()?.llm_profiles.find(
-                                      (profile) => profile.id === editingLlmId(),
-                                    )?.reasoning_efforts ?? [
-                                      "none",
-                                      "minimal",
-                                      "low",
-                                      "medium",
-                                      "high",
-                                      "xhigh",
-                                      "max",
-                                    ]
-                                  ).map((value) => (
+                                  {llmEfforts().map((value) => (
                                     <SelectItem value={value}>{value}</SelectItem>
                                   ))}
                                 </Select>

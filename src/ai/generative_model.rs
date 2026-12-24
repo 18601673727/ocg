@@ -624,7 +624,13 @@ async fn parse_stream_body(
         } else {
             None
         }
-        .unwrap_or_else(|| config.timeout.saturating_sub(idle_waited));
+        .unwrap_or_else(|| {
+            let limit = match config.first_delta_timeout {
+                Some(timeout) if anthropic_stream.is_thinking() => config.timeout.max(timeout),
+                Some(_) | None => config.timeout,
+            };
+            limit.saturating_sub(idle_waited)
+        });
         if remaining.is_zero() {
             return Err(response.unknown(
                 "provider stream was idle after it may have been delivered",
@@ -877,14 +883,17 @@ async fn parse_stream_body(
                     response.unknown("Anthropic stream ended before message_stop", status_code)
                 );
             }
+            failure = anthropic_stream.stop_failure();
             let (finish, raw) = anthropic_stream
                 .reason
                 .ok_or_else(|| response.incomplete("missing Anthropic stop reason", status_code))?;
             response.finish_reason = Some(finish);
             response.raw_finish_reason = Some(raw);
-            response.text = anthropic_stream.text;
-            response.tool_calls = anthropic_stream.calls;
-            anthropic_blocks = Some(anthropic_stream.blocks);
+            if failure.is_none() {
+                response.text = anthropic_stream.text;
+                response.tool_calls = anthropic_stream.calls;
+                anthropic_blocks = Some(anthropic_stream.blocks);
+            }
             response.usage = anthropic_stream.usage;
             saw_event = true;
             None

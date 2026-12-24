@@ -105,8 +105,7 @@ export function DispatchSelectionCard(props: {
   );
   const efforts = createMemo(() => {
     const selected = model();
-    return selected?.protocol !== "anthropic_messages" &&
-      selected?.declared_capabilities.includes("reasoning")
+    return selected?.declared_capabilities.includes("reasoning")
       ? reasoningEffortOptions(selected)
       : [];
   });

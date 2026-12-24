@@ -164,6 +164,19 @@ pub(crate) async fn list_models(
     .map_err(|_| ModelListError::Unreachable)?
 }
 
+/// Reads per-level effort support, `{"supported": bool, "low": {"supported": bool}, ...}`.
+fn effort_capability(capability: &Value) -> Option<Vec<String>> {
+    if capability["supported"] == false {
+        return Some(Vec::new());
+    }
+    let levels: Vec<_> = ["low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .filter(|level| capability[level]["supported"] == true)
+        .map(str::to_owned)
+        .collect();
+    (!levels.is_empty()).then_some(levels)
+}
+
 fn parse_models(
     status: u16,
     body: &[u8],
@@ -260,7 +273,8 @@ fn parse_models(
             values.sort_by_key(|value| crate::db::entities::ReasoningEffort::parse(value));
             values.dedup();
             values
-        });
+        })
+        .or_else(|| effort_capability(entry.pointer("/capabilities/effort")?));
         models.insert(
             id.to_owned(),
             ProviderModel {

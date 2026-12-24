@@ -9,7 +9,7 @@ use super::{
 use crate::ai::compact::reserved_output_tokens;
 use crate::db::entities::{
     ConfigBody, ConfigKind, ConversationSearchScope, DependencyCondition, DependencyState, JobEdit,
-    JobId, JobTree, LlmTransport, ProfileId, RecordRef, Recurrence, TreeFacts, TreeNode, Violation,
+    JobId, JobTree, ProfileId, RecordRef, Recurrence, TreeFacts, TreeNode, Violation,
 };
 use crate::db::{DatabaseError, DatabaseHandle};
 
@@ -810,6 +810,7 @@ pub(crate) struct LlmTargetView {
     id: String,
     name: String,
     model: String,
+    protocol: Option<String>,
     context_window: Option<u32>,
     parameters: crate::db::entities::LlmParameters,
     declared_capabilities: Vec<String>,
@@ -878,12 +879,10 @@ pub(super) async fn agent_profiles(
                 name: llm.name,
                 model: model.model,
                 context_window: model.context_window,
-                reasoning_efforts: if model_config.protocol == Some(LlmTransport::AnthropicMessages)
-                {
-                    Some(Vec::new())
-                } else {
-                    model.reasoning_efforts
-                },
+                protocol: model_config
+                    .protocol
+                    .map(|protocol| protocol.as_str().to_owned()),
+                reasoning_efforts: model.reasoning_efforts,
                 parameters: model.parameters,
                 declared_capabilities: model
                     .declared_capabilities
