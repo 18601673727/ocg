@@ -663,12 +663,14 @@ impl Batch {
                 options: vec![
                     ChoiceOption {
                         id: "direct".to_owned(),
-                        description: "Simple single-step task; no job_plan required.".to_owned(),
+                        description:
+                            "Small task one Agent can finish itself, even in a few sequential steps such as read, edit, then verify; no job_plan required."
+                                .to_owned(),
                     },
                     ChoiceOption {
                         id: "phased".to_owned(),
                         description:
-                            "Multi-step task; require job_plan before side-effecting tools."
+                            "Substantial task with several stages or wide-reaching changes; require job_plan before side-effecting tools."
                                 .to_owned(),
                     },
                     ChoiceOption {

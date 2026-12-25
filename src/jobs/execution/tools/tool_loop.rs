@@ -419,7 +419,7 @@ pub(crate) async fn answer_calls(
                 if requires_plan || tools.unattended {
                     let message = if requires_plan {
                         format!(
-                            "{violation}. Submit job_plan before retrying side-effecting tools."
+                            "{violation}. Submit job_plan before retrying side-effecting tools. To do the work yourself, submit exactly one step without route."
                         )
                     } else {
                         violation.to_string()
