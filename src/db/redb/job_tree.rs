@@ -586,6 +586,25 @@ impl Batch {
         Ok(usize::from(self.retry_child_notice(parent, notice)?))
     }
 
+    pub(super) fn can_delegate_and_report(&mut self, parent: JobId) -> Result<bool, BatchError> {
+        let (limits, depth) = self.group_limits(parent)?;
+        Ok(has_report_turn(&self.job_lifecycle(parent)?, limits)
+            && self.has_child_slot(parent, depth, limits.max_depth)?)
+    }
+
+    fn has_child_slot(
+        &mut self,
+        parent: JobId,
+        depth: u8,
+        max_depth: u8,
+    ) -> Result<bool, BatchError> {
+        if depth >= max_depth || self.live_children(parent)?.len() >= MAX_LIVE_CHILDREN {
+            return Ok(false);
+        }
+        let root = self.root_group(parent)?;
+        Ok(self.live_subtree(root)?.len() < MAX_LIVE_SUBTREE)
+    }
+
     fn require_room_for_child(&mut self, parent: JobId) -> Result<(), BatchError> {
         let row = self.require_mutable_conversation(parent)?;
         let lifecycle = self.job_lifecycle(parent)?;
@@ -598,11 +617,7 @@ impl Batch {
             return self.reject(Violation::ParentClosed(parent));
         }
         let (limits, depth) = self.group_limits(parent)?;
-        let root = self.root_group(parent)?;
-        if depth.saturating_add(1) > limits.max_depth
-            || self.live_children(parent)?.len() >= MAX_LIVE_CHILDREN
-            || self.live_subtree(root)?.len() >= MAX_LIVE_SUBTREE
-        {
+        if !self.has_child_slot(parent, depth, limits.max_depth)? {
             return self.reject(Violation::InvalidValue(
                 "children",
                 "live conversation limit reached",
@@ -3121,6 +3136,10 @@ fn conversation_row(tx: &impl TxRead, id: JobId) -> Result<JobSpec, StorageError
     })
 }
 
+fn has_report_turn(lifecycle: &JobLifecycle, limits: JobLimits) -> bool {
+    lifecycle.loop_count < limits.max_auto_turns
+}
+
 fn child_report_turn(
     tx: &impl TxRead,
     parent: JobId,
@@ -3135,7 +3154,7 @@ fn child_report_turn(
     }
     let (limits, _) = reads::conversations::conversation_limits(tx, parent)?
         .ok_or_else(|| StorageError::corrupted("child report ancestor is missing"))?;
-    if runtime.lifecycle.loop_count >= limits.max_auto_turns {
+    if !has_report_turn(&runtime.lifecycle, limits) {
         return Ok(ReportTurn::AtLimit);
     }
     let previous = turn_head(tx, parent)?;

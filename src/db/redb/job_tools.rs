@@ -548,6 +548,9 @@ impl Batch {
                     ));
                 }
                 if steps.len() == 1 {
+                    if self.planning_requirement(&job)? == Some(Violation::DelegationRequired) {
+                        return self.reject(Violation::DelegationRequired);
+                    }
                     JobToolApplied::of(json!({
                         "steps": [],
                         "continuation": job.id.to_string(),

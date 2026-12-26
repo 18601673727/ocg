@@ -221,7 +221,11 @@ pub enum Violation {
     )]
     PlanRequired,
     #[error(
-        "job_plan is invalid: planning decision confidence below policy minimum; call job_plan first"
+        "job_plan is invalid: this task requires delegation before side-effecting tools. Submit job_plan with a routed step or multiple steps to start child Jobs."
+    )]
+    DelegationRequired,
+    #[error(
+        "job_plan is invalid: planning decision confidence is missing or below the policy minimum. Call job_plan first"
     )]
     PlanRequiredLowConfidence,
     #[error("pending Job capacity ({max_pending_jobs} Jobs) is full; the Job was not admitted")]

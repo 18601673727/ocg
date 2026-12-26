@@ -8,9 +8,13 @@ use serde_json::{Value, json};
 
 use super::chat::{self, ResponseStream};
 use crate::ai::providers::anthropic::{self, Event, Stream};
-use crate::ai::providers::openai_compatible::ChatConversation;
+use crate::ai::providers::openai_compatible::{
+    ChatConversation, ChatMessage, ChatRole, ContentPartWire, MessageContentWire, image,
+};
 use crate::ai::providers::{OutputSinkError, ProviderExecutionError, ProviderOutputSink};
-use crate::db::entities::{ChatFinishReason, FrozenLlmConfig, IntermediateOutputKind};
+use crate::db::entities::{
+    ChatFinishReason, FrozenLlmConfig, IntermediateOutputKind, ModelCapability,
+};
 
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const INVALID_STREAM: &str = "Provider sent an invalid Messages stream";
@@ -36,10 +40,14 @@ pub(super) fn request(
         },
     };
     let mut offer = chat::Offer::new(body, supports_tools)?;
-    let mut messages = chat::history(body)?;
+    let tool_images = llm
+        .config
+        .declared_capabilities
+        .contains(&ModelCapability::Vision);
+    let mut messages = chat::history(body, chat::HistoryFormat::Messages { tool_images })?;
     messages.iter_mut().for_each(narrow);
     let invalid = |_| "Responses input cannot be sent to this model".to_owned();
-    let conversation = ChatConversation {
+    let mut conversation = ChatConversation {
         messages: messages
             .into_iter()
             .map(serde_json::from_value)
@@ -52,6 +60,21 @@ pub(super) fn request(
             .map_err(invalid)?,
         ..ChatConversation::default()
     };
+    fit_history_images(&mut conversation.messages)?;
+    let empty_parameters = json!({"type":"object","additionalProperties":false});
+    for tool in &mut conversation.tools {
+        let function = &mut tool.function;
+        // Only explicit strict mode promises schema-valid calls to the client.
+        if function.strict == Some(true) {
+            offer.enforce_schema(
+                &function.name,
+                function.parameters.as_ref().unwrap_or(&empty_parameters),
+            )?;
+        }
+        if let Some(Value::Object(schema)) = &mut function.parameters {
+            describe_root_constraints(schema);
+        }
+    }
 
     let mut llm = llm.clone();
     let parameters = &mut llm.config.parameters;
@@ -68,8 +91,13 @@ pub(super) fn request(
     if parameters.reasoning_effort.is_none() {
         parameters.reasoning_effort = body["reasoning"]["effort"].as_str().map(str::to_owned);
     }
-    parameters.temperature = parameters.temperature.or(body["temperature"].as_f64());
-    parameters.top_p = parameters.top_p.or(body["top_p"].as_f64());
+    if parameters.temperature.is_none() && parameters.top_p.is_none() {
+        if let Some(value) = body["temperature"].as_f64() {
+            parameters.temperature = Some(value.clamp(0.0, anthropic::MAX_TEMPERATURE));
+        } else if let Some(value) = body["top_p"].as_f64() {
+            parameters.top_p = Some(value.clamp(0.0, 1.0));
+        }
+    }
 
     let mut request =
         anthropic::messages_body(&llm, &conversation).map_err(|error| match error {
@@ -93,6 +121,78 @@ pub(super) fn request(
         upstream: Stream::new(200, None, MAX_OUTPUT_BYTES),
     };
     Ok((request, stream))
+}
+
+fn describe_root_constraints(schema: &mut serde_json::Map<String, Value>) {
+    // Messages rejects these keywords at the root. Keep their meaning in the
+    // model's input description without changing the client's tool definition.
+    let constraints: serde_json::Map<_, _> = anthropic::UNSUPPORTED_ROOT_KEYWORDS
+        .into_iter()
+        .filter_map(|key| schema.remove(key).map(|value| (key.to_owned(), value)))
+        .collect();
+    if constraints.is_empty() {
+        return;
+    }
+    schema.entry("type").or_insert_with(|| json!("object"));
+    let mut description = match schema.remove("description") {
+        Some(Value::String(text)) => text,
+        _ => String::new(),
+    };
+    if !description.is_empty() {
+        description.push('\n');
+    }
+    description.push_str("Apply these additional JSON Schema constraints to the arguments. ");
+    description.push_str(&Value::Object(constraints).to_string());
+    schema.insert("description".to_owned(), Value::String(description));
+}
+
+fn fit_history_images(messages: &mut [ChatMessage]) -> Result<(), String> {
+    // Consecutive user messages and tool results can belong to the same turn.
+    let mut current_turn = true;
+    let mut remaining = image::MAX_REQUEST_IMAGES;
+    let mut bytes_left = image::MAX_REQUEST_IMAGE_BYTES;
+    for message in messages.iter_mut().rev() {
+        if message.role == ChatRole::Assistant {
+            current_turn = false;
+        }
+        let Some(MessageContentWire::Parts(parts)) = &mut message.content else {
+            continue;
+        };
+        for part in parts.iter_mut().rev() {
+            let ContentPartWire::ImageUrl { image_url } = part else {
+                continue;
+            };
+            let text = match image::check_data_url(&image_url.url) {
+                Ok(bytes) if remaining > 0 && bytes <= bytes_left => {
+                    remaining -= 1;
+                    bytes_left -= bytes;
+                    continue;
+                }
+                Ok(_) if !current_turn => "[Earlier image omitted to fit the request]".to_owned(),
+                Ok(_) if remaining == 0 => format!(
+                    "[Image not sent because this turn exceeds the limit of {} images.]",
+                    image::MAX_REQUEST_IMAGES
+                ),
+                Ok(_) => format!(
+                    "[Image not sent because it would exceed the {} MiB total image limit.]",
+                    image::MAX_REQUEST_IMAGE_BYTES / (1024 * 1024)
+                ),
+                Err(_) if !current_turn => "[Earlier invalid image omitted]".to_owned(),
+                // The gateway accepts only inline image data. Keep rejecting remote URLs.
+                Err(error @ image::ImageError::NotDataUrl) => return Err(error.to_string()),
+                Err(image::ImageError::TooLarge) => format!(
+                    "[Image not sent because it exceeds the {} MiB per-image limit.]",
+                    image::MAX_IMAGE_BYTES / (1024 * 1024)
+                ),
+                Err(image::ImageError::Mismatch(mime)) => {
+                    format!("[Image not sent because its signature does not match {mime}.]")
+                }
+                Err(error) => format!("[Image not sent because {error}.]"),
+            };
+            *part = ContentPartWire::Text { text };
+        }
+    }
+    Ok(())
 }
 
 /// Narrows a message from `chat::history` to what Messages can carry.
@@ -126,17 +226,17 @@ fn narrow(message: &mut Value) {
 
 /// Collects answer text. Thinking is not forwarded to the client.
 #[derive(Default)]
-struct Answer(Vec<String>);
+struct Answer(Vec<(u32, String)>);
 
 impl ProviderOutputSink for Answer {
     fn append<'a>(
         &'a mut self,
         kind: IntermediateOutputKind,
-        _part: (u32, u32),
+        (_, block): (u32, u32),
         text: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), OutputSinkError>> + 'a>> {
         if kind == IntermediateOutputKind::Progress {
-            self.0.push(text.to_owned());
+            self.0.push((block, text.to_owned()));
         }
         Box::pin(async { Ok(()) })
     }
@@ -184,8 +284,12 @@ impl MessagesStream {
             }
             events.extend(std::iter::from_fn(|| self.response.start()));
         }
-        for text in answer.0 {
-            events.extend(self.response.text(&text)?);
+        // A call is only safe to publish at message_stop. The parser retains
+        // the blocks following it, so defer that suffix to keep output order.
+        if self.upstream.calls.is_empty() {
+            for (block, text) in answer.0 {
+                events.extend(self.response.text(block, &text)?);
+            }
         }
         let (progress, ended) = match outcome {
             Event::Ignore => (false, false),
@@ -206,20 +310,49 @@ impl MessagesStream {
         self.response.report(&self.upstream.usage);
         let failure = self.upstream.stop_failure();
         let (reason, raw) = self.upstream.reason.as_ref().ok_or(INVALID_STREAM)?;
+        let calls = self
+            .response
+            .checked_calls(*reason, std::mem::take(&mut self.upstream.calls))?;
+        if let Some(message) = self.response.schema_error(&calls) {
+            return Ok(self.response.fail("invalid_tool_arguments", &message));
+        }
+        let mut calls = calls.into_iter();
+        let mut events = Vec::new();
+        for (index, block) in self
+            .upstream
+            .blocks
+            .iter()
+            .enumerate()
+            .skip_while(|(_, block)| block["type"] != "tool_use")
+        {
+            match block["type"].as_str() {
+                Some("tool_use") => {
+                    // Truncated responses have no calls, and a serial request keeps only the first.
+                    if let Some(call) = calls.next() {
+                        events.extend(self.response.call(call)?);
+                    }
+                }
+                Some("text") => {
+                    let index = u32::try_from(index).map_err(|_| INVALID_STREAM)?;
+                    let text = block["text"].as_str().ok_or(INVALID_STREAM)?;
+                    events.extend(self.response.text(index, text)?);
+                }
+                _ => {}
+            }
+        }
         match reason {
             ChatFinishReason::Stop
             | ChatFinishReason::ToolCalls
             | ChatFinishReason::Length
             | ChatFinishReason::ContentFilter => {
-                let reason = *reason;
-                let calls = std::mem::take(&mut self.upstream.calls);
-                self.response.conclude(reason, calls)
+                events.extend(self.response.complete(*reason)?);
             }
             ChatFinishReason::Error | ChatFinishReason::Other => {
                 let message = failure.map(|failure| failure.message).unwrap_or_default();
-                Ok(self.response.fail(raw, &message))
+                events.extend(self.response.fail(raw, &message));
             }
         }
+        Ok(events)
     }
 }
 

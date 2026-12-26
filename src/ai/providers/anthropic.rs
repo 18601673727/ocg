@@ -16,6 +16,7 @@ use crate::db::entities::{
 
 pub(crate) const API_VERSION: &str = "2023-06-01";
 pub(crate) const MAX_TEMPERATURE: f64 = 1.0;
+pub(crate) const UNSUPPORTED_ROOT_KEYWORDS: [&str; 3] = ["oneOf", "anyOf", "allOf"];
 // Thinking counts toward this limit along with the answer.
 pub(crate) const DEFAULT_MAX_TOKENS: u32 = 32_000;
 // Compatible endpoints often have smaller windows and output limits.
@@ -104,21 +105,18 @@ pub(crate) fn request_body(
     conversation: &ChatConversation,
 ) -> Result<Value, ProviderExecutionError> {
     let mut body = messages_body(frozen, conversation)?;
-    if super::is_official_anthropic(&frozen.provider) {
-        body["cache_control"] = json!({"type": "ephemeral"});
-        if wants_thinking(frozen, &body["messages"]) {
-            // Compaction and tool or instruction changes edit what precedes earlier thinking.
-            body["thinking"] = json!({
-                "type": "adaptive",
-                "display": "summarized",
-                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
-            });
-        }
+    if super::is_official_anthropic(&frozen.provider) && wants_thinking(frozen, &body["messages"]) {
+        // Compaction and tool or instruction changes edit what precedes earlier thinking.
+        body["thinking"] = json!({
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        });
     }
     Ok(body)
 }
 
-/// The request without the caching and thinking settings that OCG's own Jobs add.
+/// The request without the thinking settings that OCG's own Jobs add.
 pub(crate) fn messages_body(
     frozen: &FrozenLlmConfig,
     conversation: &ChatConversation,
@@ -174,6 +172,9 @@ pub(crate) fn messages_body(
         "stream": true,
         "max_tokens": max_tokens(&frozen.provider, parameters),
     });
+    if super::is_official_anthropic(&frozen.provider) {
+        body["cache_control"] = json!({"type": "ephemeral"});
+    }
     if let Some(effort) = &parameters.reasoning_effort {
         body["output_config"] = json!({"effort": effort});
     }
@@ -199,7 +200,7 @@ pub(crate) fn messages_body(
                         .unwrap_or_else(|| json!({"type":"object"}));
                     // Messages rejects these combinators at the root. Admission still uses the full schema.
                     if let Some(object) = schema.as_object_mut() {
-                        for keyword in ["oneOf", "anyOf", "allOf"] {
+                        for keyword in UNSUPPORTED_ROOT_KEYWORDS {
                             object.remove(keyword);
                         }
                     }
@@ -243,46 +244,53 @@ fn wants_thinking(frozen: &FrozenLlmConfig, messages: &Value) -> bool {
             })
 }
 
+fn content_blocks(parts: &[ContentPartWire]) -> Result<Vec<Value>, ProviderExecutionError> {
+    let mut blocks = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            ContentPartWire::Text { text } => {
+                if !text.is_empty() {
+                    blocks.push(json!({"type":"text","text":text}));
+                }
+            }
+            ContentPartWire::ImageUrl { image_url } => {
+                let (media_type, data) = image_url
+                    .url
+                    .strip_prefix("data:")
+                    .and_then(|url| url.split_once(";base64,"))
+                    .ok_or_else(|| build("Anthropic images require a base64 data URL"))?;
+                blocks.push(json!({"type":"image", "source": {"type": "base64", "media_type": media_type, "data":data}}));
+            }
+        }
+    }
+    Ok(blocks)
+}
+
 fn message_blocks(message: &ChatMessage) -> Result<Vec<Value>, ProviderExecutionError> {
     if let Some(blocks) = &message.response_items {
         return Ok(blocks.clone());
     }
-    let mut blocks = Vec::new();
     if message.role == ChatRole::Tool {
-        let (Some(call_id), Some(MessageContentWire::Text(text))) =
-            (&message.tool_call_id, &message.content)
-        else {
-            return Err(build(
-                "Anthropic tool results require a tool call ID and text",
-            ));
+        let call_id = message
+            .tool_call_id
+            .as_deref()
+            .ok_or_else(|| build("Anthropic tool results require a tool call ID"))?;
+        let content = match &message.content {
+            Some(MessageContentWire::Text(text)) => json!(text),
+            Some(MessageContentWire::Parts(parts)) => Value::Array(content_blocks(parts)?),
+            None => return Err(build("Anthropic tool results require content")),
         };
-        blocks.push(json!({"type": "tool_result", "tool_use_id": call_id, "content": text}));
-        return Ok(blocks);
+        return Ok(vec![
+            json!({"type":"tool_result","tool_use_id":call_id,"content":content}),
+        ]);
     }
-    let text_block = |text: &str| json!({"type":"text","text":text});
-    match &message.content {
-        Some(MessageContentWire::Text(text)) if !text.is_empty() => blocks.push(text_block(text)),
-        Some(MessageContentWire::Parts(parts)) => {
-            for part in parts {
-                match part {
-                    ContentPartWire::Text { text } => {
-                        if !text.is_empty() {
-                            blocks.push(text_block(text));
-                        }
-                    }
-                    ContentPartWire::ImageUrl { image_url } => {
-                        let (media_type, data) = image_url
-                            .url
-                            .strip_prefix("data:")
-                            .and_then(|url| url.split_once(";base64,"))
-                            .ok_or_else(|| build("Anthropic images require a base64 data URL"))?;
-                        blocks.push(json!({"type":"image", "source": {"type": "base64", "media_type": media_type, "data":data}}));
-                    }
-                }
-            }
+    let mut blocks = match &message.content {
+        Some(MessageContentWire::Text(text)) if !text.is_empty() => {
+            vec![json!({"type":"text","text":text})]
         }
-        Some(MessageContentWire::Text(_)) | None => {}
-    }
+        Some(MessageContentWire::Parts(parts)) => content_blocks(parts)?,
+        Some(MessageContentWire::Text(_)) | None => Vec::new(),
+    };
     for call in message.tool_calls.iter().flatten() {
         let input = serde_json::from_str::<Value>(&call.function.arguments)
             .ok()

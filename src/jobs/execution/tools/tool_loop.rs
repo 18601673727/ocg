@@ -412,12 +412,15 @@ pub(crate) async fn answer_calls(
                 if let Some(starting) = &mut starting {
                     starting.admission_refused();
                 }
-                let requires_plan = matches!(
+                let can_plan_locally = matches!(
                     violation,
                     Violation::PlanRequired | Violation::PlanRequiredLowConfidence
                 );
-                if requires_plan || tools.unattended {
-                    let message = if requires_plan {
+                if can_plan_locally
+                    || matches!(violation, Violation::DelegationRequired)
+                    || tools.unattended
+                {
+                    let message = if can_plan_locally {
                         format!(
                             "{violation}. Submit job_plan before retrying side-effecting tools. To do the work yourself, submit exactly one step without route."
                         )

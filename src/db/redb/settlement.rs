@@ -3,7 +3,7 @@ use crate::db::entities::{
     Actor, AppendedOutput, DependencyCondition, DependencyState, ExecutionEventKind,
     FrozenConfiguration, FrozenExecutionConfig, JobId, JobSpec, MutableJobInput, MutableJobPhase,
     Origin, OutcomeCause, OutcomeKind, OutcomeRecord, OutputKind, ProjectId, RecordRef, Recurrence,
-    RecurrenceHalt, RecurrencePhase, ToolCallRef, ToolDecision, ToolOutcome, Violation,
+    RecurrenceHalt, RecurrencePhase, ToolCallRef, ToolOutcome, Violation,
 };
 use crate::db::redb::batch::{
     Batch, BatchError, BatchFailure, BatchOutcome, Commit, Failure, run_batch_declinable,
@@ -570,6 +570,20 @@ impl Batch {
         let Some(project_id) = parent.project else {
             return Ok(None);
         };
+        // A retry keeps child provenance on the original turn, even after multiple retries.
+        let original = if let Some(retry) = &job.retry {
+            let Some(turn) = self.mutable_job(retry.original)? else {
+                return self.corrupted("retry source missing".into());
+            };
+            super::jobs::validate_retry_source(job, &turn)?;
+            Some(turn)
+        } else {
+            None
+        };
+        let source = original.as_ref().unwrap_or(job);
+        if !source.child_results.is_empty() || source.child_notice.is_some() {
+            return Ok(None);
+        }
         if let Origin::Agent { call: opened } = parent.origin
             && self
                 .tool_evidence(opened)?
@@ -721,21 +735,43 @@ impl Batch {
         &mut self,
         call: ToolCallRef,
     ) -> Result<(), BatchError> {
+        let Some(job) = self.mutable_job(call.job)? else {
+            return Ok(());
+        };
+        let Some(requirement) = self.planning_requirement(&job)? else {
+            return Ok(());
+        };
+        // apply_job_tool checks delegation before completing a local plan.
+        // A child slot becoming free later must not invalidate that decision.
+        if self.previous_tool_evidence(call)?.iter().any(|previous| {
+            previous.name == "job_plan"
+                && previous.admission().is_some()
+                && matches!(
+                    previous.outcome.as_ref().map(|outcome| &outcome.fact),
+                    Some(ToolOutcome::Completed { .. })
+                )
+        }) {
+            return Ok(());
+        }
+        self.reject(requirement)
+    }
+
+    pub(super) fn planning_requirement(
+        &mut self,
+        job: &crate::db::entities::MutableJob,
+    ) -> Result<Option<Violation>, BatchError> {
         use crate::db::entities::{
             DecisionAnswer, DecisionOutcome, DecisionResult, MutableFrozenConfiguration,
             MutableJobContent,
         };
-        let Some(job) = self.mutable_job(call.job)? else {
-            return Ok(());
-        };
         let Some(MutableFrozenConfiguration::Generative(generative)) = &job.frozen else {
-            return Ok(());
+            return Ok(None);
         };
         let parent = self.require_mutable_conversation(job.parent_id)?;
-        let Some((_, _, policy)) = self.planning_policy_for(&parent, &job, generative)? else {
-            return Ok(());
+        let Some((_, _, policy)) = self.planning_policy_for(&parent, job, generative)? else {
+            return Ok(None);
         };
-        let target_str = call.job.get().to_string();
+        let target_str = job.id.get().to_string();
         let dec_job_id = self.step(|tx| {
             let children = tx.open_table(CHILDREN)?;
             let jobs = tx.open_table(JOBS)?;
@@ -803,28 +839,17 @@ impl Batch {
                 "planning decision outcome unusable; side-effecting tool refused",
             ));
         };
-        let has_plan = self.previous_tool_evidence(call)?.iter().any(|prev| {
-            prev.name == "job_plan"
-                && matches!(prev.decision.fact, ToolDecision::Admitted(_))
-                && !prev.outcome.as_ref().is_some_and(|o| {
-                    matches!(
-                        o.fact,
-                        ToolOutcome::NotApplied { .. } | ToolOutcome::NotInvoked { .. }
-                    )
-                })
-        });
-        if has_plan {
-            return Ok(());
+        let below_threshold = match confidence {
+            Some(conf) => conf.value * 1000.0 < f64::from(policy.minimum_confidence_millis),
+            None => selected == "delegated" && policy.minimum_confidence_millis > 0,
+        };
+        if below_threshold {
+            return Ok(Some(Violation::PlanRequiredLowConfidence));
         }
-        if let Some(conf) = confidence
-            && (conf.value * 1000.0) < f64::from(policy.minimum_confidence_millis)
-        {
-            return self.reject(Violation::PlanRequiredLowConfidence);
+        if selected == "delegated" && self.can_delegate_and_report(job.parent_id)? {
+            return Ok(Some(Violation::DelegationRequired));
         }
-        if selected == "direct" {
-            return Ok(());
-        }
-        self.reject(Violation::PlanRequired)
+        Ok((selected != "direct").then_some(Violation::PlanRequired))
     }
 
     pub(super) fn put_recurrence(

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::{Result, Tool};
-use crate::ai::providers::openai_compatible::ToolCallAssembler;
+use crate::ai::providers::openai_compatible::{CompletedToolCall, ToolCallAssembler, admission};
 use crate::db::entities::{ChatFinishReason, NormalizedUsage, Timestamp};
 
 const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
@@ -17,6 +17,7 @@ enum PartKind {
 
 struct Part {
     kind: PartKind,
+    block: u32,
     id: String,
     text: String,
 }
@@ -155,7 +156,13 @@ impl ResponseStream {
         self.output.push(item);
     }
 
-    fn append(&mut self, kind: PartKind, delta: &Value, events: &mut Vec<Value>) -> Result<()> {
+    fn append(
+        &mut self,
+        kind: PartKind,
+        block: u32,
+        delta: &Value,
+        events: &mut Vec<Value>,
+    ) -> Result<()> {
         if delta.is_null() {
             return Ok(());
         }
@@ -167,13 +174,18 @@ impl ResponseStream {
         if self.text_bytes > MAX_TEXT_BYTES {
             return Err("provider response exceeded the gateway output limit");
         }
-        if self.part.as_ref().is_none_or(|part| part.kind != kind) {
+        if self
+            .part
+            .as_ref()
+            .is_none_or(|part| part.kind != kind || part.block != block)
+        {
             self.close_part(events, "completed");
             if self.output.len() >= 256 {
                 return Err("provider emitted too many response items");
             }
             let part = Part {
                 kind,
+                block,
                 id: id(if kind == PartKind::Reasoning {
                     "rs"
                 } else {
@@ -202,9 +214,9 @@ impl ResponseStream {
         self.response_id = id.to_owned();
     }
 
-    pub(in super::super) fn text(&mut self, delta: &str) -> Result<Vec<Value>> {
+    pub(in super::super) fn text(&mut self, block: u32, delta: &str) -> Result<Vec<Value>> {
         let mut events = Vec::new();
-        self.append(PartKind::Text, &json!(delta), &mut events)?;
+        self.append(PartKind::Text, block, &json!(delta), &mut events)?;
         Ok(self.number(events))
     }
 
@@ -220,17 +232,6 @@ impl ResponseStream {
                 "cache_write_tokens":usage.cache_write_tokens.unwrap_or(0)
             },
             "output_tokens_details":{"reasoning_tokens":usage.reasoning_tokens.unwrap_or(0)}});
-    }
-
-    /// Finishes a response whose stop reason and tool calls another protocol collected.
-    pub(in super::super) fn conclude(
-        &mut self,
-        reason: ChatFinishReason,
-        calls: ToolCallAssembler,
-    ) -> Result<Vec<Value>> {
-        self.finish_reason = Some(reason);
-        self.calls = calls;
-        self.finish()
     }
 
     pub(in super::super) fn fail(&mut self, code: &str, message: &str) -> Vec<Value> {
@@ -295,11 +296,12 @@ impl ResponseStream {
         let mut events = Vec::new();
         self.append(
             PartKind::Reasoning,
+            0,
             &delta["reasoning_content"],
             &mut events,
         )?;
-        self.append(PartKind::Text, &delta["content"], &mut events)?;
-        self.append(PartKind::Refusal, &delta["refusal"], &mut events)?;
+        self.append(PartKind::Text, 0, &delta["content"], &mut events)?;
+        self.append(PartKind::Refusal, 0, &delta["refusal"], &mut events)?;
         let prior_tool_bytes = self.calls.bytes();
         self.calls
             .apply(&delta["tool_calls"])
@@ -324,6 +326,104 @@ impl ResponseStream {
             .finish_reason
             .take()
             .ok_or("provider stream ended without a finish reason")?;
+        let calls = std::mem::take(&mut self.calls);
+        let mut events = Vec::new();
+        for call in self.checked_calls(reason, calls)? {
+            events.extend(self.call(call)?);
+        }
+        events.extend(self.complete(reason)?);
+        Ok(events)
+    }
+
+    pub(in super::super) fn checked_calls(
+        &self,
+        reason: ChatFinishReason,
+        calls: ToolCallAssembler,
+    ) -> Result<Vec<CompletedToolCall>> {
+        if !matches!(reason, ChatFinishReason::Stop | ChatFinishReason::ToolCalls) {
+            return Ok(Vec::new());
+        }
+        let (mut calls, refused) = calls
+            .finish(Some(reason))
+            .map_err(|_| "provider tool call was incomplete")?;
+        if self.tool_choice == "none" && !calls.is_empty() {
+            return Err("provider returned a call despite tool_choice=none");
+        }
+        if !self.parallel_tool_calls {
+            calls.truncate(1);
+        }
+        if refused
+            .iter()
+            .any(|error| calls.iter().any(|call| error.index == Some(call.index)))
+        {
+            return Err("provider returned invalid function arguments");
+        }
+        Ok(calls)
+    }
+
+    pub(in super::super) fn schema_error(&self, calls: &[CompletedToolCall]) -> Option<String> {
+        calls.iter().find_map(|call| {
+            let tool = self.names.get(&call.name)?;
+            let validator = tool.validator.as_ref()?;
+            admission::admit_arguments(call.index, &tool.name, &call.arguments, validator)
+                .err()
+                .map(|_| {
+                    format!(
+                        "Provider arguments violate the parameter schema for tool {}",
+                        tool.name
+                    )
+                })
+        })
+    }
+
+    pub(in super::super) fn call(&mut self, call: CompletedToolCall) -> Result<Vec<Value>> {
+        let mut events = Vec::new();
+        self.close_part(&mut events, "completed");
+        if self.output.len() >= 256 {
+            return Err("provider emitted too many response items");
+        }
+        let tool = self
+            .names
+            .get(&call.name)
+            .ok_or("provider selected a tool that was not offered")?;
+        let index = self.output.len();
+        let (kind, field, prefix, arg) = if tool.custom {
+            let object: Value = serde_json::from_str(&call.arguments)
+                .map_err(|_| "invalid custom tool arguments")?;
+            let input = object["input"]
+                .as_str()
+                .ok_or("custom tool requires a string input")?
+                .to_owned();
+            (
+                "custom_tool_call",
+                "input",
+                "response.custom_tool_call_input",
+                input,
+            )
+        } else {
+            (
+                "function_call",
+                "arguments",
+                "response.function_call_arguments",
+                call.arguments,
+            )
+        };
+        let item_id = id(if tool.custom { "ctc" } else { "fc" });
+        let mut item = json!({"type":kind,"id":item_id,"call_id":call.id,"name":tool.name,"status":"in_progress",field:""});
+        if let Some(namespace) = &tool.namespace {
+            item["namespace"] = json!(namespace);
+        }
+        events.push(json!({"type":"response.output_item.added","output_index":index,"item":item}));
+        events.push(json!({"type":format!("{prefix}.delta"),"item_id":item_id,"output_index":index,"delta":arg}));
+        events.push(json!({"type":format!("{prefix}.done"),"item_id":item_id,"output_index":index,field:arg,"name":tool.name}));
+        item[field] = Value::String(arg);
+        item["status"] = json!("completed");
+        events.push(json!({"type":"response.output_item.done","output_index":index,"item":item}));
+        self.output.push(item);
+        Ok(self.number(events))
+    }
+
+    pub(in super::super) fn complete(&mut self, reason: ChatFinishReason) -> Result<Vec<Value>> {
         let incomplete = match reason {
             ChatFinishReason::Length => Some("max_output_tokens"),
             ChatFinishReason::ContentFilter => Some("content_filter"),
@@ -339,58 +439,6 @@ impl ResponseStream {
         };
         let mut events = Vec::new();
         self.close_part(&mut events, status);
-        if incomplete.is_none() {
-            let (calls, refused) = std::mem::take(&mut self.calls)
-                .finish(Some(reason))
-                .map_err(|_| "provider tool call was incomplete")?;
-            if !refused.is_empty() {
-                return Err("provider returned invalid function arguments");
-            }
-            for call in calls {
-                let tool = self
-                    .names
-                    .get(&call.name)
-                    .ok_or("provider selected a tool that was not offered")?;
-                let index = self.output.len();
-                let (kind, field, prefix, arg) = if tool.custom {
-                    let object: Value = serde_json::from_str(&call.arguments)
-                        .map_err(|_| "invalid custom tool arguments")?;
-                    let input = object["input"]
-                        .as_str()
-                        .ok_or("custom tool requires a string input")?
-                        .to_owned();
-                    (
-                        "custom_tool_call",
-                        "input",
-                        "response.custom_tool_call_input",
-                        input,
-                    )
-                } else {
-                    (
-                        "function_call",
-                        "arguments",
-                        "response.function_call_arguments",
-                        call.arguments,
-                    )
-                };
-                let item_id = id(if tool.custom { "ctc" } else { "fc" });
-                let mut item = json!({"type":kind,"id":item_id,"call_id":call.id,"name":tool.name,"status":"in_progress",field:""});
-                if let Some(namespace) = &tool.namespace {
-                    item["namespace"] = json!(namespace);
-                }
-                events.push(
-                    json!({"type":"response.output_item.added","output_index":index,"item":item}),
-                );
-                events.push(json!({"type":format!("{prefix}.delta"),"item_id":item_id,"output_index":index,"delta":arg}));
-                events.push(json!({"type":format!("{prefix}.done"),"item_id":item_id,"output_index":index,field:arg,"name":tool.name}));
-                item[field] = Value::String(arg);
-                item["status"] = json!("completed");
-                events.push(
-                    json!({"type":"response.output_item.done","output_index":index,"item":item}),
-                );
-                self.output.push(item);
-            }
-        }
         let mut response = self.response(status, &self.output);
         if let Some(reason) = incomplete {
             response["incomplete_details"] = json!({"reason":reason});

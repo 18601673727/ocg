@@ -803,10 +803,15 @@ fn not_admitted(error: &DatabaseError) -> Refusal {
                 "job_plan",
                 "project decision policy requires job_plan before side-effecting tools",
             ),
+            Violation::DelegationRequired => Refusal::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "job_plan",
+                "project decision policy requires delegation through job_plan",
+            ),
             Violation::PlanRequiredLowConfidence => Refusal::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "job_plan",
-                "planning decision confidence below policy minimum; call job_plan first",
+                "planning decision confidence is missing or below the policy minimum. Call job_plan first",
             ),
             Violation::NotFound(_) => Refusal::new(
                 StatusCode::NOT_FOUND,

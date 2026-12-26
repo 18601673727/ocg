@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use aws_lc_rs::digest::{SHA256, digest};
+use jsonschema::Validator;
 use serde_json::{Value, json};
 
+use crate::ai::providers::openai_compatible::admission;
 use crate::db::entities::is_function_name;
 
 mod stream;
@@ -14,6 +17,7 @@ struct Tool {
     name: String,
     namespace: Option<String>,
     custom: bool,
+    validator: Option<Arc<Validator>>,
 }
 
 fn required<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -108,6 +112,7 @@ fn functions<'a>(
                             name: name.to_owned(),
                             namespace: namespace.map(str::to_owned),
                             custom,
+                            validator: None,
                         },
                     )
                     .is_some()
@@ -126,7 +131,7 @@ fn functions<'a>(
     Ok(response_tools)
 }
 
-fn message_content(content: &Value, role: &str) -> Result<Value> {
+fn message_content(content: &Value, role: &str, tool_images: bool) -> Result<Value> {
     if content.is_string() {
         return Ok(content.clone());
     }
@@ -142,7 +147,7 @@ fn message_content(content: &Value, role: &str) -> Result<Value> {
             "refusal" if role == "assistant" => {
                 json!({"type":"refusal","refusal":required(part,"refusal")?})
             }
-            "input_image" if role == "user" => {
+            "input_image" if role == "user" || (role == "tool" && tool_images) => {
                 let mut image = json!({"url":required(part,"image_url")?});
                 if !part["detail"].is_null() {
                     image["detail"] = json!(part["detail"].as_str().ok_or("invalid image detail")?);
@@ -185,7 +190,31 @@ fn flush_calls(messages: &mut Vec<Value>, calls: &mut Vec<Value>, reasoning: &mu
     messages.push(assistant);
 }
 
-pub(super) fn history(body: &Value) -> Result<Vec<Value>> {
+pub(super) enum HistoryFormat {
+    Chat,
+    Messages { tool_images: bool },
+}
+
+fn append_assistant_content(previous: &mut Value, next: Value) {
+    if let (Value::String(text), Value::String(more)) = (&mut *previous, &next) {
+        if !text.is_empty() && !more.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(more);
+        return;
+    }
+    // Assistant refusals use content parts even when adjacent text is a string.
+    let parts = |content| match content {
+        Value::Array(parts) => parts,
+        text => vec![json!({"type":"text","text":text})],
+    };
+    let mut combined = parts(previous.take());
+    combined.extend(parts(next));
+    *previous = Value::Array(combined);
+}
+
+pub(super) fn history(body: &Value, format: HistoryFormat) -> Result<Vec<Value>> {
+    let tool_images = matches!(format, HistoryFormat::Messages { tool_images: true });
     let mut messages = Vec::new();
     if let Some(instructions) = body["instructions"].as_str() {
         messages.push(json!({"role":"system","content":instructions}));
@@ -211,7 +240,14 @@ pub(super) fn history(body: &Value) -> Result<Vec<Value>> {
             calls.push(json!({"id":required(item,"call_id")?,"type":"function","function":{"name":alias,"arguments":arguments}}));
             continue;
         }
-        flush_calls(&mut messages, &mut calls, &mut reasoning);
+        // Chat requires the results immediately after a single assistant turn.
+        // Messages can replay the original interleaving of text and tool blocks.
+        let pending = matches!(format, HistoryFormat::Chat)
+            && !calls.is_empty()
+            && (kind == "reasoning" || (kind == "message" && item["role"] == "assistant"));
+        if !pending {
+            flush_calls(&mut messages, &mut calls, &mut reasoning);
+        }
         match kind {
             "message" => {
                 let role = match required(item, "role")? {
@@ -220,8 +256,15 @@ pub(super) fn history(body: &Value) -> Result<Vec<Value>> {
                     "user" => "user",
                     _ => return Err("unsupported Responses message role"),
                 };
-                let mut message =
-                    json!({"role":role,"content":message_content(&item["content"],role)?});
+                let content = message_content(&item["content"], role, tool_images)?;
+                if pending
+                    && let Some(previous) = messages.last_mut()
+                    && previous["role"] == "assistant"
+                {
+                    append_assistant_content(&mut previous["content"], content);
+                    continue;
+                }
+                let mut message = json!({"role":role,"content":content});
                 if role == "assistant" && !reasoning.is_empty() {
                     message["reasoning_content"] = json!(std::mem::take(&mut reasoning));
                 } else if role != "assistant" {
@@ -230,7 +273,7 @@ pub(super) fn history(body: &Value) -> Result<Vec<Value>> {
                 messages.push(message);
             }
             "function_call_output" | "custom_tool_call_output" => {
-                let output = message_content(&item["output"], "tool")?;
+                let output = message_content(&item["output"], "tool", tool_images)?;
                 messages.push(json!({"role":"tool","tool_call_id":required(item,"call_id")?,"content":output}));
             }
             "reasoning" => {
@@ -286,6 +329,33 @@ impl Offer {
         })
     }
 
+    pub(super) fn enforce_schema(
+        &mut self,
+        name: &str,
+        schema: &Value,
+    ) -> std::result::Result<(), String> {
+        let tool = self
+            .names
+            .get_mut(name)
+            .ok_or_else(|| format!("Unknown function {name}"))?;
+        // Gateway clients can use older drafts and extension keywords. Never
+        // load references from outside the request or relax OCG Job admission.
+        tool.validator = admission::compile_parameters(schema).ok().or_else(|| {
+            jsonschema::options()
+                .offline()
+                .should_validate_formats(true)
+                .should_ignore_unknown_formats(true)
+                .with_pattern_options(jsonschema::PatternOptions::regex())
+                .build(schema)
+                .ok()
+                .map(Arc::new)
+        });
+        if tool.validator.is_none() {
+            log::debug!("Skipping unsupported gateway parameter schema for tool {name}");
+        }
+        Ok(())
+    }
+
     /// The Responses events for this request, reporting its model and tool settings.
     pub(super) fn into_stream(self, body: &Value) -> Result<ResponseStream> {
         let parallel_tool_calls = !self.response_tools.is_empty()
@@ -316,7 +386,7 @@ pub(super) fn request(
     let mut offer = Offer::new(body, supports_tools)?;
     let declarations = std::mem::take(&mut offer.declarations);
     let names = &offer.names;
-    let mut request = json!({"model":model,"messages":history(body)?,"stream":true,"stream_options":{"include_usage":true}});
+    let mut request = json!({"model":model,"messages":history(body, HistoryFormat::Chat)?,"stream":true,"stream_options":{"include_usage":true}});
     if !declarations.is_empty() {
         request["tools"] = Value::Array(declarations);
         if let Some(value) = body.get("parallel_tool_calls") {
