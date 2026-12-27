@@ -176,7 +176,7 @@ pub(crate) fn messages_body(
         body["cache_control"] = json!({"type": "ephemeral"});
     }
     if let Some(effort) = &parameters.reasoning_effort {
-        body["output_config"] = json!({"effort": effort});
+        body["output_config"]["effort"] = json!(effort);
     }
     if !system.is_empty() {
         body["system"] = Value::String(system.join("\n\n"));
@@ -392,6 +392,9 @@ impl<'a> Stream<'a> {
                     message.push_str(&format!(": {explanation}"));
                 }
                 message
+            }
+            ChatFinishReason::Error if raw == "schema_enforcement_failed" => {
+                "the provider could not enforce the requested schema".to_owned()
             }
             ChatFinishReason::Error | ChatFinishReason::Other => {
                 format!("the provider ended the response with an unknown stop reason: {raw}")
@@ -656,6 +659,7 @@ impl<'a> Stream<'a> {
             "tool_use" => ChatFinishReason::ToolCalls,
             "max_tokens" | "model_context_window_exceeded" => ChatFinishReason::Length,
             "refusal" => ChatFinishReason::ContentFilter,
+            "schema_enforcement_failed" => ChatFinishReason::Error,
             _ => ChatFinishReason::Other,
         };
         if !self.calls.is_empty() && reason == ChatFinishReason::Stop {

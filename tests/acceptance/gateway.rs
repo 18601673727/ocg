@@ -68,28 +68,76 @@ fn stop(reason: &str) -> Vec<Value> {
     ]
 }
 
+fn report_schema() -> Value {
+    fn object(properties: Value) -> Value {
+        let mut required: Vec<_> = properties.as_object().unwrap().keys().collect();
+        // Keep required keys sorted regardless of serde_json's preserve_order feature.
+        required.sort_unstable();
+        json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
+    }
+    let section = object(
+        json!({"title":{"type":"string"},"notes":{"type":"array","items":{"type":"string"}}}),
+    );
+    let sections = json!({"type":"array","items":section});
+    let issue = object(json!({
+        "kind":{"type":"string","enum":["layout","spelling","grammar","links","images","other"]},
+        "problem":section,"suggestion":section
+    }));
+    let task = object(json!({
+        "id":{"type":"string"},"priority":{"type":"integer","enum":[1,2,3]},
+        "goal":section,"steps":section,"result":section
+    }));
+    object(json!({
+        "summary":section,"scope":section,"audience":section,"style":section,
+        "highlights":sections,"comments":sections,"issues":{"type":"array","items":issue},
+        "conclusion":section,"tasks":{"type":"array","items":task},"appendices":sections
+    }))
+}
+
+fn report() -> Value {
+    let section = json!({"title":"示例章节","notes":["Check headings"]});
+    let tasks = [1, 2, 3].map(|priority| {
+        json!({"id":format!("task-{priority}"),"priority":priority,
+            "goal":section,"steps":section,"result":section})
+    });
+    json!({
+        "summary":section,"scope":section,"audience":section,"style":section,
+        "highlights":[section],"comments":[section],"issues":[],
+        "conclusion":section,"tasks":tasks,"appendices":[section]
+    })
+}
+
 /// The provider's reply for the case named in the first user message.
 fn script(case: &str, offered: &str) -> Vec<Value> {
     let mut events = vec![start(&format!("msg_{case}")), json!({"type":"ping"})];
     match case {
+        "report" => {
+            events.extend(thinking(0));
+            events.extend(text(1, &[&report().to_string()]));
+            events.extend(stop("end_turn"));
+        }
+        "report_refusal" | "report_max_tokens" | "report_schema_enforcement_failed" => {
+            events.extend(text(0, &["{\"summary\":"]));
+            events.extend(stop(case.strip_prefix("report_").unwrap()));
+        }
         "text" => {
             events.extend(thinking(0));
             events.extend(text(1, &["Hello", " world"]));
             events.extend(stop("end_turn"));
         }
         "one_tool" => {
-            events.extend(tool(0, "toolu_1", offered, &["{\"symbol\":", "\"BTC\"}"]));
+            events.extend(tool(0, "toolu_1", offered, &["{\"sku\":", "\"A12\"}"]));
             events.extend(stop("tool_use"));
         }
         "two_tools" => {
             events.extend(text(0, &["Looking"]));
-            events.extend(tool(1, "toolu_1", offered, &["{\"symbol\":\"BTC\"}"]));
+            events.extend(tool(1, "toolu_1", offered, &["{\"sku\":\"A12\"}"]));
             events.extend(tool(2, "toolu_2", offered, &[]));
             events.extend(stop("tool_use"));
         }
         "max_tokens" | "model_context_window_exceeded" => {
             events.extend(text(0, &["Partial"]));
-            events.extend(tool(1, "toolu_1", offered, &["{\"symbol\":"]));
+            events.extend(tool(1, "toolu_1", offered, &["{\"sku\":"]));
             events.extend(stop(case));
         }
         "refusal" => {
@@ -201,12 +249,12 @@ async fn model(api: &Api, endpoint: &str, protocol: &str, name: &str, parameters
 fn user(text: &str) -> Value {
     json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})
 }
-fn market() -> Value {
-    json!({"type":"function","name":"market.price","description":"Price","strict":true,
-        "parameters":{"type":"object","properties":{"symbol":{"type":"string"}},"anyOf":[{}]}})
+fn inventory() -> Value {
+    json!({"type":"function","name":"inventory.count","description":"Count","strict":true,
+        "parameters":{"type":"object","properties":{"sku":{"type":"string"}},"anyOf":[{}]}})
 }
 fn ask(alias: &str, case: &str) -> Value {
-    json!({"model":alias,"stream":true,"input":[user(&format!("case:{case}"))],"tools":[market()]})
+    json!({"model":alias,"stream":true,"input":[user(&format!("case:{case}"))],"tools":[inventory()]})
 }
 
 fn events(body: &str) -> Vec<Value> {
@@ -235,6 +283,70 @@ fn output_types(response: &Value) -> Vec<&str> {
         .iter()
         .map(|item| item["type"].as_str().unwrap())
         .collect()
+}
+
+async fn structured_output(api: &Api, open: &str, pinned: &str, seen: &Seen) {
+    let schema = report_schema();
+    let format = json!({"type":"json_schema","schema":schema});
+    let mut request = json!({
+        "model":open,"stream":true,"store":false,"instructions":"Generate a report.",
+        "input":"case:report","max_output_tokens":6200,
+        "text":{"format":{"type":"json_schema","name":"review_report","strict":true,"schema":schema}}
+    });
+    let last = || seen.lock().unwrap().last().unwrap().0.clone();
+    let events = answer(api, &request).await;
+    let sent = last();
+    assert_eq!(sent["max_tokens"], 6200);
+    assert_eq!(sent["output_config"], json!({"format":format}));
+    assert!(sent.get("text").is_none());
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
+    let response = terminal(&events);
+    assert_eq!(response["status"], "completed");
+    assert_eq!(output_types(response), ["message"]);
+    let part = &response["output"][0]["content"][0];
+    assert_eq!(part["type"], "output_text");
+    let parsed: Value = serde_json::from_str(part["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed, report());
+    assert!(
+        jsonschema::options()
+            .offline()
+            .build(&schema)
+            .unwrap()
+            .is_valid(&parsed)
+    );
+
+    request["reasoning"] = json!({"effort":"high"});
+    for (model, effort) in [(pinned, "low"), (open, "high")] {
+        request["model"] = json!(model);
+        answer(api, &request).await;
+        assert_eq!(
+            last()["output_config"],
+            json!({"format":format,"effort":effort})
+        );
+    }
+
+    for (reason, status, detail) in [
+        ("refusal", "incomplete", "content_filter"),
+        ("max_tokens", "incomplete", "max_output_tokens"),
+        (
+            "schema_enforcement_failed",
+            "failed",
+            "schema_enforcement_failed",
+        ),
+    ] {
+        request["input"] = json!(format!("case:report_{reason}"));
+        let events = answer(api, &request).await;
+        assert!(!kinds(&events).contains(&"response.completed"), "{reason}");
+        assert_eq!(events.last().unwrap()["type"], format!("response.{status}"));
+        let response = terminal(&events);
+        assert_eq!(response["status"], status);
+        assert_eq!(response["usage"]["output_tokens"], 7);
+        if status == "failed" {
+            assert_eq!(response["error"]["code"], detail);
+        } else {
+            assert_eq!(response["incomplete_details"]["reason"], detail);
+        }
+    }
 }
 
 #[test]
@@ -345,7 +457,7 @@ fn responses_requests_are_served_by_a_messages_provider() {
         for absent in ["thinking", "cache_control", "temperature", "top_p"] {
             assert!(sent.get(absent).is_none(), "{absent}: {sent}");
         }
-        assert_eq!(sent["tools"][0]["description"], "Price");
+        assert_eq!(sent["tools"][0]["description"], "Count");
         assert!(sent["tools"][0].get("strict").is_none());
         assert!(sent["tools"][0]["input_schema"].get("anyOf").is_none());
         let header = |name: &str| {
@@ -367,17 +479,18 @@ fn responses_requests_are_served_by_a_messages_provider() {
         answer(&api, &request).await;
         assert_eq!(last().0["max_tokens"], 16_384);
         assert_eq!(last().0["output_config"], json!({"effort":"high"}));
+        structured_output(&api, &open, &pinned, &seen).await;
 
         // One tool call, under the provider's safe alias and the client's own name.
         let events = answer(&api, &ask(&pinned, "one_tool")).await;
         let alias = last().0["tools"][0]["name"].as_str().unwrap().to_owned();
-        assert!(alias.starts_with("ocg_market_price_"), "{alias}");
+        assert!(alias.starts_with("ocg_inventory_count_"), "{alias}");
         let response = terminal(&events);
         assert_eq!(response["status"], "completed");
         assert_eq!(output_types(response), ["function_call"]);
-        assert_eq!(response["output"][0]["name"], "market.price");
+        assert_eq!(response["output"][0]["name"], "inventory.count");
         assert_eq!(response["output"][0]["call_id"], "toolu_1");
-        assert_eq!(response["output"][0]["arguments"], "{\"symbol\":\"BTC\"}");
+        assert_eq!(response["output"][0]["arguments"], "{\"sku\":\"A12\"}");
         assert!(kinds(&events).contains(&"response.function_call_arguments.done"));
 
         // Text and two calls; a call without input has an empty object.
@@ -390,14 +503,14 @@ fn responses_requests_are_served_by_a_messages_provider() {
         assert_eq!(response["output"][2]["arguments"], "{}");
 
         // The results return in one user turn, ahead of anything else the user says.
-        let call = |id: &str, arguments: &str| json!({"type":"function_call","call_id":id,"name":"market.price","arguments":arguments});
+        let call = |id: &str, arguments: &str| json!({"type":"function_call","call_id":id,"name":"inventory.count","arguments":arguments});
         let result = |id: &str, output: &str| json!({"type":"function_call_output","call_id":id,"output":output});
         let mut request = ask(&pinned, "results");
         request["input"] = json!([
             user("case:results"),
             {"type":"reasoning","content":[{"type":"reasoning_text","text":"dropped"}]},
             {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looking"}]},
-            call("toolu_1", "{\"symbol\":\"BTC\"}"), call("toolu_2", "{}"),
+            call("toolu_1", "{\"sku\":\"A12\"}"), call("toolu_2", "{}"),
             result("toolu_1", "100"), result("toolu_2", ""),
             user("and then?"),
         ]);
@@ -413,7 +526,7 @@ fn responses_requests_are_served_by_a_messages_provider() {
             json!([
                 {"role":"user","content":[block("case:results")]},
                 {"role":"assistant","content":[block("Looking"),
-                    {"type":"tool_use","id":"toolu_1","name":alias,"input":{"symbol":"BTC"}},
+                    {"type":"tool_use","id":"toolu_1","name":alias,"input":{"sku":"A12"}},
                     {"type":"tool_use","id":"toolu_2","name":alias,"input":{}}]},
                 {"role":"user","content":[
                     {"type":"tool_result","tool_use_id":"toolu_1","content":"100"},
@@ -521,11 +634,23 @@ fn responses_requests_are_served_by_a_messages_provider() {
             request
         };
         for request in [
+            with(&open, "text", json!({"format":{"type":"json_object"}})),
+            with(&open, "text", json!({"format":{"type":"xml"}})),
+            with(
+                &open,
+                "text",
+                json!({"format":{"type":"json_schema","name":"x","strict":true}}),
+            ),
+            with(
+                &open,
+                "text",
+                json!({"format":{"type":"json_schema","name":"x","strict":true,"schema":[]}}),
+            ),
             with(&pinned, "tool_choice", json!("required")),
             with(
                 &pinned,
                 "tool_choice",
-                json!({"type":"function","name":"market.price"}),
+                json!({"type":"function","name":"inventory.count"}),
             ),
             with(
                 &pinned,

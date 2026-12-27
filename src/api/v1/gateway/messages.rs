@@ -24,9 +24,17 @@ pub(super) fn request(
     llm: &FrozenLlmConfig,
     supports_tools: bool,
 ) -> Result<(Value, MessagesStream), String> {
-    if !matches!(body["text"]["format"]["type"].as_str(), None | Some("text")) {
-        return Err("This model does not support structured output".to_owned());
-    }
+    let output_schema = match body["text"].get("format") {
+        None => None,
+        Some(format) if format["type"] == "text" => None,
+        Some(format) if format["type"] == "json_schema" => Some(
+            format["schema"]
+                .as_object()
+                .filter(|schema| !schema.is_empty())
+                .ok_or("text.format.schema must be a non-empty object")?,
+        ),
+        Some(_) => return Err("unsupported output format for Messages".to_owned()),
+    };
     let choice = match body.get("tool_choice") {
         None => "auto",
         Some(choice) => match choice.as_str() {
@@ -104,6 +112,10 @@ pub(super) fn request(
             ProviderExecutionError::Build { message } => message,
             other => other.to_string(),
         })?;
+    if let Some(schema) = output_schema {
+        // Preserve the provider's effort setting. Only the schema belongs in this format.
+        request["output_config"]["format"] = json!({"type":"json_schema","schema":schema});
+    }
     for message in request["messages"].as_array_mut().into_iter().flatten() {
         if let Some(content) = message["content"].as_array_mut() {
             // Tool results must lead the user turn that answers the calls.
