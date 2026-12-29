@@ -136,7 +136,7 @@ Current: 2026-11-28, OCG 0.6.2 source at commit [`a215de2`](https://github.com/1
 | Workspace search | 0.025 / 0.267 ms | 0.024 / 0.255 ms |
 | Database per job | 62.6 KiB | 47.1 KiB |
 
-All 73 current measurements succeeded. Database growth ranged from 47.1 to 65.7 KiB per job across the three current trials. The provider is a local mock, so model latency is not included. The current run's evidence is at `chuncheon:/srv/ocg-backend-bench-a215de2/results/`; the combined JSONL SHA-256 is `1d9915fbc49f03da52cbcd5f58e908e8b92581757cb9e0407e469e939296a10c`. The archive identifies the source commit because Git metadata is absent from the benchmark environment.
+All 73 current measurements succeeded. Database growth ranged from 47.1 to 65.7 KiB per job across the three current trials. The provider is a local mock, so model latency is not included. The SHA-256 digest of the combined JSONL results is `1d9915fbc49f03da52cbcd5f58e908e8b92581757cb9e0407e469e939296a10c`. The archive identifies the source commit because Git metadata is absent from the benchmark environment.
 
 The frontend benchmark on 2026-11-28 used macOS 27.2.1, Apple M4, Chrome 158, the debug backend, and the built frontend. Its 56-turn fixture loaded 9 JavaScript files totaling 258,285 gzip bytes. Across its four scenarios, streaming update latency had p50 21–22 ms and p95 28–31 ms, and scroll frame intervals had p50 16.7 ms and p95 16.7–16.8 ms. These local results describe this machine and benchmark fixture.
 
